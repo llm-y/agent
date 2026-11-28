@@ -11,7 +11,7 @@ use crate::rules;
 use crate::session::{self, Session};
 use crate::tools::{self, Action, Output, Prepared};
 use crate::track;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use crate::verify::{self, Check};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -130,6 +130,12 @@ pub struct Agent {
     pub repo: Option<crate::git::Repo>,
     /// File yang sudah dibaca (atau ditulis) di proses ini: `write` utuh atas file lain yang sudah ada ditolak.
     seen: std::collections::HashSet<PathBuf>,
+    /// Isi file yang terakhir dilihat model lewat `read` utuh, selama bacaan itu masih di context: `read` ulang
+    /// dijawab "tidak berubah" atau dengan baris yang berubah saja (`LLMY_REREAD=off` mematikan).
+    pub(crate) views: HashMap<PathBuf, Arc<String>>,
+    /// Sudah dijawab "tidak berubah" untuk isi sekarang; permintaan berikutnya mendapat isi lengkap sampai file berubah.
+    stubbed: std::collections::HashSet<PathBuf>,
+    pub reread: bool,
     /// Deteksi siklus 2–4 panggilan dengan hasil sama (`LLMY_CYCLE=off` mematikan).
     pub cycle: bool,
     /// Batas waktu proses (`LLMY_BUDGET`, detik): pada 80% model diminta menyelesaikan. Mulai dihitung saat
@@ -246,7 +252,8 @@ impl Agent {
             cycle: crate::provider::env("LLMY_CYCLE").is_none_or(|v| v != "off"),
             budget: crate::provider::env("LLMY_BUDGET").and_then(|v| v.parse::<u64>().ok()).filter(|s| *s > 0)
                 .map(|s| (std::time::Instant::now(), std::time::Duration::from_secs(s))),
-            wrapped: false, seen: Default::default(), repo: None,
+            wrapped: false, seen: Default::default(), repo: None, views: Default::default(), stubbed: Default::default(),
+            reread: crate::provider::env("LLMY_REREAD").is_none_or(|v| v != "off"),
         };
         // JSON skema + pembungkus per provider (perkiraan).
         a.schema_bytes = a.tools.to_string().len() * 11 / 10;
@@ -1032,6 +1039,8 @@ impl Agent {
         let sys = system_prompt(&self.cwd, &rules, &self.checks) + SUB_RULE;
         let before: Vec<PathBuf> = self.turn_log.keys().cloned().collect();
         let main = std::mem::replace(&mut self.msgs, vec![json!({"role":"system","content":sys})]);
+        // Context baru: bacaan model utama tidak terlihat di sini.
+        let views = std::mem::take(&mut self.views);
         let session = self.session.take();
         let (used, counted) = (self.used, self.counted);
         (self.used, self.counted, self.sub) = (0, 0, true);
@@ -1045,6 +1054,7 @@ impl Agent {
             self.provider = k;
         }
         self.msgs = main;
+        self.views = views;
         self.session = session;
         (self.used, self.counted, self.sub) = (used, counted, false);
         self.send(Ev::EndText);
@@ -1264,6 +1274,17 @@ impl Agent {
         if watch {
             self.tree = Some(track::scan(&self.cwd, self.tree.as_ref().unwrap_or(&track::Tree::default())));
         }
+        let full_read = match &p.action {
+            Action::Read { path, offset: 1, limit } if path.is_file() => Some((path.clone(), *limit)),
+            _ => None,
+        };
+        if let Some((path, limit)) = &full_read
+            && let Some(o) = self.reread_of(path, *limit)
+        {
+            self.seen.insert(path.clone());
+            self.send(Ev::ToolDone { ok: true, summary: o.summary.clone() });
+            return (o, Step::Continue);
+        }
         let read = match &p.action {
             Action::Read { path, .. } => vec![path.clone()],
             // `cat`/`head`/`sed -n` di bash juga membaca: file yang namanya disebut dianggap terbaca.
@@ -1274,6 +1295,19 @@ impl Agent {
         let mut o = tools::run(p, &self.cwd, self.provider.ctx, &self.cancel);
         if o.ok {
             self.seen.extend(read);
+        }
+        if o.ok
+            && self.reread
+            && let Some((path, _)) = full_read
+            && !o.text.contains("; lanjut dengan offset=")
+            && let Ok(cur) = std::fs::read_to_string(&path)
+            && cur.lines().all(|l| l.chars().count() <= 2000)
+        {
+            // "Tidak berubah" hanya sekali per isi: sesudahnya isi lengkap, juga agar siklus baca tetap terdeteksi.
+            if self.views.get(&path).is_none_or(|v| **v != cur) {
+                self.stubbed.remove(&path);
+            }
+            self.views.insert(path, Arc::new(cur));
         }
         if watch && let Some(before) = self.tree.take() {
             let after = track::scan(&self.cwd, &before);
@@ -1299,6 +1333,45 @@ impl Agent {
         }
         self.send(Ev::ToolDone { ok: o.ok, summary: o.summary.clone() });
         (o, Step::Continue)
+    }
+
+    /// `read` utuh atas file yang isinya masih ada di context: "tidak berubah" (sekali; berikutnya isi lengkap), atau
+    /// hanya baris yang berubah bila diff-nya kecil. None = baca seperti biasa.
+    fn reread_of(&mut self, path: &std::path::Path, limit: usize) -> Option<Output> {
+        if !self.reread {
+            return None;
+        }
+        let old = self.views.get(path)?.clone();
+        let cur = std::fs::read_to_string(path).ok()?;
+        let n = cur.lines().count();
+        if n > limit {
+            return None;
+        }
+        let rel = path.strip_prefix(&self.cwd).unwrap_or(path).display().to_string().replace('\\', "/");
+        if cur == *old {
+            if !self.stubbed.insert(path.to_path_buf()) {
+                return None;
+            }
+            self.stat.reread_same += 1;
+            return Some(Output {
+                text: format!("[llmy: {rel} is unchanged since you read it earlier in this conversation ({n} lines); its content is in that earlier read result. Use it instead of reading again]"),
+                summary: "tidak berubah sejak dibaca".into(),
+                ok: true,
+            });
+        }
+        let d = line_diff(&old, &cur);
+        let body: String = d.iter().map(|(k, i, l)| format!("{k}{i}{}{l}\n", tools::SEP)).collect();
+        if body.len() * 3 > cur.len() {
+            return None;
+        }
+        self.views.insert(path.to_path_buf(), Arc::new(cur));
+        self.stubbed.remove(path);
+        self.stat.reread_diff += 1;
+        Some(Output {
+            text: format!("[llmy: {rel} changed since you read it earlier in this conversation; it now has {n} lines. Only the changed lines are shown: - is a removed line with its old line number, + an added line with its new line number. Every other line is as in your earlier read]\n{body}"),
+            summary: format!("{} baris berubah sejak dibaca", d.len()),
+            ok: true,
+        })
     }
 
     /// File yang diubah `bash`: dicatat seperti edit (undo, rollback, verifikasi), dan model diberi tahu.
@@ -1657,6 +1730,8 @@ impl Agent {
             let budget = self.budget();
             let (cut, dropped) = shrink(&mut self.msgs, budget);
             if cut + dropped > 0 {
+                // Bacaan lama bisa ikut terbuang: `read` ulang harus mengirim isi lengkap.
+                self.views.clear();
                 (self.used, self.counted) = (0, 0);
                 self.save(|s, m| s.set(m));
                 self.send(Ev::Info(format!("Context penuh: {cut} hasil tool dikosongkan, {dropped} pesan lama dibuang.")));
@@ -1680,8 +1755,18 @@ impl Agent {
             return Err("ringkasan kosong".into());
         }
         let asked = requests(&self.msgs, if tail.is_empty() { None } else { tail[0]["content"].as_str() });
+        self.views.clear();
+        // Daftar file yang berubah di sesi ini dari git: model tidak perlu membuka semuanya untuk tahu apa yang sudah dikerjakan.
+        let changed = match &mut self.repo {
+            Some(r) => match (r.base.clone(), r.snapshot("sebelum ringkasan")) {
+                (Some(b), Some(c)) => r.stat(&b, &c),
+                _ => String::new(),
+            },
+            None => String::new(),
+        };
+        let changed = if changed.trim().is_empty() { String::new() } else { format!("\n\nFiles changed in this session so far (git diff --stat):\n{}", changed.trim_end()) };
         self.msgs.truncate(1);
-        self.msgs.push(json!({"role":"user","content":format!("{SUMMARY}\n{asked}\n\nNotes (may be imprecise; check files when it matters):\n{sum}")}));
+        self.msgs.push(json!({"role":"user","content":format!("{SUMMARY}\n{asked}\n\nNotes (may be imprecise; check files when it matters):\n{sum}{changed}")}));
         self.msgs.push(json!({"role":"assistant","content":"OK."}));
         self.msgs.extend(tail);
         (self.used, self.counted) = (0, 0);

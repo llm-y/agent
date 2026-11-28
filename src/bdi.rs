@@ -399,6 +399,7 @@ impl Agent {
         let rules = rules::load(&self.cwd).text;
         let sys = agent::system_prompt(&self.cwd, &rules, &self.checks) + WORK_RULE;
         let main = std::mem::replace(&mut self.msgs, vec![json!({"role":"system","content":sys})]);
+        let views = std::mem::take(&mut self.views);
         let session = self.session.take();
         let (used, counted) = (self.used, self.counted);
         (self.used, self.counted, self.sub) = (0, 0, true);
@@ -415,6 +416,7 @@ impl Agent {
         let report = self.msgs.iter().rev().find(|m| m["role"] == "assistant" && m["content"].as_str().is_some_and(|s| !s.trim().is_empty()))
             .and_then(|m| m["content"].as_str()).unwrap_or("").trim().to_string();
         self.msgs = main;
+        self.views = views;
         self.session = session;
         (self.used, self.counted, self.sub) = (used, counted, false);
         self.send(Ev::EndText);

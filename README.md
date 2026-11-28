@@ -9,7 +9,8 @@ milik proyek, atau `~/.config/llmy/AGENTS.md` yang terbawa ke semua proyek. Tanp
 
 Tool: `read` (juga per simbol), `head`, `tail`, `grep`, `edit` (juga beberapa bagian sekaligus), `write`,
 `bash`, `script` (program Python atau Node untuk perubahan yang sama di banyak file sekaligus; model menerima
-diff ringkasnya), `task` (sub-agent dengan context baru), `essence`, `remember`, dan tool internet
+diff ringkasnya; `read` ulang atas file yang masih ada di percakapan dijawab "tidak berubah" atau dengan baris yang
+berubah saja), `task` (sub-agent dengan context baru), `essence`, `remember`, dan tool internet
 `curl`, `github`, `openalex`, `doi`, `spider`; `tavily`, `exa`, `linkup`, `firecrawl`, `scopus`, dan
 `brightdata` muncul bila kuncinya ada di env. Halaman panjang dibagi per bagian; dengan `find`, llmy memilih
 paragraf yang paling cocok secara lokal (BM25), dan halaman yang sudah diambil tidak diambil ulang. Setiap tindakan ditanya, kecuali dengan `--allow` atau

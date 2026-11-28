@@ -172,6 +172,11 @@ impl Repo {
             .lines().filter(|l| !l.is_empty()).map(|l| self.root.join(l)).collect()
     }
 
+    /// `git diff --stat` antara dua snapshot.
+    pub fn stat(&self, a: &str, b: &str) -> String {
+        self.git(&["diff", "--stat=100", "--no-renames", a, b], &[]).unwrap_or_default()
+    }
+
     /// Kembalikan `paths` ke isinya di `commit`; file yang belum ada di sana dihapus. Hanya path yang diberikan.
     pub fn restore(&self, commit: &str, paths: &[PathBuf]) -> Vec<PathBuf> {
         let mut done = vec![];

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 /// Pemisah nomor baris pada hasil `read`. Bukan tab atau `:`, agar nomor yang ikut disalin
 /// model bisa dibedakan dari isi file.
-const SEP: char = '│';
+pub(crate) const SEP: char = '│';
 const READ_MAX: usize = 16_000;
 const BASH_MAX: usize = 8_000;
 const GREP_MAX: usize = 8_000;
