@@ -11,7 +11,8 @@ Tool: `read` (juga per simbol), `head`, `tail`, `grep`, `edit` (juga beberapa ba
 `bash`, `script` (program Python atau Node untuk perubahan yang sama di banyak file sekaligus; model menerima
 diff ringkasnya), `task` (sub-agent dengan context baru), `essence`, `remember`, dan tool internet
 `curl`, `github`, `openalex`, `doi`, `spider`; `tavily`, `exa`, `linkup`, `firecrawl`, `scopus`, dan
-`brightdata` muncul bila kuncinya ada di env. Setiap tindakan ditanya, kecuali dengan `--allow` atau
+`brightdata` muncul bila kuncinya ada di env. Halaman panjang dibagi per bagian; dengan `find`, llmy memilih
+paragraf yang paling cocok secara lokal (BM25), dan halaman yang sudah diambil tidak diambil ulang. Setiap tindakan ditanya, kecuali dengan `--allow` atau
 mode auto (`--auto`, `/auto`, Shift+Tab).
 
 Bahasa utama: Rust, JavaScript (croot.js), LaTeX, dan Python. Setelah edit, llmy sendiri menjalankan

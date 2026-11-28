@@ -48,10 +48,10 @@ fn i(d: &str) -> Value {
 /// selama percakapan.
 pub fn schema() -> Vec<Value> {
     let mut v = vec![
-        tool("curl", "HTTP request to a URL. Returns the response body; HTML is converted to plain text unless raw is true. Follows redirects.",
+        tool("curl", "HTTP request to a URL. Returns the response body; HTML is converted to plain text unless raw is true. Follows redirects. A long page comes back in parts: give find to get the passages you need.",
              json!({"url": s("Full URL with http:// or https://"), "method": s("GET (default), POST, PUT, PATCH, DELETE"),
                     "headers": s("Optional request headers, one 'Name: value' per line"), "body": s("Optional request body"),
-                    "raw": {"type":"boolean","description":"Return HTML as is"}}), &["url"]),
+                    "raw": {"type":"boolean","description":"Return HTML as is"}, "find": s("What you need from the page, e.g. a question or keywords. Returns only the most relevant passages instead of the whole page"), "part": i("Show part N of a long page (the result says how many parts)")}), &["url"]),
         tool("github", "GitHub REST API (GET, JSON). Use this instead of fetching github.com pages. Examples of path: search/repositories?q=rust+cli, repos/OWNER/REPO, repos/OWNER/REPO/readme, repos/OWNER/REPO/contents/PATH, repos/OWNER/REPO/issues, repos/OWNER/REPO/pulls, repos/OWNER/REPO/releases, repos/OWNER/REPO/contributors, users/NAME.",
              json!({"path": s("API path after https://api.github.com/")}), &["path"]),
         tool("openalex", "Search scholarly works in OpenAlex: title, year, authors, venue, DOI, citations, abstract.",
@@ -59,7 +59,7 @@ pub fn schema() -> Vec<Value> {
         tool("doi", "Look up a DOI on Crossref: title, authors, journal, year, citations, abstract.",
              json!({"doi": s("DOI, e.g. 10.1038/nature14539")}), &["doi"]),
         tool("spider", "Crawl a website: fetch the start page and follow links on the same host. Returns the text of each page.",
-             json!({"url": s("Start URL"), "depth": i("Link depth, default 1, max 3"), "limit": i("Max pages, default 5, max 30")}), &["url"]),
+             json!({"url": s("Start URL"), "depth": i("Link depth, default 1, max 3"), "limit": i("Max pages, default 5, max 30"), "find": s("What you need from the page, e.g. a question or keywords. Returns only the most relevant passages instead of the whole page"), "part": i("Show part N of a long page (the result says how many parts)")}), &["url"]),
     ];
     let has = |t: &str| key_for(t).and_then(env).is_some();
     if has("tavily") {
@@ -77,7 +77,7 @@ pub fn schema() -> Vec<Value> {
     }
     if has("firecrawl") {
         v.push(tool("firecrawl", "Firecrawl: scrape one page to clean markdown, or crawl a site.",
-            json!({"url": s("URL"), "action": {"type":"string","enum":["scrape","crawl"]}, "limit": i("Crawl: max pages, default 5, max 30")}), &["url"]));
+            json!({"url": s("URL"), "action": {"type":"string","enum":["scrape","crawl"]}, "limit": i("Crawl: max pages, default 5, max 30"), "find": s("What you need from the page, e.g. a question or keywords. Returns only the most relevant passages instead of the whole page"), "part": i("Show part N of a long page (the result says how many parts)")}), &["url"]));
     }
     if has("scopus") {
         v.push(tool("scopus", "Search Scopus (Elsevier) for articles with citation counts. Scopus syntax, e.g. TITLE-ABS-KEY(deep learning) AND PUBYEAR > 2020.",
@@ -85,7 +85,7 @@ pub fn schema() -> Vec<Value> {
     }
     if has("brightdata") {
         v.push(tool("brightdata", "Fetch a page through Bright Data Web Unlocker, for sites that block bots. Returns page text.",
-            json!({"url": s("URL")}), &["url"]));
+            json!({"url": s("URL"), "find": s("What you need from the page, e.g. a question or keywords. Returns only the most relevant passages instead of the whole page"), "part": i("Show part N of a long page (the result says how many parts)")}), &["url"]));
     }
     v
 }
@@ -139,7 +139,7 @@ fn prepare_inner(name: &str, a: &Value) -> Result<Call, String> {
         return Err("brightdata butuh env BRIGHTDATA_ZONE (nama zone Web Unlocker)".into());
     }
     let mut lines = vec![];
-    let (title, args) = match name {
+    let (mut title, mut args) = match name {
         "curl" => {
             let url = need(a, "url")?;
             split_url(&url)?;
@@ -226,6 +226,17 @@ fn prepare_inner(name: &str, a: &Value) -> Result<Call, String> {
         }
         _ => unreachable!(),
     };
+    if ["curl", "spider", "firecrawl", "brightdata"].contains(&name) {
+        if let Some(f) = str_of(a, "find") {
+            let f: String = f.chars().take(200).collect();
+            title += &format!(" (cari: {f})");
+            args["find"] = json!(f);
+        }
+        if let Some(n) = int_of(a, "part").filter(|n| *n >= 1) {
+            title += &format!(" (bagian {n})");
+            args["part"] = json!(n);
+        }
+    }
     Ok((title, lines, args))
 }
 
@@ -455,16 +466,20 @@ pub fn html_text(h: &str) -> String {
     static BLOCK: OnceLock<Regex> = OnceLock::new();
     static TAG: OnceLock<Regex> = OnceLock::new();
     let drop = DROP.get_or_init(|| {
-        ["script", "style", "noscript", "svg", "template", "head"]
+        ["script", "style", "noscript", "svg", "template", "head", "nav", "aside", "footer", "form", "iframe"]
             .iter()
             .map(|t| Regex::new(&format!(r"(?is)<{t}\b.*?</{t}\s*>")).unwrap())
             .collect()
     });
+    static HEAD: OnceLock<Regex> = OnceLock::new();
     let title = page_title(h);
     let mut s = re(&COMMENT, r"(?s)<!--.*?-->").replace_all(h, "").into_owned();
     for r in drop {
         s = r.replace_all(&s, "\n").into_owned();
     }
+    s = main_part(&s);
+    // Judul bagian jadi `## `: penanda bagian untuk `focus` dan model.
+    s = re(&HEAD, r"(?i)<h[1-6]\b[^>]*>").replace_all(&s, "\n## ").into_owned();
     s = re(&BLOCK, r"(?i)<(/?(p|div|br|li|tr|h[1-6]|section|article|header|footer|nav|main|ul|ol|table|blockquote|pre|hr)\b[^>]*)>").replace_all(&s, "\n").into_owned();
     s = re(&TAG, r"(?s)<[^>]*>").replace_all(&s, "").into_owned();
     let s = entities(&s);
@@ -487,6 +502,186 @@ pub fn html_text(h: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Isi `<main>` (atau `<article>` bila hanya satu) bila ada: menu, sidebar, dan footer situs terbuang.
+fn main_part(h: &str) -> String {
+    static MAIN: OnceLock<Regex> = OnceLock::new();
+    static ART: OnceLock<Regex> = OnceLock::new();
+    let keep = |m: Option<regex_lite::Captures>| m.and_then(|c| c.get(1)).map(|m| m.as_str().to_string()).filter(|t| t.len() > 200);
+    if let Some(t) = keep(re(&MAIN, r"(?is)<main\b[^>]*>(.*)</main\s*>").captures(h)) {
+        return t;
+    }
+    let arts: Vec<_> = re(&ART, r"(?is)<article\b[^>]*>(.*?)</article\s*>").captures_iter(h).collect();
+    if arts.len() == 1 && let Some(t) = keep(arts.into_iter().next()) {
+        return t;
+    }
+    h.to_string()
+}
+
+// ---- halaman panjang: bagian, pencarian lokal, cache ----
+
+type Cache = std::sync::Mutex<Vec<(String, Instant, std::sync::Arc<String>)>>;
+
+/// Halaman yang sudah diambil, per URL, selama proses (15 menit, maks. 32).
+fn cache() -> &'static Cache {
+    static C: OnceLock<Cache> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+fn cache_get(key: &str) -> Option<std::sync::Arc<String>> {
+    let mut c = cache().lock().ok()?;
+    c.retain(|(_, t, _)| t.elapsed() < Duration::from_secs(900));
+    c.iter().find(|(k, _, _)| k == key).map(|(_, _, v)| v.clone())
+}
+
+fn cache_put(key: &str, text: &str) {
+    if let Ok(mut c) = cache().lock() {
+        c.retain(|(k, _, _)| k != key);
+        if c.len() >= 32 {
+            c.remove(0);
+        }
+        c.push((key.to_string(), Instant::now(), std::sync::Arc::new(text.to_string())));
+    }
+}
+
+/// Batas satu jawaban halaman: separuh batas hasil tool, jadi halaman panjang tidak memenuhi context.
+fn page_max(max: usize) -> usize {
+    (max / 2).max(2_000)
+}
+
+/// Bagian halaman, dipotong di batas baris.
+fn parts(text: &str, size: usize) -> Vec<&str> {
+    let mut v = vec![];
+    let mut rest = text;
+    while rest.len() > size {
+        let mut i = size;
+        while !rest.is_char_boundary(i) {
+            i -= 1;
+        }
+        let cut = rest[..i].rfind('\n').filter(|n| *n > size / 2).map_or(i, |n| n + 1);
+        v.push(&rest[..cut]);
+        rest = &rest[cut..];
+    }
+    if !rest.trim().is_empty() || v.is_empty() {
+        v.push(rest);
+    }
+    v
+}
+
+fn words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// Kata untuk pencocokan: 6 huruf pertama, jadi "concurrently" cocok dengan "concurrency" (stemming kasar,
+/// tanpa kamus per bahasa).
+fn stem(w: &str) -> String {
+    w.chars().take(6).collect()
+}
+
+/// Paragraf beserta judul bagian terdekat; paragraf pendek digabung agar konteksnya tidak hilang.
+fn passages(text: &str) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = vec![];
+    let mut head = String::new();
+    for block in text.split("\n\n") {
+        let block = block.trim();
+        if block.is_empty() {
+            continue;
+        }
+        for l in block.lines().filter(|l| l.starts_with("## ") || l.starts_with("=== ") || l.starts_with("# ")) {
+            head = l.to_string();
+        }
+        match v.last_mut() {
+            Some((h, b)) if *h == head && b.len() < 300 => {
+                b.push('\n');
+                b.push_str(block);
+            }
+            _ => v.push((head.clone(), block.to_string())),
+        }
+    }
+    v
+}
+
+/// Teks halaman untuk model: utuh bila pendek; bila panjang, bagian `part`, atau paragraf yang paling cocok
+/// dengan `find` (BM25 per paragraf, tanpa jaringan), atau bagian pertama dengan daftar judul bagian.
+fn focus(text: &str, a: &Value, summary: String, max: usize) -> Output {
+    let size = page_max(max);
+    let all = parts(text, size);
+    let n = all.len();
+    let tail = |k: usize| format!("\n[part {k} of {n}. Ask for another part with part, or for specific content with find]");
+    if let Some(k) = a["part"].as_u64() {
+        let k = (k as usize).clamp(1, n);
+        return Output { text: format!("{}{}", all[k - 1], tail(k)), summary: format!("{summary}, bagian {k}/{n}"), ok: true };
+    }
+    let find = a["find"].as_str().unwrap_or("");
+    if n == 1 && find.is_empty() {
+        return Output { text: text.to_string(), summary, ok: true };
+    }
+    let stop: HashSet<&str> = STOP.split_whitespace().collect();
+    let terms: Vec<String> = words(find).into_iter().filter(|w| w.chars().count() >= 2 && !stop.contains(w.as_str())).map(|w| stem(&w)).collect::<HashSet<_>>().into_iter().collect();
+    let ps = passages(text);
+    if !terms.is_empty() && !ps.is_empty() {
+        let docs: Vec<Vec<String>> = ps.iter().map(|(h, b)| words(&format!("{h} {b}")).iter().map(|w| stem(w)).collect()).collect();
+        let avg = docs.iter().map(Vec::len).sum::<usize>() as f64 / docs.len() as f64;
+        let df = |t: &str| docs.iter().filter(|d| d.iter().any(|w| w == t)).count() as f64;
+        let idf: Vec<f64> = terms.iter().map(|t| ((docs.len() as f64 - df(t) + 0.5) / (df(t) + 0.5) + 1.0).ln()).collect();
+        let mut scored: Vec<(f64, usize)> = docs.iter().enumerate().map(|(i, d)| {
+            let len = d.len() as f64;
+            let s: f64 = terms.iter().zip(&idf).map(|(t, idf)| {
+                let tf = d.iter().filter(|w| *w == t).count() as f64;
+                idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * len / avg.max(1.0)))
+            }).sum();
+            (s, i)
+        }).filter(|(s, _)| *s > 0.0).collect();
+        scored.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
+        if !scored.is_empty() {
+            let (mut pick, mut used) = (vec![], 0);
+            for (_, i) in &scored {
+                let len = ps[*i].0.len() + ps[*i].1.len() + 8;
+                if used + len > size && !pick.is_empty() {
+                    continue;
+                }
+                used += len;
+                pick.push(*i);
+            }
+            pick.sort();
+            let mut out = format!("[{} of {} passages match \"{find}\"; most relevant first by position]\n", pick.len(), ps.len());
+            let mut last = String::new();
+            for i in pick {
+                let (h, b) = &ps[i];
+                if *h != last && !h.is_empty() && !b.starts_with(h.as_str()) {
+                    out += &format!("\n{h}\n");
+                }
+                last = h.clone();
+                let (b, _) = cut(b, size);
+                out += &format!("{b}\n…\n");
+            }
+            if n > 1 {
+                out += &format!("[the full page has {n} parts; part gives one in order]");
+            }
+            return Output { text: out, summary: format!("{summary}, {} bagian cocok", scored.len().min(ps.len())), ok: true };
+        }
+    }
+    // Tanpa find, atau tidak ada yang cocok: bagian pertama dan daftar judul bagian.
+    let mut heads: Vec<&str> = text.lines().filter(|l| l.starts_with("## ") || l.starts_with("=== ")).collect();
+    if heads.len() > 40 {
+        // Awal dan akhir: bagian penutup (instalasi, referensi) sering yang dicari.
+        let k = heads.len();
+        heads.drain(25..k - 15);
+        heads.insert(25, "...");
+    }
+    let mut out = String::new();
+    if !find.is_empty() {
+        out += &format!("[no passage contains the words of \"{find}\"; try other words, or read the parts]\n");
+    }
+    if n > 1 && !heads.is_empty() {
+        out += &format!("[sections of this page]\n{}\n\n", heads.join("\n"));
+    }
+    out += all[0];
+    if n > 1 {
+        out += &tail(1);
+    }
+    Output { text: out, summary: format!("{summary}, bagian 1/{n}"), ok: true }
 }
 
 fn page_title(h: &str) -> Option<String> {
@@ -604,6 +799,13 @@ pub fn run(tool: &str, a: &Value, max: usize, cancel: &Cancel) -> Output {
 
 fn curl(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
     let url = j(&a["url"]);
+    // GET sederhana disimpan: membuka bagian lain atau mencari hal lain tidak mengambil ulang halaman.
+    let plain = matches!(a["method"].as_str(), None | Some("GET")) && a["headers"].as_object().is_none_or(|o| o.is_empty())
+        && a["body"].as_str().unwrap_or("").is_empty() && !bool_of(a, "raw");
+    let key = format!("curl {url}");
+    if plain && let Some(text) = cache_get(&key) {
+        return Ok(focus(&text, a, "dari cache".into(), max));
+    }
     let headers: Vec<(String, String)> = a["headers"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), j(v))).collect()).unwrap_or_default();
     let h: Vec<(&str, String)> = headers.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     let r = fetch(&j(&a["method"]), &url, &h, a["body"].as_str().unwrap_or(""), true, cancel)?;
@@ -616,7 +818,13 @@ fn curl(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
         text += "\n... [balasan terlalu besar, dipotong]";
     }
     let summary = format!("{}{}", kb(r.body.len()), if html { ", HTML jadi teks" } else { "" });
-    Ok(done(if text.trim().is_empty() { "(balasan kosong)".into() } else { text }, summary, max))
+    if text.trim().is_empty() {
+        return Ok(done("(balasan kosong)".into(), summary, max));
+    }
+    if plain {
+        cache_put(&key, &text);
+    }
+    Ok(focus(&text, a, summary, max))
 }
 
 fn github(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
@@ -719,7 +927,13 @@ fn spider(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
     let (start, host) = (norm(&first), first.host.clone());
     let depth = a["depth"].as_u64().unwrap_or(1);
     let limit = a["limit"].as_u64().unwrap_or(5) as usize;
-    let per = (max / limit).max(500);
+    // Dengan find/part, teks halaman dibiarkan utuh (sampai 200 KB) lalu dipilih atau dibagi di `focus`.
+    let whole = !a["find"].is_null() || !a["part"].is_null();
+    let key = format!("spider {} {depth} {limit}", j(&a["url"]));
+    if whole && let Some(text) = cache_get(&key) {
+        return Ok(focus(&text, a, "dari cache".into(), max));
+    }
+    let per = if whole { 200_000 } else { (max / limit).max(500) };
     let skip = [".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".pdf", ".zip", ".gz", ".css", ".js", ".mp4", ".mp3", ".woff", ".woff2"];
     let (mut queue, mut seen) = (VecDeque::from([(start.clone(), 0u64)]), HashSet::from([start.clone()]));
     let (mut out, mut pages, mut fails) = (String::new(), 0, 0);
@@ -762,7 +976,12 @@ fn spider(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
     if more > 0 {
         out += &format!("\n({more} tautan lain belum dikunjungi)\n");
     }
-    Ok(done(out, format!("{pages} halaman{}", if fails > 0 { format!(", {fails} gagal") } else { String::new() }), max))
+    let summary = format!("{pages} halaman{}", if fails > 0 { format!(", {fails} gagal") } else { String::new() });
+    if whole {
+        cache_put(&key, &out);
+        return Ok(focus(&out, a, summary, max));
+    }
+    Ok(done(out, summary, max))
 }
 
 fn tavily(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
@@ -816,7 +1035,7 @@ fn firecrawl(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
     if a["action"] == "scrape" {
         let v = post_json("https://api.firecrawl.dev/v1/scrape", &h, &json!({"url": a["url"], "formats": ["markdown"], "onlyMainContent": true}), cancel)?;
         let md = j(&v["data"]["markdown"]);
-        return Ok(done(page(&v["data"]), kb(md.len()), max));
+        return Ok(focus(&page(&v["data"]), a, kb(md.len()), max));
     }
     let v = post_json("https://api.firecrawl.dev/v1/crawl", &h, &json!({"url": a["url"], "limit": a["limit"], "scrapeOptions": {"formats": ["markdown"], "onlyMainContent": true}}), cancel)?;
     let id = v["id"].as_str().ok_or(format!("firecrawl tidak memberi id: {v}"))?.to_string();
@@ -867,7 +1086,7 @@ fn brightdata(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> 
     let body = json!({"zone": zone, "url": a["url"], "format": "raw"});
     let r = fetch("POST", "https://api.brightdata.com/request", &h, &body.to_string(), false, cancel)?;
     let text = if looks_html(&r.body) { html_text(&r.body) } else { r.body.clone() };
-    Ok(done(text, kb(r.body.len()), max))
+    Ok(focus(&text, a, kb(r.body.len()), max))
 }
 
 // ---- essence: tanpa jaringan ----
@@ -941,6 +1160,74 @@ mod tests {
         assert!(t.starts_with("# Judul & Sub\n"), "{t}");
         assert!(t.contains("Halo") && t.contains("satu dua tiga") && t.contains("AB"), "{t}");
         assert!(!t.contains("alert") && !t.contains("rahasia") && !t.contains('<') && !t.contains("x{}"), "{t}");
+    }
+
+    fn halaman_panjang() -> String {
+        let mut h = String::from("<html><head><title>Dok</title></head><body><nav><a href=/>Beranda</a> <a href=/x>Menu satu</a></nav><div class=samping>Iklan samping</div><main>");
+        for i in 1..=40 {
+            h += &format!("<h2>Bab {i}</h2><p>Paragraf pengisi nomor {i} tentang hal umum yang panjang sekali, diulang agar halaman besar. {}</p>", "isi ".repeat(60));
+        }
+        h += "<h2>Instalasi</h2><p>Pasang dengan perintah cargo install llmy-zeta lalu jalankan.</p>";
+        h += "</main><footer>Hak cipta 2026</footer></body></html>";
+        h
+    }
+
+    #[test]
+    fn html_isi_utama_dan_judul_bagian() {
+        let t = html_text(&halaman_panjang());
+        assert!(t.starts_with("# Dok\n") && t.contains("## Bab 1\n") && t.contains("## Instalasi"), "{}", &t[..300]);
+        assert!(!t.contains("Menu satu") && !t.contains("Hak cipta") && !t.contains("Iklan samping"), "menu/footer/di luar main ikut");
+        // Tanpa <main>: halaman pendek tetap utuh, nav tetap dibuang.
+        let t = html_text("<body><nav>Menu</nav><p>Isi pendek</p></body>");
+        assert!(t.contains("Isi pendek") && !t.contains("Menu"), "{t}");
+    }
+
+    #[test]
+    fn halaman_panjang_dibagi_dan_dicari() {
+        let t = html_text(&halaman_panjang());
+        let max = 12_000;
+        let o = focus(&t, &json!({}), "x".into(), max);
+        assert!(o.text.len() < max && o.text.contains("[sections of this page]") && o.text.contains("## Instalasi")
+            && o.text.contains("[part 1 of "), "{}", &o.text[o.text.len() - 200..]);
+        let o = focus(&t, &json!({"find": "cara instalasi cargo install"}), "x".into(), max);
+        assert!(o.text.contains("cargo install llmy-zeta") && o.text.contains("## Instalasi") && o.text.len() < page_max(max) + 400, "{}", o.text);
+        assert!(o.text.find("llmy-zeta") < o.text.find("Paragraf pengisi").or(Some(usize::MAX)), "bagian paling cocok tidak masuk");
+        let n: usize = o.text.split("[the full page has ").nth(1).and_then(|r| r.split(' ').next()).and_then(|x| x.parse().ok()).unwrap();
+        let last = focus(&t, &json!({"part": n}), "x".into(), max);
+        assert!(last.text.contains("llmy-zeta") && last.text.contains(&format!("[part {n} of {n}")), "{}", last.text);
+        assert!(focus(&t, &json!({"part": 99}), "x".into(), max).text.contains(&format!("[part {n} of {n}")));
+        let o = focus(&t, &json!({"find": "kuantum"}), "x".into(), max);
+        assert!(o.text.starts_with("[no passage contains") && o.text.contains("[part 1 of "), "{}", &o.text[..200]);
+        // Halaman pendek tanpa find: apa adanya.
+        assert_eq!(focus("halo\n", &json!({}), "x".into(), max).text, "halo\n");
+    }
+
+    /// Ukur dengan halaman asli: `LLMY_HALAMAN=<folder berisi nama.html dan soal.txt (nama|find|jawaban)>
+    /// cargo test ukur_halaman -- --ignored --nocapture`. Lama = 12 000 byte pertama teks halaman.
+    #[test]
+    #[ignore]
+    fn ukur_halaman() {
+        let dir = std::path::PathBuf::from(std::env::var("LLMY_HALAMAN").expect("LLMY_HALAMAN"));
+        let max = 12_000;
+        println!("| halaman | HTML | teks | lama: byte, jawaban | tanpa find: byte | find: byte, jawaban |");
+        for l in std::fs::read_to_string(dir.join("soal.txt")).unwrap().lines() {
+            let v: Vec<&str> = l.split('|').collect();
+            let h = std::fs::read_to_string(dir.join(format!("{}.html", v[0]))).unwrap();
+            let t = html_text(&h);
+            let (old, _) = cut(&t, max);
+            let plain = focus(&t, &json!({}), String::new(), max);
+            let f = focus(&t, &json!({"find": v[1]}), String::new(), max);
+            println!("| {} | {} | {} | {}, {} | {} | {}, {} |", v[0], h.len(), t.len(), old.len(), old.contains(v[2]), plain.text.len(), f.text.len(), f.text.contains(v[2]));
+        }
+    }
+
+    #[test]
+    fn cache_halaman() {
+        cache_put("curl uji://a", "isi a");
+        assert_eq!(cache_get("curl uji://a").as_deref().map(String::as_str), Some("isi a"));
+        cache_put("curl uji://a", "isi baru");
+        assert_eq!(cache_get("curl uji://a").as_deref().map(String::as_str), Some("isi baru"));
+        assert!(cache_get("curl uji://b").is_none());
     }
 
     #[test]
