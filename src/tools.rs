@@ -882,7 +882,8 @@ fn script_cmd(lang: &str, code: &str) -> String {
     let end = format!("LLMY_SCRIPT_{:x}", sys::fnv(code.as_bytes()));
     let run = match lang {
         "node" => "node -".to_string(),
-        _ => "if python3 -c '' 2>/dev/null; then P=python3; else P=python; fi; \"$P\" -".to_string(),
+        // UTF-8 mode: tanpa itu Python di Windows membaca dan menulis file dengan cp1252.
+        _ => "if python3 -c '' 2>/dev/null; then P=python3; else P=python; fi; PYTHONUTF8=1 \"$P\" -".to_string(),
     };
     let code = code.strip_suffix('\n').unwrap_or(code);
     format!("{run} <<'{end}'\n{code}\n{end}")
@@ -1243,7 +1244,8 @@ mod tests {
         assert_eq!(p.title, "script python (6 baris)");
         let o = run(p, &d, 32_768, &c);
         assert!(o.ok && o.text.contains("a.py $HOME `x` 'q'") && o.text.contains("b.py"), "{}", o.text);
-        assert_eq!(fs::read_to_string(d.join("a.py")).unwrap(), "def baru(): pass\nbaru()\n");
+        // Windows: Python menulis CRLF; dikembalikan ke LF oleh agent (`keep_lf`), bukan di sini.
+        assert_eq!(fs::read_to_string(d.join("a.py")).unwrap().replace("\r\n", "\n"), "def baru(): pass\nbaru()\n");
         let o = run(prepare("script", &json!({"code": "raise SystemExit('gagal di sini')"}), &d).unwrap(), &d, 32_768, &c);
         assert!(!o.ok && o.text.contains("gagal di sini"), "{}", o.text);
         if std::process::Command::new("node").arg("-v").output().is_ok() {

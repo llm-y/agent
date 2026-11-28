@@ -1315,8 +1315,14 @@ impl Agent {
         let mut lost = vec![];
         let mut diffs = String::new();
         let mut rejected = vec![];
-        for c in changes {
+        for mut c in changes {
             let rel = c.path.strip_prefix(&self.cwd).unwrap_or(&c.path).display().to_string().replace('\\', "/");
+            if script
+                && let Some(lf) = keep_lf(c.before.as_deref(), c.after.as_deref())
+                && std::fs::write(&c.path, &lf).is_ok()
+            {
+                c.after = Some(lf);
+            }
             if self.iface
                 && let (Some(b), Some(a)) = (&c.before, &c.after)
                 && crate::iface::to_cjs(&c.path, b, a)
@@ -1763,6 +1769,12 @@ fn tail(msgs: &[Value]) -> Vec<Value> {
 
 const HINTED: &str = "#dialihkan";
 
+/// File ber-LF yang ditulis ulang script dengan CRLF (Python di Windows, mode teks): isi dengan LF.
+fn keep_lf(before: Option<&str>, after: Option<&str>) -> Option<String> {
+    let (b, a) = (before?, after?);
+    (!b.contains('\r') && a.contains("\r\n")).then(|| a.replace("\r\n", "\n"))
+}
+
 /// Batas byte diff hasil `script` untuk model.
 const SCRIPT_DIFF: usize = 6_000;
 
@@ -1928,6 +1940,9 @@ mod tests {
         let d = line_diff("a\nb\nc\nd\ne\n", "A\nb\nc\nd\ne\nf\n");
         assert_eq!(d, vec![('-', 1, "a".into()), ('+', 1, "A".into()), ('+', 6, "f".into())]);
         assert_eq!(line_diff("x\n", "x\n"), vec![]);
+        assert_eq!(keep_lf(Some("a\nb\n"), Some("a\r\nc\r\n")).as_deref(), Some("a\nc\n"));
+        assert_eq!(keep_lf(Some("a\r\n"), Some("b\r\n")), None);
+        assert_eq!(keep_lf(None, Some("b\r\n")), None);
         let s = script_diff("p.py", None, Some("y\n"));
         assert_eq!(s, "--- p.py (new)\n+1: y\n");
     }
