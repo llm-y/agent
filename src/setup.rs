@@ -350,15 +350,27 @@ pub fn ids(v: &serde_json::Value) -> Vec<String> {
                 || m["capabilities"]["function_calling"] == false
                 || m["tools_calling"] == false
                 || m["is_deprecated"] == true
+                // Cloudflare: sifat model di `properties`; tanpa function_calling tidak bisa tool call,
+                // dan require_workers_paid tidak jalan di akun gratis.
+                || m["properties"].as_array().is_some_and(|p| !cf_prop(p, "function_calling") || cf_prop(p, "require_workers_paid"))
                 // Gemini: model embedding dan sejenisnya tidak bisa chat.
                 || m["supportedGenerationMethods"].as_array().is_some_and(|p| !p.iter().any(|x| x == "generateContent"));
             !no_tools
         })
-        .filter_map(|m| m["id"].as_str().or(m["name"].as_str()).map(|s| s.strip_prefix("models/").unwrap_or(s).to_string()))
+        // Cloudflare: `id` berupa UUID, nama model (`@cf/...`) di `name`.
+        .filter_map(|m| m["id"].as_str().filter(|i| !is_uuid(i)).or(m["name"].as_str()).map(|s| s.strip_prefix("models/").unwrap_or(s).to_string()))
         .collect();
     out.sort();
     out.dedup();
     out
+}
+
+fn cf_prop(props: &[serde_json::Value], id: &str) -> bool {
+    props.iter().any(|p| p["property_id"] == id && (p["value"] == "true" || p["value"] == true))
+}
+
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36 && s.char_indices().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() })
 }
 
 /// Periksa kunci (bila ada alamatnya) lalu ambil daftar model.
@@ -779,7 +791,14 @@ mod tests {
         assert_eq!(ids(&v), vec!["a:free", "d"]);
         let c = serde_json::json!({"models": [{"name": "command-a-03-2025"}, {"name": "old", "is_deprecated": true}]});
         assert_eq!(ids(&c), vec!["command-a-03-2025"]);
-        let cf = serde_json::json!({"success": true, "result": [{"name": "@cf/qwen/qwen3.8-27b"}]});
+        // Bentuk asli /ai/models/search (2026-12-01): id UUID, nama di `name`, sifat di `properties`.
+        let fc = serde_json::json!({"property_id": "function_calling", "value": "true"});
+        let paid = serde_json::json!({"property_id": "require_workers_paid", "value": "true"});
+        let ctx = serde_json::json!({"property_id": "context_window", "value": "262144"});
+        let cf = serde_json::json!({"success": true, "result": [
+            {"id": "fd81c856-07a9-4965-9241-a124f369826c", "name": "@cf/qwen/qwen3.8-27b", "properties": [ctx, fc]},
+            {"id": "0b0d4e2c-5f1a-4c3e-9a77-3d2f1e0c9b8a", "name": "@cf/meta/llama-guard-3-8b", "properties": [ctx]},
+            {"id": "6c1e2f3a-8b9d-4e0f-a1b2-c3d4e5f6a7b8", "name": "@cf/zai-org/glm-5.3", "properties": [fc, paid]}]});
         assert_eq!(ids(&cf), vec!["@cf/qwen/qwen3.8-27b"]);
     }
 
