@@ -28,10 +28,11 @@ const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'
 /// berjalan tidak ikut menyetujui.
 const ASK_GUARD: Duration = Duration::from_millis(500);
 
-const COMMANDS: [(&str, &str); 13] = [
+const COMMANDS: [(&str, &str); 14] = [
     ("/help", "bantuan"),
     ("/model", "lihat atau ganti model"),
     ("/api", "atur atau pilih API provider"),
+    ("/setup", "menu: pasang provider dan kunci tool internet"),
     ("/think", "aktif/nonaktifkan thinking"),
     ("/auto", "mode auto: setujui semua tanpa tanya (juga Shift+Tab)"),
     ("/mode", "alur kerja: loop (satu model) atau bdi (perencana + pekerja)"),
@@ -247,6 +248,8 @@ struct Ui {
     cmd: Sender<Cmd>,
     auto: Arc<AtomicBool>,
     quit: bool,
+    /// `/setup` diminta: menu dibuka oleh `main_loop`, yang memegang antrean event.
+    setup: bool,
 }
 
 pub fn restore() {
@@ -280,7 +283,7 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
         popup: vec![], popup_sel: 0, popup_off: false, files: None, exit_hint: None,
         partial: String::new(), in_text: false, in_code: false, answer: String::new(), last_answer: String::new(),
         thought: 0, tool: None, status: (0, 1, String::new(), false),
-        cwd, cancel: cancel.clone(), cmd, auto, quit: false,
+        cwd, cancel: cancel.clone(), cmd, auto, quit: false, setup: false,
     };
     ui.intro();
     let r = ui.main_loop(rx);
@@ -306,6 +309,9 @@ impl Ui {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if std::mem::take(&mut self.setup) {
+                self.run_setup(&rx)?;
             }
             if self.exit_hint.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
                 self.exit_hint = None;
@@ -684,6 +690,7 @@ impl Ui {
                 self.start(Cmd::Model((!a.is_empty()).then(|| a.to_string())));
             }
             "/api" => self.start(Cmd::Api(arg.trim().into())),
+            "/setup" => self.setup = true,
             "/mode" => {
                 let a = arg.trim();
                 self.start(Cmd::Flow((!a.is_empty()).then(|| a.to_string())));
@@ -704,6 +711,42 @@ impl Ui {
             }
             _ => self.lines(RED, "✗ ", &format!("Perintah {name} tidak ada. Lihat /help")),
         }
+    }
+
+    /// Menu `llmy setup` di tengah chat. Tombol datang dari thread pembaca terminal lewat `rx`; event
+    /// agent yang datang sementara itu ditahan lalu diputar sesudahnya.
+    fn run_setup(&mut self, rx: &Receiver<Ev>) -> io::Result<()> {
+        self.erase();
+        self.flush()?;
+        let mut later = vec![];
+        let r = crate::setup::wizard(
+            Box::new(|| loop {
+                match rx.recv() {
+                    Ok(Ev::Term(e)) => return Ok(e),
+                    Ok(Ev::TermClosed) | Err(_) => {
+                        later.push(Ev::TermClosed);
+                        return Err("terminal tertutup".into());
+                    }
+                    Ok(e) => later.push(e),
+                }
+            }),
+            crate::setup::Use::Chat,
+        );
+        (self.w, self.h) = size(terminal::size().unwrap_or((0, 0)));
+        match r {
+            Ok(Some(d)) => {
+                self.lines(DIM, "", &d.msg);
+                if let Some((name, model)) = d.profile {
+                    self.start(Cmd::Api(format!("use {name} {model}")));
+                }
+            }
+            Ok(None) => self.lines(DIM, "  ", "Menu ditutup; tidak ada yang disimpan."),
+            Err(e) => self.lines(RED, "✗ ", &e),
+        }
+        for e in later {
+            self.event(e);
+        }
+        Ok(())
     }
 
     fn stop(&mut self) {

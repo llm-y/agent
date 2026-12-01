@@ -12,7 +12,7 @@ Tool: `read` (juga per simbol), `head`, `tail`, `grep`, `edit` (juga beberapa ba
 diff ringkasnya; `read` ulang atas file yang masih ada di percakapan dijawab "tidak berubah" atau dengan baris yang
 berubah saja), `task` (sub-agent dengan context baru), `essence`, `remember`, dan tool internet
 `curl`, `github`, `openalex`, `doi`, `spider`; `tavily`, `exa`, `linkup`, `firecrawl`, `scopus`, dan
-`brightdata` muncul bila kuncinya ada di env. Halaman panjang dibagi per bagian; dengan `find`, llmy memilih
+`brightdata` muncul bila kuncinya ada (env, atau menu `llmy setup` baris "Kunci tool internet"). Halaman panjang dibagi per bagian; dengan `find`, llmy memilih
 paragraf yang paling cocok secara lokal (BM25), dan halaman yang sudah diambil tidak diambil ulang. Setiap tindakan ditanya, kecuali dengan `--allow` atau
 mode auto (`--auto`, `/auto`, Shift+Tab).
 
@@ -22,7 +22,8 @@ atau `--verify <perintah>`) dan memberikan galatnya ke model. Isi file yang suda
 
 Provider gratis (Groq, Cerebras, OpenRouter `:free`, Cohere, NVIDIA NIM, Cloudflare Workers AI,
 Z.ai dan Zhipu BigModel (GLM Flash), Google AI Studio, Kilo, serta DeepSeek yang berbayar) bisa
-dipasang lewat menu `llmy setup`, atau cukup lewat env kuncinya (`GROQ_API_KEY`, `ZAI_API_KEY`, ...).
+dipasang lewat menu `llmy setup` (di dalam sesi: `/setup`; terbuka sendiri saat pertama kali bila belum ada
+provider dan Ollama tidak jalan), atau cukup lewat env kuncinya (`GROQ_API_KEY`, `ZAI_API_KEY`, ...).
 `--fallback a,b` berpindah ke model lain saat kuota habis.
 
 Alur bawaan: satu loop, satu model. `--mode bdi` membagi kerja: perencana (bisa model lain, `--plan`)

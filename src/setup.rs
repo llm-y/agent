@@ -17,7 +17,7 @@ const RED: &str = "\x1b[31m";
 const GREEN: &str = "\x1b[32m";
 const CYAN: &str = "\x1b[36m";
 /// Baris daftar yang tampil sekaligus.
-const WINDOW: usize = 10;
+const WINDOW: usize = 12;
 
 pub struct Free {
     /// Nama profil di api.json, dipakai sebagai `-m <name>/<model>`.
@@ -140,12 +140,17 @@ pub fn find(name: &str) -> Option<&'static Free> {
 
 // ---- tampilan ----
 
-struct Screen {
+/// Sumber tombol: terminal langsung (`llmy setup`), atau antrean event UI (`/setup` di chat), karena di
+/// sana thread UI yang membaca terminal.
+pub type Keys<'a> = Box<dyn FnMut() -> Result<Event, String> + 'a>;
+
+struct Screen<'a> {
     out: std::io::Stderr,
     drawn: usize,
+    keys: Keys<'a>,
 }
 
-impl Screen {
+impl Screen<'_> {
     fn width() -> usize {
         // `s` bisa melaporkan 0x0 di awal; lihat `ui::size`.
         crate::ui::size(terminal::size().unwrap_or((0, 0))).0.min(200)
@@ -187,9 +192,15 @@ enum Key {
     Redraw,
 }
 
-fn key() -> Result<Key, String> {
+impl Screen<'_> {
+    fn key(&mut self) -> Result<Key, String> {
+        key_of(&mut self.keys)
+    }
+}
+
+fn key_of(keys: &mut Keys) -> Result<Key, String> {
     loop {
-        match event::read().map_err(|e| e.to_string())? {
+        match keys()? {
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
                 return Ok(match k.code {
@@ -254,7 +265,7 @@ fn pick(scr: &mut Screen, title: &str, help: &str, items: &[Item], filter: bool)
         }
         lines.push((DIM, help.to_string()));
         scr.draw(&lines);
-        match key()? {
+        match scr.key()? {
             Key::Up => sel = sel.saturating_sub(1),
             Key::Down => sel = (sel + 1).min(shown.len().saturating_sub(1)),
             Key::PageUp => sel = sel.saturating_sub(WINDOW),
@@ -293,7 +304,7 @@ fn input(scr: &mut Screen, head: &[(&str, String)], prompt: &str, secret: bool) 
         lines.push(("", format!("{prompt}{shown}▏")));
         lines.push((DIM, "Enter simpan · Esc kembali · Ctrl+U hapus".into()));
         scr.draw(&lines);
-        match key()? {
+        match scr.key()? {
             Key::Enter => return Ok(Some(buf.trim().to_string())),
             Key::Esc => return Ok(None),
             Key::Back => {
@@ -400,58 +411,8 @@ pub fn valid_account(s: &str) -> bool {
 
 // ---- alur ----
 
-pub fn cli() -> i32 {
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        eprintln!("llmy setup butuh terminal. Tanpa terminal pakai: llmy api set <nama> --key ... --model ...");
-        return 2;
-    }
-    if terminal::enable_raw_mode().is_err() {
-        eprintln!("llmy setup: terminal tidak mendukung mode raw");
-        return 2;
-    }
-    let _ = execute!(std::io::stderr(), event::EnableBracketedPaste);
-    let mut scr = Screen { out: std::io::stderr(), drawn: 0 };
-    let r = run(&mut scr);
-    let _ = execute!(std::io::stderr(), event::DisableBracketedPaste);
-    let _ = terminal::disable_raw_mode();
-    match r {
-        Ok(Some(msg)) => {
-            eprintln!("{msg}");
-            0
-        }
-        Ok(None) => {
-            eprintln!("Dibatalkan; tidak ada yang disimpan.");
-            1
-        }
-        Err(e) => {
-            eprintln!("\r\nllmy setup: {e}");
-            1
-        }
-    }
-}
-
-fn run(scr: &mut Screen) -> Result<Option<String>, String> {
-    let cfg = Config::load_strict()?;
-    let items: Vec<Item> = FREE
-        .iter()
-        .map(|f| {
-            // Yang tersimpan didahulukan: catatan boleh terpotong di layar sempit.
-            let saved = cfg.providers.get(f.name).map(|p| format!("[tersimpan{}] ", p.model.as_deref().map(|m| format!(": {m}")).unwrap_or_default())).unwrap_or_default();
-            Item { label: format!("{:<26}", f.label), note: format!("{saved}{}", f.note) }
-        })
-        .collect();
-    loop {
-        let Some(i) = pick(scr, "Pasang provider LLM gratis", "↑↓ atau 1-9 pilih · Enter lanjut · Esc keluar", &items, false)? else {
-            return Ok(None);
-        };
-        if let Some(msg) = provider(scr, &FREE[i])? {
-            return Ok(Some(msg));
-        }
-    }
-}
-
 /// Satu provider. None = kembali ke daftar provider.
-fn provider(scr: &mut Screen, f: &Free) -> Result<Option<String>, String> {
+fn provider(scr: &mut Screen, f: &Free, how: Use) -> Result<Option<Done>, String> {
     let mut cfg = Config::load_strict()?;
     let old = cfg.providers.get(f.name).cloned();
     let mut head: Vec<(&str, String)> = vec![
@@ -536,9 +497,17 @@ fn provider(scr: &mut Screen, f: &Free) -> Result<Option<String>, String> {
             break m;
         }
     };
-    let yes = [Item { label: "Ya".into(), note: format!("`llmy` langsung memakai {}/{model}", f.name) }, Item { label: "Tidak".into(), note: format!("pakai dengan `llmy -m {}/{model}`", f.name) }];
-    let Some(d) = pick(scr, "Jadikan provider bawaan?", "1/2 atau ↑↓ · Enter · Esc kembali", &yes, false)? else {
-        return Ok(None);
+    let spec = format!("{}/{model}", f.name);
+    let d = if how == Use::First {
+        0
+    } else {
+        let later = format!("pakai dengan `llmy -m {spec}`");
+        let no = if how == Use::Chat { format!("dipakai di sesi ini saja; lain kali {later}") } else { later };
+        let yes = [Item { label: "Ya".into(), note: format!("`llmy` langsung memakai {spec}") }, Item { label: "Tidak".into(), note: no }];
+        let Some(d) = pick(scr, "Jadikan provider bawaan?", "1/2 atau ↑↓ · Enter · Esc kembali", &yes, false)? else {
+            return Ok(None);
+        };
+        d
     };
     cfg = Config::load_strict()?;
     // Kunci dari env tidak disalin ke api.json: llmy membacanya lagi dari env.
@@ -551,9 +520,238 @@ fn provider(scr: &mut Screen, f: &Free) -> Result<Option<String>, String> {
     cfg.save()?;
     scr.draw(&[(GREEN, format!("✓ {} tersimpan: model {model}", f.label))]);
     scr.keep();
-    let run = if d == 0 { "llmy".to_string() } else { format!("llmy -m {}/{model}", f.name) };
     let file = api::file().map(|p| p.display().to_string()).unwrap_or_default();
-    Ok(Some(format!("  Jalankan: {run}\n  Disimpan di {file} (hanya terbaca pemiliknya).")))
+    let msg = match how {
+        Use::Chat | Use::First => format!("  Disimpan di {file} (hanya terbaca pemiliknya)."),
+        _ => {
+            let run = if d == 0 { "llmy".to_string() } else { format!("llmy -m {spec}") };
+            format!("  Jalankan: {run}\n  Disimpan di {file} (hanya terbaca pemiliknya).")
+        }
+    };
+    Ok(Some(Done { msg, profile: Some((f.name.to_string(), model)) }))
+}
+
+// ---- kunci tool internet ----
+
+pub struct WebKey {
+    /// Nama env, juga kunci di bagian `web` api.json.
+    pub var: &'static str,
+    pub label: &'static str,
+    pub note: &'static str,
+    pub url: &'static str,
+    /// Isian lanjutan sesudah kunci: (nama env, pertanyaan).
+    pub then: Option<(&'static str, &'static str)>,
+}
+
+// Paket gratis diperiksa di dokumentasi resmi 2026-12-01 (Tavily dan Firecrawl 1.000 kredit/bulan,
+// Exa dan Linkup kredit bulanan); angkanya sering berubah, jadi tidak ditulis di layar.
+pub const WEB: [WebKey; 7] = [
+    WebKey { var: "TAVILY_API_KEY", label: "Tavily", note: "pencarian web + jawaban singkat · ada paket gratis bulanan", url: "https://app.tavily.com", then: None },
+    WebKey { var: "EXA_API_KEY", label: "Exa", note: "pencarian web menurut makna · ada kredit gratis", url: "https://dashboard.exa.ai", then: None },
+    WebKey { var: "LINKUP_API_KEY", label: "Linkup", note: "pencarian web dengan sumber · ada kredit gratis bulanan", url: "https://app.linkup.so", then: None },
+    WebKey { var: "FIRECRAWL_API_KEY", label: "Firecrawl", note: "ambil isi halaman dan situs · ada paket gratis bulanan", url: "https://www.firecrawl.dev", then: None },
+    WebKey { var: "SCOPUS_API_KEY", label: "Scopus (Elsevier)", note: "cari artikel jurnal terindeks Scopus", url: "https://dev.elsevier.com", then: None },
+    WebKey { var: "BRIGHTDATA_API_KEY", label: "Bright Data", note: "ambil halaman yang memblokir bot (Web Unlocker) · berbayar", url: "https://brightdata.com", then: Some(("BRIGHTDATA_ZONE", "Nama zone Web Unlocker")) },
+    WebKey { var: "GITHUB_TOKEN", label: "GitHub token", note: "opsional: menaikkan batas permintaan tool github", url: "https://github.com/settings/tokens", then: None },
+];
+
+/// Daftar kunci tool internet. true = ada yang disimpan.
+fn web(scr: &mut Screen, how: Use) -> Result<bool, String> {
+    let (mut saved, mut flash) = (false, None::<String>);
+    loop {
+        let cfg = Config::load_strict()?;
+        let items: Vec<Item> = WEB
+            .iter()
+            .map(|w| {
+                let state = match (crate::provider::env(w.var), cfg.web.get(w.var)) {
+                    (Some(_), _) => "[dari env] ".to_string(),
+                    (None, Some(k)) => format!("[tersimpan: {}] ", api::mask(k)),
+                    _ => String::new(),
+                };
+                Item { label: format!("{:<20}", w.label), note: format!("{state}{}", w.note) }
+            })
+            .collect();
+        let title = flash.take().unwrap_or_else(|| "Kunci tool internet (pencarian web dan scrape)".into());
+        let help = match how {
+            Use::Chat => "↑↓ atau 1-9 pilih · Enter lanjut · Esc kembali · berlaku saat llmy dijalankan lagi",
+            _ => "↑↓ atau 1-9 pilih · Enter lanjut · Esc kembali",
+        };
+        let Some(i) = pick(scr, &title, help, &items, false)? else {
+            return Ok(saved);
+        };
+        let w = &WEB[i];
+        let head: Vec<(&str, String)> = vec![
+            (BOLD, w.label.to_string()),
+            ("", format!("  Buat kunci di: {}", w.url)),
+            (DIM, format!("  {}", w.note)),
+        ];
+        let mut cfg = Config::load_strict()?;
+        let prompt = match cfg.web.get(w.var) {
+            Some(k) => format!("{} (Enter = tetap {}, - = hapus): ", w.var, api::mask(k)),
+            None => format!("{}: ", w.var),
+        };
+        let Some(k) = input(scr, &head, &prompt, true)? else { continue };
+        let msg = match k.as_str() {
+            "" => continue,
+            "-" => {
+                cfg.web.remove(w.var);
+                if let Some((z, _)) = w.then {
+                    cfg.web.remove(z);
+                }
+                format!("✓ {} dihapus", w.label)
+            }
+            _ => {
+                cfg.web.insert(w.var.into(), k);
+                if let Some((z, what)) = w.then {
+                    let had = cfg.web.get(z).cloned().unwrap_or_default();
+                    let p = if had.is_empty() { format!("{what}: ") } else { format!("{what} (Enter = {had}): ") };
+                    if let Some(v) = input(scr, &head, &p, false)?.filter(|v| !v.is_empty()) {
+                        cfg.web.insert(z.into(), v);
+                    }
+                }
+                format!("✓ {} tersimpan", w.label)
+            }
+        };
+        cfg.save()?;
+        saved = true;
+        flash = Some(msg);
+    }
+}
+
+// ---- alur ----
+
+/// Dari mana menu dibuka.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Use {
+    /// `llmy setup`.
+    Cli,
+    /// `llmy` pertama kali, tanpa provider tersimpan dan tanpa Ollama: langsung jadi bawaan.
+    First,
+    /// `/setup` di dalam chat: model yang dipilih langsung dipakai sesi ini.
+    Chat,
+}
+
+pub struct Done {
+    pub msg: String,
+    /// (profil, model) yang baru disimpan.
+    pub profile: Option<(String, String)>,
+}
+
+/// Menu lengkap. Ok(None) = keluar tanpa menyimpan apa pun.
+pub fn wizard(keys: Keys, how: Use) -> Result<Option<Done>, String> {
+    let mut scr = Screen { out: std::io::stderr(), drawn: 0, keys };
+    let r = run(&mut scr, how);
+    // Menu yang ditinggalkan dihapus dari layar; yang berhasil sudah `keep`.
+    scr.draw(&[]);
+    r
+}
+
+/// Menu di terminal sendiri: `llmy setup` dan tawaran saat pertama kali. Kode keluar dan hasilnya.
+pub fn term(how: Use) -> (i32, Option<Done>) {
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        eprintln!("llmy setup butuh terminal. Tanpa terminal pakai: llmy api set <nama> --key ... --model ...");
+        return (2, None);
+    }
+    if terminal::enable_raw_mode().is_err() {
+        eprintln!("llmy setup: terminal tidak mendukung mode raw");
+        return (2, None);
+    }
+    let _ = execute!(std::io::stderr(), event::EnableBracketedPaste);
+    let r = wizard(Box::new(|| event::read().map_err(|e| e.to_string())), how);
+    let _ = execute!(std::io::stderr(), event::DisableBracketedPaste);
+    let _ = terminal::disable_raw_mode();
+    match r {
+        Ok(Some(d)) => {
+            eprintln!("{}", d.msg);
+            (0, Some(d))
+        }
+        Ok(None) if how == Use::First => {
+            eprintln!("Tidak ada yang dipasang. Menu ini bisa dibuka lagi dengan `llmy setup`, atau /setup di dalam llmy.");
+            (1, None)
+        }
+        Ok(None) => {
+            eprintln!("Dibatalkan; tidak ada yang disimpan.");
+            (1, None)
+        }
+        Err(e) => {
+            eprintln!("\r\nllmy setup: {e}");
+            (1, None)
+        }
+    }
+}
+
+pub fn cli() -> i32 {
+    term(Use::Cli).0
+}
+
+fn run(scr: &mut Screen, how: Use) -> Result<Option<Done>, String> {
+    let mut web_saved = false;
+    loop {
+        let cfg = Config::load_strict()?;
+        let mut items: Vec<Item> = FREE
+            .iter()
+            .map(|f| {
+                // Yang tersimpan didahulukan: catatan boleh terpotong di layar sempit.
+                let saved = cfg.providers.get(f.name).map(|p| format!("[tersimpan{}] ", p.model.as_deref().map(|m| format!(": {m}")).unwrap_or_default())).unwrap_or_default();
+                Item { label: format!("{:<26}", f.label), note: format!("{saved}{}", f.note) }
+            })
+            .collect();
+        let n = WEB.iter().filter(|w| cfg.web.contains_key(w.var)).count();
+        let saved = if n > 0 { format!("[{n} tersimpan] ") } else { String::new() };
+        items.push(Item { label: format!("{:<26}", "Kunci tool internet…"), note: format!("{saved}pencarian web: Tavily, Exa, Linkup, Firecrawl, Scopus, ...") });
+        let title = match how {
+            Use::First => "Belum ada model yang siap. Pilih provider LLM (ada yang gratis):",
+            _ => "Pasang provider LLM gratis",
+        };
+        let Some(i) = pick(scr, title, "↑↓ atau 1-9 pilih · Enter lanjut · Esc keluar", &items, false)? else {
+            let file = api::file().map(|p| p.display().to_string()).unwrap_or_default();
+            let when = if how == Use::Chat { "saat llmy dijalankan lagi" } else { "mulai llmy berikutnya" };
+            return Ok(web_saved.then(|| Done { msg: format!("  Kunci tool internet disimpan di {file}; berlaku {when}."), profile: None }));
+        };
+        if i == FREE.len() {
+            web_saved |= web(scr, how)?;
+            continue;
+        }
+        if let Some(d) = provider(scr, &FREE[i], how)? {
+            return Ok(Some(d));
+        }
+    }
+}
+
+/// `llmy` tanpa provider tersimpan, tanpa model pilihan, dan Ollama tidak menjawab: tawarkan menu
+/// sebelum pesan pertama gagal. `LLMY_SETUP=off` mematikannya.
+pub fn first_run(args: &[String]) -> bool {
+    const PICKED: [&str; 11] = ["-m", "--model", "--url", "--api-key", "-p", "--print", "--sessions", "-h", "--help", "-V", "--version"];
+    if args.iter().skip(1).any(|a| PICKED.contains(&a.as_str()))
+        || crate::provider::env("LLMY_MODEL").is_some()
+        || crate::provider::env("LLMY_SETUP").as_deref() == Some("off")
+        || !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && std::io::stderr().is_terminal())
+    {
+        return false;
+    }
+    let cfg = Config::load();
+    cfg.default.is_none() && cfg.providers.is_empty() && !reachable(&ollama_url())
+}
+
+pub fn ollama_url() -> String {
+    crate::provider::env("LLMY_URL").unwrap_or_else(|| "http://localhost:11434".into())
+}
+
+/// Port server bisa disambung dalam 700 ms.
+fn reachable(url: &str) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let (https, rest) = match url.split_once("://") {
+        Some((s, r)) => (s.eq_ignore_ascii_case("https"), r),
+        None => (false, url),
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    let addr = if host.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) {
+        host.to_string()
+    } else {
+        format!("{host}:{}", if https { 443 } else { 80 })
+    };
+    let t = std::time::Duration::from_millis(700);
+    addr.to_socket_addrs().is_ok_and(|mut it| it.any(|a| TcpStream::connect_timeout(&a, t).is_ok()))
 }
 
 #[cfg(test)]
@@ -591,6 +789,14 @@ mod tests {
         assert!(!valid_account("123") && !valid_account("0123456789abcdef0123456789abcdeg"));
         let f = find("cloudflare").unwrap();
         assert_eq!(f.base.replace("{account}", "abc"), "https://api.cloudflare.com/client/v4/accounts/abc/ai/v1");
+    }
+
+    #[test]
+    fn menu_web_memuat_semua_kunci_tool() {
+        for (_, k) in crate::web::KEYS {
+            assert!(WEB.iter().any(|w| w.var == k), "{k} tidak ada di menu");
+        }
+        assert!(WEB.iter().any(|w| w.then.is_some_and(|(z, _)| z == "BRIGHTDATA_ZONE")));
     }
 
     #[test]

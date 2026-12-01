@@ -26,6 +26,9 @@ pub struct Config {
     pub mode: Option<String>,
     pub plan: Option<String>,
     pub fallback: Vec<String>,
+    /// Kunci tool internet dari `llmy setup`, menurut nama env-nya (`TAVILY_API_KEY`, ...).
+    /// Env tetap didahulukan (`web::secret`).
+    pub web: BTreeMap<String, String>,
 }
 
 /// Lokasi berkas konfigurasi API (hanya dapat dibaca pemilik).
@@ -138,6 +141,7 @@ impl Config {
             mode: non_empty(&v["mode"]),
             plan: non_empty(&v["plan"]),
             fallback: v["fallback"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect(),
+            web: v["web"].as_object().into_iter().flatten().filter_map(|(k, s)| Some((k.clone(), non_empty(s)?))).collect(),
         };
         if let Some(map) = v["providers"].as_object() {
             for (name, p) in map {
@@ -185,6 +189,9 @@ impl Config {
         }
         if !self.fallback.is_empty() {
             root["fallback"] = json!(self.fallback);
+        }
+        if !self.web.is_empty() {
+            root["web"] = json!(self.web);
         }
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
@@ -396,6 +403,13 @@ pub fn format_list(cfg: &Config, session: &BTreeMap<String, Profile>, active: Op
         for e in envs {
             out.push_str(&e);
             out.push('\n');
+        }
+    }
+    if !cfg.web.is_empty() {
+        out.push_str("Kunci tool internet (llmy setup; env dengan nama sama didahulukan):\n");
+        for (var, k) in &cfg.web {
+            let shown = if var.ends_with("_ZONE") { k.clone() } else { mask(k) };
+            out.push_str(&format!("  {var}: {shown}\n"));
         }
     }
     out

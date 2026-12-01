@@ -50,9 +50,10 @@ Pakai:
   llmy [opsi] -p <prompt>  sekali jalan (stdin ikut dibaca bila dipipa)
   llmy api [perintah]      atur API beberapa provider (set, list, use, remove)
   llmy stats               ringkasan metrik lokal per giliran (LLMY_METRICS=off mematikan)
-  llmy setup               pasang provider gratis lewat menu: Groq, Cerebras, OpenRouter (:free),
-                           Cohere, NVIDIA NIM, Cloudflare Workers AI, Z.ai, Gemini, Kilo;
-                           juga DeepSeek (berbayar)
+  llmy setup               menu: pasang provider gratis (Groq, Cerebras, OpenRouter (:free),
+                           Cohere, NVIDIA NIM, Cloudflare Workers AI, Z.ai, Gemini, Kilo; juga
+                           DeepSeek berbayar) dan kunci tool internet. Di dalam llmy: /setup.
+                           Dibuka sendiri bila belum ada provider dan Ollama tidak jalan
 
 Opsi:
   -m, --model <nama>   model (env LLMY_MODEL, bawaan qwen3.5:9b atau profil bawaan)
@@ -98,8 +99,8 @@ API tersimpan di ~/.config/llmy/api.json (Windows: %APPDATA%\\llmy), hanya bisa 
 Sesi disimpan di ~/.local/state/llmy/sessions (Windows: %LOCALAPPDATA%\\llmy), hanya bisa dibaca pemiliknya.
 Tool internet (curl, github, openalex, doi, spider) selalu ada; tavily, exa, linkup, firecrawl,
 scopus, dan brightdata muncul bila kuncinya ada di env (TAVILY_API_KEY, EXA_API_KEY,
-LINKUP_API_KEY, FIRECRAWL_API_KEY, SCOPUS_API_KEY, BRIGHTDATA_API_KEY + BRIGHTDATA_ZONE).
-GITHUB_TOKEN opsional untuk github.
+LINKUP_API_KEY, FIRECRAWL_API_KEY, SCOPUS_API_KEY, BRIGHTDATA_API_KEY + BRIGHTDATA_ZONE) atau
+tersimpan lewat `llmy setup`. GITHUB_TOKEN opsional untuk github.
 edit berlaku hanya di dalam folder kerja. bash berjalan dengan hak akses Anda.";
 
 struct Opts {
@@ -222,6 +223,10 @@ fn main() {
     }
     if raw_args.get(1).map(String::as_str) == Some("api") {
         std::process::exit(api::cli(&raw_args[2..]));
+    }
+    if setup::first_run(&raw_args) {
+        eprintln!("\nllmy: belum ada provider tersimpan, dan Ollama tidak menjawab di {}.", setup::ollama_url());
+        setup::term(setup::Use::First);
     }
     let (o, provider) = parse().unwrap_or_else(|e| die(&e));
     let cwd = std::env::current_dir().and_then(std::fs::canonicalize).unwrap_or_else(|e| die(&e.to_string()));

@@ -26,6 +26,13 @@ pub const KEYS: [(&str, &str); 6] = [
     ("brightdata", "BRIGHTDATA_API_KEY"),
 ];
 
+/// Kunci tool internet: env dulu, lalu yang disimpan `llmy setup` di api.json. Dibaca sekali per
+/// proses, sama seperti skema tool: kunci yang ditambah di tengah sesi berlaku saat llmy dijalankan lagi.
+pub fn secret(k: &str) -> Option<String> {
+    static SAVED: OnceLock<std::collections::BTreeMap<String, String>> = OnceLock::new();
+    env(k).or_else(|| SAVED.get_or_init(|| crate::api::Config::load().web).get(k).cloned())
+}
+
 fn key_for(tool: &str) -> Option<&'static str> {
     KEYS.iter().find(|(t, _)| *t == tool).map(|(_, k)| *k)
 }
@@ -61,7 +68,7 @@ pub fn schema() -> Vec<Value> {
         tool("spider", "Crawl a website: fetch the start page and follow links on the same host. Returns the text of each page.",
              json!({"url": s("Start URL"), "depth": i("Link depth, default 1, max 3"), "limit": i("Max pages, default 5, max 30"), "find": s("What you need from the page, e.g. a question or keywords. Returns only the most relevant passages instead of the whole page"), "part": i("Show part N of a long page (the result says how many parts)")}), &["url"]),
     ];
-    let has = |t: &str| key_for(t).and_then(env).is_some();
+    let has = |t: &str| key_for(t).and_then(secret).is_some();
     if has("tavily") {
         v.push(tool("tavily", "Web search for current information. Returns a short answer and sources with excerpts.",
             json!({"query": s("Search query"), "topic": {"type":"string","enum":["general","news"]}, "days": i("For news: how many days back"), "max_results": i("Default 5, max 20")}), &["query"]));
@@ -131,12 +138,12 @@ pub fn prepare(name: &str, a: &Value) -> Option<Result<Call, String>> {
 
 fn prepare_inner(name: &str, a: &Value) -> Result<Call, String> {
     if let Some(k) = key_for(name)
-        && env(k).is_none()
+        && secret(k).is_none()
     {
-        return Err(format!("{name} butuh kunci di env {k}; tidak tersedia"));
+        return Err(format!("{name} butuh kunci {k} (env atau llmy setup); tidak tersedia"));
     }
-    if name == "brightdata" && env("BRIGHTDATA_ZONE").is_none() {
-        return Err("brightdata butuh env BRIGHTDATA_ZONE (nama zone Web Unlocker)".into());
+    if name == "brightdata" && secret("BRIGHTDATA_ZONE").is_none() {
+        return Err("brightdata butuh BRIGHTDATA_ZONE (nama zone Web Unlocker; env atau llmy setup)".into());
     }
     let mut lines = vec![];
     let (mut title, mut args) = match name {
@@ -450,7 +457,7 @@ fn enc(s: &str) -> String {
 
 fn key(tool: &str) -> Result<String, String> {
     let k = key_for(tool).unwrap_or("");
-    env(k).ok_or(format!("env {k} belum diset"))
+    secret(k).ok_or(format!("{k} belum diset (env atau llmy setup)"))
 }
 
 // ---- teks ----
@@ -830,7 +837,7 @@ fn curl(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
 fn github(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
     let path = j(&a["path"]);
     let mut h: Vec<(&str, String)> = vec![("Accept", "application/vnd.github+json".into()), ("X-GitHub-Api-Version", "2022-11-28".into())];
-    if let Some(t) = env("GITHUB_TOKEN") {
+    if let Some(t) = secret("GITHUB_TOKEN") {
         h.push(("Authorization", format!("Bearer {t}")));
     }
     let mut v = get_json(&format!("https://api.github.com/{path}"), &h, cancel)?;
@@ -1082,7 +1089,7 @@ fn scopus(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
 
 fn brightdata(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
     let h = [("Authorization", format!("Bearer {}", key("brightdata")?))];
-    let zone = env("BRIGHTDATA_ZONE").ok_or("env BRIGHTDATA_ZONE belum diset")?;
+    let zone = secret("BRIGHTDATA_ZONE").ok_or("BRIGHTDATA_ZONE belum diset (env atau llmy setup)")?;
     let body = json!({"zone": zone, "url": a["url"], "format": "raw"});
     let r = fetch("POST", "https://api.brightdata.com/request", &h, &body.to_string(), false, cancel)?;
     let text = if looks_html(&r.body) { html_text(&r.body) } else { r.body.clone() };
