@@ -34,30 +34,22 @@ jobs:
           echo "P=$P" >> "$GITHUB_ENV"
           "$P" --version
 
-      # Repo SearXNG memuat utils/templates/etc/httpd/sites-available/searxng.conf:socket; ':' dilarang
-      # di nama file Windows, jadi clone biasa gagal checkout. Folder itu hanya contoh konfigurasi Apache.
-      - name: Ambil SearXNG (tanpa contoh konfigurasi Apache)
+      # Repo SearXNG memuat beberapa contoh konfigurasi bernama `*.conf:socket` / `*.ini:socket`. ':' dilarang di
+      # nama file Windows, dan Git untuk Windows menolaknya saat membaca indeks, jadi clone maupun sparse-checkout
+      # gagal. Arsip tar.gz diekstrak dengan Python, file ber-':' dilewati (hanya contoh Apache/nginx/uWSGI).
+      - name: Ambil SearXNG (arsip, tanpa git)
         run: |
-          if git clone --depth 1 --no-checkout https://github.com/searxng/searxng searxng-src \
-             && git -C searxng-src sparse-checkout set --no-cone '/*' '!/utils/templates/etc/httpd/' \
-             && git -C searxng-src checkout; then
-            echo "CARA: git sparse-checkout"
-            git -C searxng-src log -1 --format='%H %cs'
-          else
-            # Cadangan: arsip GitHub diekstrak dengan Python, nama file ber-':' dilewati.
-            echo "CARA: arsip tar.gz (sparse-checkout gagal)"
-            rm -rf searxng-src
-            curl -sSL -o src.tgz https://codeload.github.com/searxng/searxng/tar.gz/refs/heads/master
-            "$P" - <<'PY'
+          curl -sSL -o src.tgz https://codeload.github.com/searxng/searxng/tar.gz/refs/heads/master
+          "$P" - <<'PY'
           import os, tarfile
           with tarfile.open("src.tgz") as t:
-              ms = [m for m in t.getmembers() if ":" not in m.name]
+              semua = t.getmembers()
+              ms = [m for m in semua if ":" not in m.name]
               root = ms[0].name.split("/")[0]
               t.extractall(".", members=ms, filter="data")
           os.rename(root, "searxng-src")
-          print("diekstrak, dilewati:", len(t.getmembers()) - len(ms))
+          print("diekstrak:", len(ms), "dilewati:", [m.name for m in semua if ":" in m.name])
           PY
-          fi
 
       - name: Pasang di venv (langkah dokumentasi resmi)
         run: |
