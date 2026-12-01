@@ -11,7 +11,8 @@ Tool: `read` (juga per simbol), `head`, `tail`, `grep`, `edit` (juga beberapa ba
 `bash`, `script` (program Python atau Node untuk perubahan yang sama di banyak file sekaligus; model menerima
 diff ringkasnya; `read` ulang atas file yang masih ada di percakapan dijawab "tidak berubah" atau dengan baris yang
 berubah saja), `task` (sub-agent dengan context baru), `essence`, `remember`, dan tool internet
-`curl`, `github`, `openalex`, `doi`, `spider`; `tavily`, `exa`, `linkup`, `firecrawl`, `scopus`, dan
+`curl`, `github`, `openalex`, `doi`, `spider`, `wikipedia`, `stackoverflow` tanpa kunci; `searxng` bila alamat SearXNG
+sendiri diisi; `tavily`, `exa`, `linkup`, `firecrawl`, `scopus`, dan
 `brightdata` muncul bila kuncinya ada (env, atau menu `llmy setup` baris "Kunci tool internet"). Halaman panjang dibagi per bagian; dengan `find`, llmy memilih
 paragraf yang paling cocok secara lokal (BM25), dan halaman yang sudah diambil tidak diambil ulang. Setiap tindakan ditanya, kecuali dengan `--allow` atau
 mode auto (`--auto`, `/auto`, Shift+Tab).

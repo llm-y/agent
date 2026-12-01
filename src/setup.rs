@@ -553,18 +553,21 @@ pub struct WebKey {
     pub url: &'static str,
     /// Isian lanjutan sesudah kunci: (nama env, pertanyaan).
     pub then: Option<(&'static str, &'static str)>,
+    /// Disembunyikan saat diketik dan ditampilkan tersamar; alamat (SearXNG) tidak.
+    pub secret: bool,
 }
 
 // Paket gratis diperiksa di dokumentasi resmi 2026-12-01 (Tavily dan Firecrawl 1.000 kredit/bulan,
 // Exa dan Linkup kredit bulanan); angkanya sering berubah, jadi tidak ditulis di layar.
-pub const WEB: [WebKey; 7] = [
-    WebKey { var: "TAVILY_API_KEY", label: "Tavily", note: "pencarian web + jawaban singkat · ada paket gratis bulanan", url: "https://app.tavily.com", then: None },
-    WebKey { var: "EXA_API_KEY", label: "Exa", note: "pencarian web menurut makna · ada kredit gratis", url: "https://dashboard.exa.ai", then: None },
-    WebKey { var: "LINKUP_API_KEY", label: "Linkup", note: "pencarian web dengan sumber · ada kredit gratis bulanan", url: "https://app.linkup.so", then: None },
-    WebKey { var: "FIRECRAWL_API_KEY", label: "Firecrawl", note: "ambil isi halaman dan situs · ada paket gratis bulanan", url: "https://www.firecrawl.dev", then: None },
-    WebKey { var: "SCOPUS_API_KEY", label: "Scopus (Elsevier)", note: "cari artikel jurnal terindeks Scopus", url: "https://dev.elsevier.com", then: None },
-    WebKey { var: "BRIGHTDATA_API_KEY", label: "Bright Data", note: "ambil halaman yang memblokir bot (Web Unlocker) · berbayar", url: "https://brightdata.com", then: Some(("BRIGHTDATA_ZONE", "Nama zone Web Unlocker")) },
-    WebKey { var: "GITHUB_TOKEN", label: "GitHub token", note: "opsional: menaikkan batas permintaan tool github", url: "https://github.com/settings/tokens", then: None },
+pub const WEB: [WebKey; 8] = [
+    WebKey { var: "SEARXNG_URL", label: "SearXNG (tanpa kunci)", note: "mesin pencari web umum yang Anda jalankan sendiri; isi alamatnya", url: "https://docs.searxng.org (mis. docker, lihat manual llmy)", then: None, secret: false },
+    WebKey { var: "TAVILY_API_KEY", label: "Tavily", note: "pencarian web + jawaban singkat · ada paket gratis bulanan", url: "https://app.tavily.com", then: None, secret: true },
+    WebKey { var: "EXA_API_KEY", label: "Exa", note: "pencarian web menurut makna · ada kredit gratis", url: "https://dashboard.exa.ai", then: None, secret: true },
+    WebKey { var: "LINKUP_API_KEY", label: "Linkup", note: "pencarian web dengan sumber · ada kredit gratis bulanan", url: "https://app.linkup.so", then: None, secret: true },
+    WebKey { var: "FIRECRAWL_API_KEY", label: "Firecrawl", note: "ambil isi halaman dan situs · ada paket gratis bulanan", url: "https://www.firecrawl.dev", then: None, secret: true },
+    WebKey { var: "SCOPUS_API_KEY", label: "Scopus (Elsevier)", note: "cari artikel jurnal terindeks Scopus", url: "https://dev.elsevier.com", then: None, secret: true },
+    WebKey { var: "BRIGHTDATA_API_KEY", label: "Bright Data", note: "ambil halaman yang memblokir bot (Web Unlocker) · berbayar", url: "https://brightdata.com", then: Some(("BRIGHTDATA_ZONE", "Nama zone Web Unlocker")), secret: true },
+    WebKey { var: "GITHUB_TOKEN", label: "GitHub token", note: "opsional: menaikkan batas permintaan tool github", url: "https://github.com/settings/tokens", then: None, secret: true },
 ];
 
 /// Daftar kunci tool internet. true = ada yang disimpan.
@@ -577,6 +580,7 @@ fn web(scr: &mut Screen, how: Use) -> Result<bool, String> {
             .map(|w| {
                 let state = match (crate::provider::env(w.var), cfg.web.get(w.var)) {
                     (Some(_), _) => "[dari env] ".to_string(),
+                    (None, Some(k)) if !w.secret => format!("[{k}] "),
                     (None, Some(k)) => format!("[tersimpan: {}] ", api::mask(k)),
                     _ => String::new(),
                 };
@@ -599,10 +603,11 @@ fn web(scr: &mut Screen, how: Use) -> Result<bool, String> {
         ];
         let mut cfg = Config::load_strict()?;
         let prompt = match cfg.web.get(w.var) {
+            Some(k) if !w.secret => format!("{} (Enter = tetap {k}, - = hapus): ", w.var),
             Some(k) => format!("{} (Enter = tetap {}, - = hapus): ", w.var, api::mask(k)),
             None => format!("{}: ", w.var),
         };
-        let Some(k) = input(scr, &head, &prompt, true)? else { continue };
+        let Some(k) = input(scr, &head, &prompt, w.secret)? else { continue };
         let msg = match k.as_str() {
             "" => continue,
             "-" => {
@@ -612,8 +617,12 @@ fn web(scr: &mut Screen, how: Use) -> Result<bool, String> {
                 }
                 format!("✓ {} dihapus", w.label)
             }
+            _ if w.var.ends_with("_URL") && !(k.starts_with("http://") || k.starts_with("https://")) => {
+                flash = Some(format!("✗ {} harus diawali http:// atau https://", w.var));
+                continue;
+            }
             _ => {
-                cfg.web.insert(w.var.into(), k);
+                cfg.web.insert(w.var.into(), k.trim_end_matches('/').to_string());
                 if let Some((z, what)) = w.then {
                     let had = cfg.web.get(z).cloned().unwrap_or_default();
                     let p = if had.is_empty() { format!("{what}: ") } else { format!("{what} (Enter = {had}): ") };
@@ -710,7 +719,7 @@ fn run(scr: &mut Screen, how: Use) -> Result<Option<Done>, String> {
             .collect();
         let n = WEB.iter().filter(|w| cfg.web.contains_key(w.var)).count();
         let saved = if n > 0 { format!("[{n} tersimpan] ") } else { String::new() };
-        items.push(Item { label: format!("{:<26}", "Kunci tool internet…"), note: format!("{saved}pencarian web: Tavily, Exa, Linkup, Firecrawl, Scopus, ...") });
+        items.push(Item { label: format!("{:<26}", "Kunci tool internet…"), note: format!("{saved}pencarian web: SearXNG, Tavily, Exa, Linkup, Firecrawl, ...") });
         let title = match how {
             Use::First => "Belum ada model yang siap. Pilih provider LLM (ada yang gratis):",
             _ => "Pasang provider LLM gratis",

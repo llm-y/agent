@@ -408,7 +408,7 @@ pub fn format_list(cfg: &Config, session: &BTreeMap<String, Profile>, active: Op
     if !cfg.web.is_empty() {
         out.push_str("Kunci tool internet (llmy setup; env dengan nama sama didahulukan):\n");
         for (var, k) in &cfg.web {
-            let shown = if var.ends_with("_ZONE") { k.clone() } else { mask(k) };
+            let shown = if var.ends_with("_ZONE") || var.ends_with("_URL") { k.clone() } else { mask(k) };
             out.push_str(&format!("  {var}: {shown}\n"));
         }
     }

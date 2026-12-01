@@ -97,7 +97,8 @@ Instruksi dibaca dari AGENTS.md (atau CLAUDE.md), akar git sampai folder kerja.
 Memori: bagian Memory di AGENTS.md proyek, atau ~/.config/llmy/AGENTS.md untuk semua proyek.
 API tersimpan di ~/.config/llmy/api.json (Windows: %APPDATA%\\llmy), hanya bisa dibaca pemiliknya.
 Sesi disimpan di ~/.local/state/llmy/sessions (Windows: %LOCALAPPDATA%\\llmy), hanya bisa dibaca pemiliknya.
-Tool internet (curl, github, openalex, doi, spider) selalu ada; tavily, exa, linkup, firecrawl,
+Tool internet tanpa kunci (curl, github, openalex, doi, spider, wikipedia, stackoverflow) selalu ada;
+searxng muncul bila alamat SearXNG Anda ada (SEARXNG_URL atau llmy setup); tavily, exa, linkup, firecrawl,
 scopus, dan brightdata muncul bila kuncinya ada di env (TAVILY_API_KEY, EXA_API_KEY,
 LINKUP_API_KEY, FIRECRAWL_API_KEY, SCOPUS_API_KEY, BRIGHTDATA_API_KEY + BRIGHTDATA_ZONE) atau
 tersimpan lewat `llmy setup`. GITHUB_TOKEN opsional untuk github.

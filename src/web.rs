@@ -1,5 +1,5 @@
-//! Tool internet: curl, github, openalex, doi, spider, dan (bila kuncinya ada di env) tavily,
-//! exa, linkup, firecrawl, scopus, brightdata. Semuanya lewat `http.rs`, tanpa program luar,
+//! Tool internet: curl, github, openalex, doi, spider, wikipedia, stackoverflow (tanpa kunci), dan
+//! (bila kuncinya ada) tavily, exa, linkup, firecrawl, scopus, brightdata, searxng (alamat sendiri). Semuanya lewat `http.rs`, tanpa program luar,
 //! dan selalu lewat izin: isi permintaan meninggalkan komputer ini.
 //! Kunci hanya dibaca dari env dan hanya dikirim lewat https ke host layanannya.
 
@@ -17,13 +17,15 @@ const BODY_MAX: usize = 4 << 20;
 const CUT: &str = "\u{0}cut";
 
 /// Tool yang butuh kunci, dan nama variabel env-nya.
-pub const KEYS: [(&str, &str); 6] = [
+pub const KEYS: [(&str, &str); 7] = [
     ("tavily", "TAVILY_API_KEY"),
     ("exa", "EXA_API_KEY"),
     ("linkup", "LINKUP_API_KEY"),
     ("firecrawl", "FIRECRAWL_API_KEY"),
     ("scopus", "SCOPUS_API_KEY"),
     ("brightdata", "BRIGHTDATA_API_KEY"),
+    // Bukan rahasia: alamat SearXNG milik pengguna, mis. http://localhost:8888.
+    ("searxng", "SEARXNG_URL"),
 ];
 
 /// Kunci tool internet: env dulu, lalu yang disimpan `llmy setup` di api.json. Dibaca sekali per
@@ -67,6 +69,13 @@ pub fn schema() -> Vec<Value> {
              json!({"doi": s("DOI, e.g. 10.1038/nature14539")}), &["doi"]),
         tool("spider", "Crawl a website: fetch the start page and follow links on the same host. Returns the text of each page.",
              json!({"url": s("Start URL"), "depth": i("Link depth, default 1, max 3"), "limit": i("Max pages, default 5, max 30"), "find": s("What you need from the page, e.g. a question or keywords. Returns only the most relevant passages instead of the whole page"), "part": i("Show part N of a long page (the result says how many parts)")}), &["url"]),
+        // Dua tool ini masuk setiap permintaan: deskripsi dibuat pendek (model kecil, context 32K).
+        tool("wikipedia", "Search Wikipedia (query) or read an article (title).",
+             json!({"query": s("Search words"), "title": s("Article to read"), "lang": s("Language code, default en"),
+                    "find": s("Return only passages about this"), "part": i("Part N of a long article")}), &[]),
+        tool("stackoverflow", "Search Stack Overflow, e.g. an error message (query), or read a question with its top answers (id).",
+             json!({"query": s("Search words"), "id": i("Question id"), "site": s("Default stackoverflow; or superuser, askubuntu, unix, ..."),
+                    "find": s("Return only passages about this")}), &[]),
     ];
     let has = |t: &str| key_for(t).and_then(secret).is_some();
     if has("tavily") {
@@ -93,6 +102,10 @@ pub fn schema() -> Vec<Value> {
     if has("brightdata") {
         v.push(tool("brightdata", "Fetch a page through Bright Data Web Unlocker, for sites that block bots. Returns page text.",
             json!({"url": s("URL"), "find": s("What you need from the page, e.g. a question or keywords. Returns only the most relevant passages instead of the whole page"), "part": i("Show part N of a long page (the result says how many parts)")}), &["url"]));
+    }
+    if has("searxng") {
+        v.push(tool("searxng", "General web search through the user's own SearXNG instance. Returns titles, URLs, and snippets; read a page with curl.",
+            json!({"query": s("Search query"), "categories": s("Optional: general, news, it, science"), "limit": i("Results, default 8, max 20")}), &["query"]));
     }
     v
 }
@@ -129,7 +142,7 @@ fn bool_of(a: &Value, k: &str) -> bool {
 pub type Call = (String, Vec<String>, Value);
 
 pub fn prepare(name: &str, a: &Value) -> Option<Result<Call, String>> {
-    let known = ["curl", "github", "openalex", "doi", "spider"].contains(&name) || key_for(name).is_some();
+    let known = ["curl", "github", "openalex", "doi", "spider", "wikipedia", "stackoverflow"].contains(&name) || key_for(name).is_some();
     if !known {
         return None;
     }
@@ -231,9 +244,50 @@ fn prepare_inner(name: &str, a: &Value) -> Result<Call, String> {
             split_url(&url)?;
             (format!("brightdata {url}"), json!({"url": url}))
         }
+        "wikipedia" => {
+            // Model kecil kadang memberi URL artikel: bahasa dan judul diambil dari sana.
+            let from_url = str_of(a, "title").or(str_of(a, "query")).and_then(|t| wiki_url(&t));
+            let lang = from_url.as_ref().map(|u| u.0.clone()).or(str_of(a, "lang")).unwrap_or("en".into()).to_ascii_lowercase();
+            if !(2..=12).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+                return Err(format!("lang `{lang}` bukan kode bahasa Wikipedia (mis. en, id)"));
+            }
+            match (from_url.map(|u| u.1).or(str_of(a, "title")), str_of(a, "query")) {
+                (Some(t), _) => (format!("wikipedia {lang}: baca {t}"), json!({"title": t, "lang": lang})),
+                (None, Some(q)) => {
+                    let n = int_of(a, "limit").unwrap_or(5).clamp(1, 20);
+                    (format!("wikipedia {lang}: cari {q}"), json!({"query": q, "lang": lang, "limit": n}))
+                }
+                _ => return Err("isi `query` untuk mencari, atau `title` untuk membaca artikel".into()),
+            }
+        }
+        "stackoverflow" => {
+            let site = str_of(a, "site").unwrap_or("stackoverflow".into()).to_ascii_lowercase();
+            let site = site.trim_end_matches(".com").trim_end_matches(".stackexchange").to_string();
+            if !(2..=40).contains(&site.len()) || !site.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+                return Err(format!("site `{site}` bukan nama situs Stack Exchange (mis. stackoverflow, superuser)"));
+            }
+            // URL pertanyaan di query: baca pertanyaannya.
+            let id = int_of(a, "id").or_else(|| str_of(a, "query").and_then(|q| question_id(&q)));
+            match (id, str_of(a, "query")) {
+                (Some(id), _) => (format!("stackoverflow {site}: baca pertanyaan {id}"), json!({"id": id, "site": site})),
+                (None, Some(q)) => {
+                    let n = int_of(a, "limit").unwrap_or(5).clamp(1, 20);
+                    (format!("stackoverflow {site}: cari {q}"), json!({"query": q, "site": site, "limit": n}))
+                }
+                _ => return Err("isi `query` untuk mencari, atau `id` pertanyaan untuk membacanya".into()),
+            }
+        }
+        "searxng" => {
+            let q = need(a, "query")?;
+            let mut v = json!({"query": q, "limit": int_of(a, "limit").unwrap_or(8).clamp(1, 20)});
+            if let Some(c) = str_of(a, "categories").filter(|c| c.bytes().all(|b| b.is_ascii_lowercase() || b == b',' || b == b' ')) {
+                v["categories"] = json!(c.replace(' ', ""));
+            }
+            (format!("searxng {q}"), v)
+        }
         _ => unreachable!(),
     };
-    if ["curl", "spider", "firecrawl", "brightdata"].contains(&name) {
+    if ["curl", "spider", "firecrawl", "brightdata", "wikipedia", "stackoverflow"].contains(&name) {
         if let Some(f) = str_of(a, "find") {
             let f: String = f.chars().take(200).collect();
             title += &format!(" (cari: {f})");
@@ -485,6 +539,15 @@ pub fn html_text(h: &str) -> String {
         s = r.replace_all(&s, "\n").into_owned();
     }
     s = main_part(&s);
+    // Isi <pre> (kode) disimpan utuh: indentasi bermakna, padahal baris lain dirapatkan spasinya.
+    static PRE: OnceLock<Regex> = OnceLock::new();
+    let mut code: Vec<String> = vec![];
+    s = re(&PRE, r"(?is)<pre\b[^>]*>(.*?)</pre\s*>").replace_all(&s, |c: &regex_lite::Captures| {
+        let raw = re(&TAG, r"(?s)<[^>]*>").replace_all(&c[1], "");
+        let body: Vec<&str> = raw.lines().map(str::trim_end).collect();
+        code.push(entities(body.join("\n").trim_matches('\n')));
+        format!("\n\u{1}{}\u{1}\n", code.len() - 1)
+    }).into_owned();
     // Judul bagian jadi `## `: penanda bagian untuk `focus` dan model.
     s = re(&HEAD, r"(?i)<h[1-6]\b[^>]*>").replace_all(&s, "\n## ").into_owned();
     s = re(&BLOCK, r"(?i)<(/?(p|div|br|li|tr|h[1-6]|section|article|header|footer|nav|main|ul|ol|table|blockquote|pre|hr)\b[^>]*)>").replace_all(&s, "\n").into_owned();
@@ -497,7 +560,8 @@ pub fn html_text(h: &str) -> String {
     let mut blank = false;
     for l in s.lines() {
         let l = l.split_whitespace().collect::<Vec<_>>().join(" ");
-        if l.is_empty() {
+        let pre = l.strip_prefix('\u{1}').and_then(|r| r.strip_suffix('\u{1}')).and_then(|n| code.get(n.parse::<usize>().ok()?));
+        if l.is_empty() || pre.is_some_and(|c| c.trim().is_empty()) {
             blank = true;
             continue;
         }
@@ -505,7 +569,10 @@ pub fn html_text(h: &str) -> String {
             out.push('\n');
         }
         blank = false;
-        out += &l;
+        match pre {
+            Some(c) => out += &format!("```\n{c}\n```"),
+            None => out += &l,
+        }
         out.push('\n');
     }
     out
@@ -799,6 +866,9 @@ pub fn run(tool: &str, a: &Value, max: usize, cancel: &Cancel) -> Output {
         "firecrawl" => firecrawl(a, max, cancel),
         "scopus" => scopus(a, max, cancel),
         "brightdata" => brightdata(a, max, cancel),
+        "wikipedia" => wikipedia(a, max, cancel),
+        "stackoverflow" => stackoverflow(a, max, cancel),
+        "searxng" => searxng(a, max, cancel),
         _ => Err(format!("tool {tool} tidak ada")),
     };
     r.unwrap_or_else(|e| if cancel.is_set() { Output::err("dibatalkan pengguna") } else { Output::err(e) })
@@ -924,6 +994,183 @@ fn doi(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
         out += &format!("\nAbstrak: {}\n", html_text(ab).trim());
     }
     Ok(done(out, first("title").chars().take(60).collect(), max))
+}
+
+/// `https://id.wikipedia.org/wiki/Judul_Artikel` -> ("id", "Judul Artikel").
+fn wiki_url(s: &str) -> Option<(String, String)> {
+    let rest = s.trim().strip_prefix("https://").or(s.trim().strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/')?;
+    let lang = host.strip_suffix(".wikipedia.org")?.trim_start_matches("www.").trim_end_matches(".m");
+    let title = path.strip_prefix("wiki/")?.split(['#', '?']).next()?;
+    let title = percent_decode(title).replace('_', " ");
+    (!lang.is_empty() && !title.is_empty()).then(|| (lang.to_string(), title))
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len()
+            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `.../questions/12345/judul` -> 12345.
+fn question_id(s: &str) -> Option<u64> {
+    let i = s.find("/questions/")?;
+    s[i + 11..].split('/').next()?.parse().ok()
+}
+
+fn wikipedia(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
+    let lang = j(&a["lang"]);
+    let host = format!("https://{lang}.wikipedia.org");
+    if let Some(t) = a["title"].as_str() {
+        let key = format!("wikipedia {lang} {t}");
+        if let Some(text) = cache_get(&key) {
+            return Ok(focus(&text, a, "dari cache".into(), max));
+        }
+        let url = format!("{host}/w/api.php?action=query&prop=extracts&explaintext=1&redirects=1&format=json&formatversion=2&titles={}", enc(t));
+        let text = wiki_page(&get_json(&url, &[], cancel)?, &host)?;
+        cache_put(&key, &text);
+        return Ok(focus(&text, a, kb(text.len()), max));
+    }
+    let url = format!("{host}/w/rest.php/v1/search/page?q={}&limit={}", enc(&j(&a["query"])), a["limit"].as_u64().unwrap_or(5));
+    let (text, n) = wiki_search(&get_json(&url, &[], cancel)?, &host);
+    Ok(done(text, format!("{n} artikel"), max))
+}
+
+/// Teks artikel dari `prop=extracts`; judul bagian `== X ==` jadi `## X` agar `focus` bisa membuat daftar isi.
+fn wiki_page(v: &Value, host: &str) -> Result<String, String> {
+    let p = &v["query"]["pages"][0];
+    let title = j(&p["title"]);
+    if p["missing"] == true || p["invalid"] == true {
+        return Err(format!("artikel `{title}` tidak ada di {host}; cari dulu dengan query"));
+    }
+    let mut out = format!("# {title}\n{host}/wiki/{}\n\n", title.replace(' ', "_"));
+    for l in j(&p["extract"]).lines() {
+        let t = l.trim();
+        if t.len() > 4 && t.starts_with("==") && t.ends_with("==") {
+            out += &format!("## {}\n", t.trim_matches('=').trim());
+        } else {
+            out += l;
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+fn wiki_search(v: &Value, host: &str) -> (String, usize) {
+    let pages = v["pages"].as_array().cloned().unwrap_or_default();
+    let mut out = String::new();
+    for p in &pages {
+        let desc = j(&p["description"]);
+        let ex = one_line(&html_text(&j(&p["excerpt"])));
+        out += &format!("- {}{}\n  {ex}\n  {host}/wiki/{}\n", j(&p["title"]), if desc.is_empty() { String::new() } else { format!(": {desc}") }, j(&p["key"]));
+    }
+    if pages.is_empty() {
+        out = "Tidak ada artikel yang cocok.\n".into();
+    } else {
+        out += "\n(Read an article: wikipedia with title.)\n";
+    }
+    (out, pages.len())
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn stackoverflow(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
+    let site = j(&a["site"]);
+    let api = "https://api.stackexchange.com/2.3";
+    if let Some(id) = a["id"].as_u64() {
+        let key = format!("stackoverflow {site} {id}");
+        if let Some(text) = cache_get(&key) {
+            return Ok(focus(&text, a, "dari cache".into(), max));
+        }
+        let q = get_json(&format!("{api}/questions/{id}?site={site}&filter=withbody"), &[], cancel)?;
+        let ans = get_json(&format!("{api}/questions/{id}/answers?site={site}&sort=votes&order=desc&pagesize=5&filter=withbody"), &[], cancel)?;
+        let text = se_question(&q, &ans).ok_or(format!("pertanyaan {id} tidak ada di {site}"))?;
+        cache_put(&key, &text);
+        return Ok(focus(&text, a, kb(text.len()), max));
+    }
+    let url = format!("{api}/search/advanced?order=desc&sort=relevance&q={}&site={site}&pagesize={}", enc(&j(&a["query"])), a["limit"].as_u64().unwrap_or(5));
+    let (text, n) = se_search(&get_json(&url, &[], cancel)?);
+    Ok(done(text, format!("{n} pertanyaan"), max))
+}
+
+fn se_search(v: &Value) -> (String, usize) {
+    let items = v["items"].as_array().cloned().unwrap_or_default();
+    let mut out = String::new();
+    for q in &items {
+        let tags: Vec<String> = q["tags"].as_array().map(|t| t.iter().map(j).collect()).unwrap_or_default();
+        let accepted = if q["accepted_answer_id"].is_number() { ", ada jawaban diterima" } else { "" };
+        out += &format!("- id {} · skor {} · {} jawaban{accepted}\n  {}\n  [{}] {}\n",
+            j(&q["question_id"]), j(&q["score"]), j(&q["answer_count"]), entities(&j(&q["title"])), tags.join(", "), j(&q["link"]));
+    }
+    if items.is_empty() {
+        out = "Tidak ada pertanyaan yang cocok.\n".into();
+    } else {
+        out += "\n(Read a question with its answers: stackoverflow with id.)\n";
+    }
+    if let Some(n) = v["quota_remaining"].as_u64().filter(|n| *n < 30) {
+        out += &format!("(Kuota Stack Exchange tanpa kunci tersisa {n} permintaan hari ini.)\n");
+    }
+    (out, items.len())
+}
+
+fn se_question(q: &Value, ans: &Value) -> Option<String> {
+    let q = q["items"].as_array()?.first()?;
+    let tags: Vec<String> = q["tags"].as_array().map(|t| t.iter().map(j).collect()).unwrap_or_default();
+    let mut out = format!("# {}\n{} · skor {} · [{}]\n\n{}\n", entities(&j(&q["title"])), j(&q["link"]), j(&q["score"]), tags.join(", "), html_text(&j(&q["body"])).trim());
+    for a in ans["items"].as_array().into_iter().flatten() {
+        let acc = if a["is_accepted"] == true { ", diterima" } else { "" };
+        out += &format!("\n## Jawaban (skor {}{acc})\n{}\n", j(&a["score"]), html_text(&j(&a["body"])).trim());
+    }
+    Some(out)
+}
+
+fn searxng(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
+    let base = key("searxng")?.trim_end_matches('/').to_string();
+    let mut url = format!("{base}/search?q={}&format=json", enc(&j(&a["query"])));
+    if let Some(c) = a["categories"].as_str() {
+        url += &format!("&categories={c}");
+    }
+    let v = get_json(&url, &[], cancel).map_err(|e| {
+        if e.starts_with("HTTP 403") { "HTTP 403: SearXNG menolak format JSON. Tambahkan `json` ke `search: formats:` di settings.yml instance itu.".into() } else { e }
+    })?;
+    let (text, n) = searx_results(&v, a["limit"].as_u64().unwrap_or(8) as usize);
+    Ok(done(text, format!("{n} hasil"), max))
+}
+
+fn searx_results(v: &Value, limit: usize) -> (String, usize) {
+    let mut out = String::new();
+    for x in v["answers"].as_array().into_iter().flatten() {
+        let t = if x.is_string() { j(x) } else { j(&x["answer"]) };
+        if !t.is_empty() {
+            out += &format!("Jawaban: {}\n", one_line(&t));
+        }
+    }
+    let items: Vec<&Value> = v["results"].as_array().into_iter().flatten().take(limit).collect();
+    for r in &items {
+        out += &format!("- {}\n  {}\n", one_line(&j(&r["title"])), j(&r["url"]));
+        let c = one_line(&j(&r["content"]));
+        if !c.is_empty() {
+            out += &format!("  {}\n", c.chars().take(400).collect::<String>());
+        }
+    }
+    if items.is_empty() && out.is_empty() {
+        out = "Tidak ada hasil.\n".into();
+    }
+    (out, items.len())
 }
 
 fn spider(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
@@ -1180,6 +1427,12 @@ mod tests {
     }
 
     #[test]
+    fn html_kode_pre_tetap_berindentasi() {
+        let h = "<p>Contoh   ini:</p><pre class=\"x\"><code>def f(x):\n    if x &lt; 1:\n        return 0  \n</code></pre><p>Lalu</p><pre></pre>";
+        assert_eq!(html_text(h), "Contoh ini:\n\n```\ndef f(x):\n    if x < 1:\n        return 0\n```\n\nLalu\n");
+    }
+
+    #[test]
     fn html_isi_utama_dan_judul_bagian() {
         let t = html_text(&halaman_panjang());
         assert!(t.starts_with("# Dok\n") && t.contains("## Bab 1\n") && t.contains("## Instalasi"), "{}", &t[..300]);
@@ -1225,6 +1478,85 @@ mod tests {
             let plain = focus(&t, &json!({}), String::new(), max);
             let f = focus(&t, &json!({"find": v[1]}), String::new(), max);
             println!("| {} | {} | {} | {}, {} | {} | {}, {} |", v[0], h.len(), t.len(), old.len(), old.contains(v[2]), plain.text.len(), f.text.len(), f.text.contains(v[2]));
+        }
+    }
+
+    #[test]
+    fn wikipedia_dan_stackoverflow_tanpa_kunci() {
+        // Bentuk asli API (2026-12-01), dipangkas.
+        let page = json!({"batchcomplete": true, "query": {"pages": [{"pageid": 1, "ns": 0, "title": "Tokio (software)",
+            "extract": "Tokio is a library.\n\n\n== History ==\nBegan in 2016.\n\n=== Later ===\nMore."}]}});
+        let t = wiki_page(&page, "https://en.wikipedia.org").unwrap();
+        assert!(t.starts_with("# Tokio (software)\nhttps://en.wikipedia.org/wiki/Tokio_(software)\n"), "{t}");
+        assert!(t.contains("## History\nBegan") && t.contains("## Later\n"), "{t}");
+        let missing = json!({"query": {"pages": [{"ns": 0, "title": "Xyz", "missing": true}]}});
+        assert!(wiki_page(&missing, "https://en.wikipedia.org").unwrap_err().contains("cari dulu"));
+        let search = json!({"pages": [{"id": 1, "key": "Tokio_(software)", "title": "Tokio (software)",
+            "excerpt": "<span class=\"searchmatch\">Tokio</span> is a software &amp; library", "description": "Rust library"}]});
+        let (t, n) = wiki_search(&search, "https://en.wikipedia.org");
+        assert_eq!(n, 1);
+        assert!(t.contains("- Tokio (software): Rust library\n  Tokio is a software & library\n  https://en.wikipedia.org/wiki/Tokio_(software)"), "{t}");
+        assert_eq!(wiki_url("https://id.m.wikipedia.org/wiki/Universitas_Padjadjaran#Sejarah"), Some(("id".into(), "Universitas Padjadjaran".into())));
+        assert_eq!(wiki_url("https://en.wikipedia.org/wiki/C%2B%2B"), Some(("en".into(), "C++".into())));
+        assert_eq!(percent_decode("%E2%9C%93%"), "✓%");
+
+        let se = json!({"items": [{"tags": ["rust", "rust-tokio"], "is_answered": true, "answer_count": 2, "accepted_answer_id": 9,
+            "score": 7, "link": "https://stackoverflow.com/questions/123/x", "title": "Why does &quot;spawn&quot; fail?", "question_id": 123}],
+            "has_more": true, "quota_max": 300, "quota_remaining": 12});
+        let (t, n) = se_search(&se);
+        assert_eq!(n, 1);
+        assert!(t.contains("id 123 · skor 7 · 2 jawaban, ada jawaban diterima\n  Why does \"spawn\" fail?\n  [rust, rust-tokio]"), "{t}");
+        assert!(t.contains("tersisa 12"), "{t}");
+        let q = json!({"items": [{"title": "T", "link": "L", "score": 3, "tags": ["rust"], "body": "<p>How?</p><pre><code>fn main() {}\n</code></pre>"}]});
+        let ans = json!({"items": [{"score": 10, "is_accepted": true, "body": "<p>Like <code>this</code>.</p>"}]});
+        let t = se_question(&q, &ans).unwrap();
+        assert!(t.contains("# T\nL · skor 3 · [rust]") && t.contains("fn main() {}") && t.contains("## Jawaban (skor 10, diterima)\nLike this."), "{t}");
+        assert!(se_question(&json!({"items": []}), &ans).is_none());
+        assert_eq!(question_id("https://stackoverflow.com/questions/58976/how-to"), Some(58976));
+
+        let sx = json!({"answers": [], "results": [{"title": "Tokio", "url": "https://tokio.rs/", "content": "An  asynchronous\nruntime", "engine": "duckduckgo"},
+            {"title": "B", "url": "https://b", "content": ""}]});
+        let (t, n) = searx_results(&sx, 1);
+        assert_eq!((t.as_str(), n), ("- Tokio\n  https://tokio.rs/\n  An asynchronous runtime\n", 1));
+    }
+
+    #[test]
+    fn wikipedia_dan_stackoverflow_argumen() {
+        let p = |n: &str, a: Value| prepare(n, &a).unwrap();
+        let (t, _, a) = p("wikipedia", json!({"query": "tokio", "lang": "ID"})).unwrap();
+        assert_eq!((t.as_str(), a["lang"].as_str(), a["limit"].as_u64()), ("wikipedia id: cari tokio", Some("id"), Some(5)));
+        let (_, _, a) = p("wikipedia", json!({"title": "https://de.wikipedia.org/wiki/Rust_(Programmiersprache)"})).unwrap();
+        assert_eq!((a["lang"].as_str(), a["title"].as_str()), (Some("de"), Some("Rust (Programmiersprache)")));
+        assert!(p("wikipedia", json!({"lang": "en"})).is_err());
+        assert!(p("wikipedia", json!({"query": "x", "lang": "en/../x"})).is_err());
+        let (t, _, a) = p("stackoverflow", json!({"query": "https://superuser.com/questions/42/x", "site": "superuser.com"})).unwrap();
+        assert_eq!((t.as_str(), a["id"].as_u64()), ("stackoverflow superuser: baca pertanyaan 42", Some(42)));
+        let (_, _, a) = p("stackoverflow", json!({"query": "E0382 borrow of moved value", "limit": "50", "find": "clone"})).unwrap();
+        assert_eq!((a["limit"].as_u64(), a["site"].as_str(), a["find"].as_str()), (Some(20), Some("stackoverflow"), Some("clone")));
+        assert!(p("stackoverflow", json!({"query": "x", "site": "a b"})).is_err());
+    }
+
+    /// Ke API asli: `cargo test web_gratis_asli -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn web_gratis_asli() {
+        let c = Cancel::default();
+        let call = |n: &str, a: Value| {
+            let (_, _, a) = prepare(n, &a).unwrap().unwrap();
+            let o = run(n, &a, 20_000, &c);
+            println!("== {n} {a} -> {} ({})\n{}\n", o.ok, o.summary, o.text.chars().take(700).collect::<String>());
+            assert!(o.ok, "{}", o.text);
+            o.text
+        };
+        assert!(call("wikipedia", json!({"query": "Universitas Padjadjaran", "lang": "id", "limit": 3})).contains("id.wikipedia.org/wiki/"));
+        let t = call("wikipedia", json!({"title": "Tokio (software)", "find": "who developed it"}));
+        assert!(t.contains("Lerche"), "{t}");
+        let t = call("stackoverflow", json!({"query": "tokio spawn future cannot be sent between threads", "limit": 3}));
+        let id = t.split("id ").nth(1).and_then(|r| r.split(' ').next()).unwrap().to_string();
+        assert!(call("stackoverflow", json!({"id": id})).contains("## Jawaban"));
+        if let Ok(u) = std::env::var("SEARXNG_URL") {
+            assert!(!u.is_empty());
+            assert!(call("searxng", json!({"query": "tokio rust runtime", "limit": 3})).contains("http"));
         }
     }
 
