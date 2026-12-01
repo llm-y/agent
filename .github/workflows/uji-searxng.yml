@@ -60,6 +60,21 @@ jobs:
           cd searxng-src
           "$V" -m pip install --use-pep517 --no-build-isolation -e .
 
+      # searx/valkeydb.py mengimpor `pwd` (hanya ada di Unix) di tingkat modul, padahal hanya dipakai saat
+      # koneksi Valkey gagal; Valkey mati secara bawaan. Di Windows diberi modul tiruan di venv.
+      - name: pwd tiruan (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          site=$("$V" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+          cat > "$site/pwd.py" <<'PY'
+          """Tiruan modul Unix `pwd` untuk SearXNG di Windows (dipakai hanya di jalur galat Valkey)."""
+          import collections, getpass
+          struct_passwd = collections.namedtuple("struct_passwd", "pw_name pw_passwd pw_uid pw_gid pw_gecos pw_dir pw_shell")
+          def getpwuid(uid):
+              return struct_passwd(getpass.getuser(), "x", uid, 0, "", "", "")
+          PY
+          "$V" -c 'import pwd; print("pwd tiruan:", pwd.__file__)'
+
       - name: settings.yml (JSON aktif, hanya 127.0.0.1)
         run: |
           key=$("$V" -c 'import secrets; print(secrets.token_hex(24))')
