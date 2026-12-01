@@ -28,8 +28,6 @@ jobs:
       run:
         shell: bash
     env:
-      XDG_STATE_HOME: ${{ runner.temp }}/state
-      XDG_CONFIG_HOME: ${{ runner.temp }}/config
       LLMY_UV: own
       PYTHONUTF8: "1"
     steps:
@@ -44,6 +42,10 @@ jobs:
           echo "B=$B" >> "$GITHUB_ENV"
           if command -v python3 >/dev/null && python3 -c '' 2>/dev/null; then P=python3; else P=python; fi
           echo "P=$P" >> "$GITHUB_ENV"
+          # Folder state/config terpisah; di Git Bash Windows `pwd -W` memberi D:/... yang dimengerti llmy dan bash.
+          T=$(cd "$RUNNER_TEMP" && (pwd -W 2>/dev/null || pwd))
+          echo "XDG_STATE_HOME=$T/state" >> "$GITHUB_ENV"
+          echo "XDG_CONFIG_HOME=$T/config" >> "$GITHUB_ENV"
 
       - name: llmy searxng install
         run: |
