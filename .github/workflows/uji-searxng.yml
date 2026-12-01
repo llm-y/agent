@@ -1,0 +1,85 @@
+# Uji manual: bisakah SearXNG dipasang dan dijalankan langsung dengan Python, tanpa container,
+# terutama di Windows yang tidak didukung resmi. Langkahnya mengikuti dokumentasi SearXNG
+# (git clone + venv + pip install -e .). Tidak memicu rilis.
+#
+# Lulus = server menjawab /search?format=json dengan JSON berisi "results". Jumlah hasil bisa 0
+# bila mesin pencari menolak alamat IP runner; itu dicetak, bukan dianggap gagal pasang.
+name: uji-searxng
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Python bawaan runner
+        run: |
+          if command -v python3 >/dev/null && python3 -c '' 2>/dev/null; then P=python3; else P=python; fi
+          echo "P=$P" >> "$GITHUB_ENV"
+          "$P" --version
+
+      - name: Ambil SearXNG
+        run: |
+          git clone --depth 1 https://github.com/searxng/searxng searxng-src
+          git -C searxng-src log -1 --format='%H %cs'
+
+      - name: Pasang di venv (langkah dokumentasi resmi)
+        run: |
+          "$P" -m venv venv
+          if [ -f venv/Scripts/python.exe ]; then V="$PWD/venv/Scripts/python.exe"; else V="$PWD/venv/bin/python"; fi
+          echo "V=$V" >> "$GITHUB_ENV"
+          "$V" -m pip install -U pip setuptools wheel pyyaml msgspec typing-extensions pybind11
+          cd searxng-src
+          "$V" -m pip install --use-pep517 --no-build-isolation -e .
+
+      - name: settings.yml (JSON aktif, hanya 127.0.0.1)
+        run: |
+          key=$("$V" -c 'import secrets; print(secrets.token_hex(24))')
+          cat > settings.yml <<EOF
+          use_default_settings: true
+          server:
+            secret_key: "$key"
+            bind_address: "127.0.0.1"
+            port: 8888
+            limiter: false
+          search:
+            formats: [html, json]
+          EOF
+          cat settings.yml | grep -v secret_key
+
+      - name: Jalankan dan cari
+        run: |
+          export SEARXNG_SETTINGS_PATH="$PWD/settings.yml"
+          (cd searxng-src && "$V" -m searx.webapp > ../searxng.log 2>&1 &)
+          up=0
+          for i in $(seq 1 90); do
+            if curl -sf -o /dev/null http://127.0.0.1:8888/; then up=1; break; fi
+            sleep 2
+          done
+          echo "server siap: $up (setelah $i percobaan)"
+          [ "$up" = 1 ] || exit 1
+          curl -s -o hasil.json -w "HTTP %{http_code}\n" "http://127.0.0.1:8888/search?q=rust+tokio+runtime&format=json"
+          "$V" - <<'PY'
+          import json
+          v = json.load(open("hasil.json", encoding="utf-8"))
+          print("hasil:", len(v["results"]))
+          print("mesin tidak menjawab:", v.get("unresponsive_engines"))
+          for r in v["results"][:5]:
+              print("-", r.get("title"), r.get("url"))
+          PY
+
+      - name: Log server
+        if: always()
+        run: tail -n 80 searxng.log 2>/dev/null || echo "(tidak ada log)"
