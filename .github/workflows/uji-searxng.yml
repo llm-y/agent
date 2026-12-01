@@ -8,6 +8,10 @@ name: uji-searxng
 
 on:
   workflow_dispatch:
+    inputs:
+      os:
+        description: Daftar runner (JSON)
+        default: '["windows-latest", "ubuntu-latest", "macos-latest"]'
 
 permissions:
   contents: read
@@ -17,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(inputs.os) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
@@ -30,10 +34,30 @@ jobs:
           echo "P=$P" >> "$GITHUB_ENV"
           "$P" --version
 
-      - name: Ambil SearXNG
+      # Repo SearXNG memuat utils/templates/etc/httpd/sites-available/searxng.conf:socket; ':' dilarang
+      # di nama file Windows, jadi clone biasa gagal checkout. Folder itu hanya contoh konfigurasi Apache.
+      - name: Ambil SearXNG (tanpa contoh konfigurasi Apache)
         run: |
-          git clone --depth 1 https://github.com/searxng/searxng searxng-src
-          git -C searxng-src log -1 --format='%H %cs'
+          if git clone --depth 1 --no-checkout https://github.com/searxng/searxng searxng-src \
+             && git -C searxng-src sparse-checkout set --no-cone '/*' '!/utils/templates/etc/httpd/' \
+             && git -C searxng-src checkout; then
+            echo "CARA: git sparse-checkout"
+            git -C searxng-src log -1 --format='%H %cs'
+          else
+            # Cadangan: arsip GitHub diekstrak dengan Python, nama file ber-':' dilewati.
+            echo "CARA: arsip tar.gz (sparse-checkout gagal)"
+            rm -rf searxng-src
+            curl -sSL -o src.tgz https://codeload.github.com/searxng/searxng/tar.gz/refs/heads/master
+            "$P" - <<'PY'
+          import os, tarfile
+          with tarfile.open("src.tgz") as t:
+              ms = [m for m in t.getmembers() if ":" not in m.name]
+              root = ms[0].name.split("/")[0]
+              t.extractall(".", members=ms, filter="data")
+          os.rename(root, "searxng-src")
+          print("diekstrak, dilewati:", len(t.getmembers()) - len(ms))
+          PY
+          fi
 
       - name: Pasang di venv (langkah dokumentasi resmi)
         run: |
