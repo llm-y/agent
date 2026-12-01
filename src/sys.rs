@@ -76,12 +76,41 @@ pub fn spawn_detached(c: &mut Command) -> std::io::Result<std::process::Child> {
     c.process_group(0).spawn()
 }
 
+/// Windows mewariskan semua handle yang bisa diwariskan ke proses anak, termasuk stdout/stderr llmy
+/// sendiri. Server yang hidup lebih lama dari llmy lalu memegang pipa itu, dan program yang membaca
+/// keluaran `llmy -p` menunggu selamanya (terlihat di CI). Selama spawn, ketiga handle itu dibuat tidak
+/// diwariskan, lalu dipulihkan.
 #[cfg(windows)]
 pub fn spawn_detached(c: &mut Command) -> std::io::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
+    type Handle = *mut std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(n: u32) -> Handle;
+        fn GetHandleInformation(h: Handle, flags: *mut u32) -> i32;
+        fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> i32;
+    }
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    c.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP).spawn()
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    let mut off = vec![];
+    for n in [-10i32, -11, -12] {
+        // SAFETY: GetStdHandle tidak menyentuh memori; flags menunjuk ke variabel lokal yang valid.
+        unsafe {
+            let h = GetStdHandle(n as u32);
+            let mut flags = 0u32;
+            if !h.is_null() && h as isize != -1 && GetHandleInformation(h, &mut flags) != 0 && flags & HANDLE_FLAG_INHERIT != 0 {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                off.push(h);
+            }
+        }
+    }
+    let r = c.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP).spawn();
+    for h in off {
+        // SAFETY: handle yang sama, masih milik proses ini.
+        unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+    }
+    r
 }
 
 /// Proses pemasang dalam grup sendiri, supaya pembatalan mematikan turunannya juga.

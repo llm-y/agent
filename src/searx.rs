@@ -276,16 +276,19 @@ pub fn start(d: &Path, cancel: &Cancel) -> Result<u16, String> {
     Err(format!("SearXNG tidak menjawab dalam 90 detik: {}", tail(&d.join("searxng.log"))))
 }
 
+/// Matikan server milik llmy; menunggu (paling lama 10 detik) sampai portnya benar-benar tertutup.
 pub fn stop(d: &Path) -> bool {
     let pid = std::fs::read_to_string(d.join("searxng.pid")).ok().and_then(|s| s.trim().parse::<u32>().ok());
     let _ = std::fs::remove_file(d.join("searxng.pid"));
-    match pid {
-        Some(pid) => {
-            sys::kill_tree(pid);
-            true
+    let Some(pid) = pid else { return false };
+    sys::kill_tree(pid);
+    if let Some(p) = port(d) {
+        let t = Instant::now();
+        while alive(p) && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(100));
         }
-        None => false,
     }
+    true
 }
 
 /// Hentikan dan hapus seluruh folder (uv milik llmy, Python, SearXNG).
