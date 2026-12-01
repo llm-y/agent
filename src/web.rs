@@ -35,6 +35,49 @@ pub fn secret(k: &str) -> Option<String> {
     env(k).or_else(|| SAVED.get_or_init(|| crate::api::Config::load().web).get(k).cloned())
 }
 
+/// Tool pencarian web umum yang aktif (SearXNG atau layanan berkunci).
+pub fn search_tool() -> Option<&'static str> {
+    ["searxng", "tavily", "exa", "linkup"].into_iter().find(|t| key_for(t).and_then(secret).is_some())
+}
+
+/// Nama tool internet (yang selalu ada maupun yang berkunci).
+pub fn is_web(name: &str) -> bool {
+    ["curl", "github", "openalex", "doi", "spider", "wikipedia", "stackoverflow"].contains(&name) || key_for(name).is_some()
+}
+
+/// Cara mengaktifkan pencarian web, untuk pengguna (UI) dan model (system prompt, tool).
+pub const HOW_TO_SEARCH: &str = "llmy searxng install (atau /setup -> Kunci tool internet -> SearXNG)";
+
+/// Halaman hasil mesin pencari: diblokir untuk program (DuckDuckGo 202 "anomaly", Google CAPTCHA), jadi tidak diambil.
+fn search_page(u: &Url) -> bool {
+    let h = u.host.trim_start_matches("www.");
+    let p = u.path.as_str();
+    let google = h.split('.').next() == Some("google") && (p.starts_with("/search") || p.starts_with("/webhp"));
+    google
+        || (h == "bing.com" && p.starts_with("/search"))
+        || h == "html.duckduckgo.com"
+        || h == "lite.duckduckgo.com"
+        || (h == "duckduckgo.com" && (p.starts_with("/?") || p.starts_with("/html") || p.starts_with("/lite")))
+        || h == "search.yahoo.com"
+        || (h == "startpage.com" && p.contains("search"))
+        || (h == "search.brave.com" && p.starts_with("/search"))
+        || (h.split('.').next() == Some("yandex") && p.starts_with("/search"))
+        || (h == "baidu.com" && p.starts_with("/s?"))
+        || (h == "ecosia.org" && p.starts_with("/search"))
+        || (h == "mojeek.com" && p.starts_with("/search"))
+}
+
+fn search_page_error() -> String {
+    match search_tool() {
+        Some(t) => format!("Search engine result pages block programs; nothing was fetched. Use the {t} tool to search the web."),
+        None => format!(
+            "Search engine result pages block programs; nothing was fetched. No web search tool is configured. Use wikipedia, \
+             stackoverflow, or github instead, or fetch a known documentation URL with curl. If the task needs current web \
+             information, tell the user they can enable free web search with: {HOW_TO_SEARCH}"
+        ),
+    }
+}
+
 fn key_for(tool: &str) -> Option<&'static str> {
     KEYS.iter().find(|(t, _)| *t == tool).map(|(_, k)| *k)
 }
@@ -162,7 +205,9 @@ fn prepare_inner(name: &str, a: &Value) -> Result<Call, String> {
     let (mut title, mut args) = match name {
         "curl" => {
             let url = need(a, "url")?;
-            split_url(&url)?;
+            if search_page(&split_url(&url)?) {
+                return Err(search_page_error());
+            }
             let method = str_of(a, "method").unwrap_or("GET".into()).to_ascii_uppercase();
             if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"].contains(&method.as_str()) {
                 return Err(format!("method {method} tidak didukung"));
@@ -201,7 +246,9 @@ fn prepare_inner(name: &str, a: &Value) -> Result<Call, String> {
         }
         "spider" => {
             let url = need(a, "url")?;
-            split_url(&url)?;
+            if search_page(&split_url(&url)?) {
+                return Err(search_page_error());
+            }
             let depth = int_of(a, "depth").unwrap_or(1).min(3);
             let limit = int_of(a, "limit").unwrap_or(5).clamp(1, 30);
             (format!("spider {url} (kedalaman {depth}, maks. {limit} halaman)"), json!({"url": url, "depth": depth, "limit": limit}))
@@ -487,8 +534,10 @@ fn fetch(method: &str, url: &str, headers: &[(&str, String)], body: &str, follow
     Err("terlalu banyak pengalihan".into())
 }
 
+/// Pengalihan diikuti (repo GitHub yang berganti nama dialihkan 301 ke `/repositories/<id>`; W02: 8 kali gagal
+/// berturut-turut lalu berhenti). `fetch` tidak membawa header ke host lain atau turun ke http.
 fn get_json(url: &str, headers: &[(&str, String)], cancel: &Cancel) -> Result<Value, String> {
-    let r = fetch("GET", url, headers, "", false, cancel)?;
+    let r = fetch("GET", url, headers, "", true, cancel)?;
     serde_json::from_str(&r.body).map_err(|e| format!("balasan bukan JSON: {e}"))
 }
 
@@ -1528,6 +1577,20 @@ mod tests {
             {"title": "B", "url": "https://b", "content": ""}]});
         let (t, n) = searx_results(&sx, 1);
         assert_eq!((t.as_str(), n), ("- Tokio\n  https://tokio.rs/\n  An asynchronous runtime\n", 1));
+    }
+
+    #[test]
+    fn halaman_mesin_pencari_dikenali() {
+        let sp = |u: &str| search_page(&split_url(u).unwrap());
+        for u in ["https://www.google.com/search?q=x", "https://google.co.id/search?q=x", "https://html.duckduckgo.com/html/?q=x",
+                  "https://duckduckgo.com/?q=x", "https://www.bing.com/search?q=x", "https://search.brave.com/search?q=x",
+                  "https://search.yahoo.com/search?p=x", "https://www.baidu.com/s?wd=x"] {
+            assert!(sp(u), "{u}");
+        }
+        for u in ["https://docs.rs/tokio", "https://www.google.com/maps", "https://duckduckgo.com/about", "https://github.com/search-x",
+                  "https://crates.io/search?q=tokio", "https://bing.com.example.org/search"] {
+            assert!(!sp(u), "{u}");
+        }
     }
 
     #[test]

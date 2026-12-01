@@ -142,6 +142,9 @@ pub struct Agent {
     /// Agent dibuat; untuk `-p` di benchmark, sama dengan batas waktu pemanggil.
     pub budget: Option<(std::time::Instant, std::time::Duration)>,
     wrapped: bool,
+    /// Tool internet gagal di giliran ini; saran pencarian web sudah ditampilkan di proses ini.
+    web_fail: bool,
+    search_hinted: bool,
 }
 
 enum GateEnd {
@@ -222,6 +225,15 @@ pub(crate) fn system_prompt(cwd: &std::path::Path, rules: &str, checks: &[Check]
     );
     // Bagian di atas sama untuk semua proyek, jadi bisa di-cache penyedia (prefix caching);
     // yang berbeda per proyek ada di bawah.
+    // Tanpa pencarian web, model kecil menebak versi terbaru dari ingatannya; minta ia berterus terang.
+    if crate::web::search_tool().is_none() {
+        s += &format!(
+            "\nNo web search tool is available (only wikipedia, stackoverflow, github, openalex, and curl for a known URL). If a task \
+             needs current information from the web, such as the latest version of a library, say so instead of guessing, and tell \
+             the user they can enable free web search with: {}",
+            crate::web::HOW_TO_SEARCH
+        );
+    }
     if !checks.is_empty() {
         let c: Vec<String> = checks.iter().map(|c| c.describe()).collect();
         s += &format!("\nAfter each step that changes files, llmy runs these checks itself and appends the result to your edit's tool result: {}. Fix every error they report. A file content that already failed a check is rejected if written again.", c.join("; "));
@@ -254,6 +266,7 @@ impl Agent {
                 .map(|s| (std::time::Instant::now(), std::time::Duration::from_secs(s))),
             wrapped: false, seen: Default::default(), repo: None, views: Default::default(), stubbed: Default::default(),
             reread: crate::provider::env("LLMY_REREAD").is_none_or(|v| v != "off"),
+            web_fail: false, search_hinted: false,
         };
         // JSON skema + pembungkus per provider (perkiraan).
         a.schema_bytes = a.tools.to_string().len() * 11 / 10;
@@ -351,6 +364,7 @@ impl Agent {
             match cmd {
                 Cmd::User(s) => {
                     self.turn_log.clear();
+                    self.web_fail = false;
                     self.stat = crate::metrics::Turn { start: Some(std::time::Instant::now()), ..Default::default() };
                     let s = self.context(s);
                     let end = if self.flow == Flow::Bdi {
@@ -373,6 +387,15 @@ impl Agent {
                         if self.undo.len() > UNDO_MAX {
                             self.undo.remove(0);
                         }
+                    }
+                    // Model kecil tidak menyampaikan saran ini walau diminta system prompt (W02: 0/20), jadi llmy
+                    // sendiri yang memberi tahu, sekali per proses, bila tool internet gagal tanpa pencarian web.
+                    if self.web_fail && !self.search_hinted && crate::web::search_tool().is_none() {
+                        self.search_hinted = true;
+                        self.send(Ev::Info(format!(
+                            "Tool internet gagal dipakai, dan pencarian web belum aktif. Aktifkan gratis, tanpa kunci: {}",
+                            crate::web::HOW_TO_SEARCH
+                        )));
                     }
                 }
                 Cmd::Undo => self.undo(),
@@ -817,6 +840,9 @@ impl Agent {
                 } else {
                     let before = self.vmem.pending();
                     let (o, s) = self.call(c, &mut history);
+                    if !o.ok && crate::web::is_web(c["function"]["name"].as_str().unwrap_or("")) {
+                        self.web_fail = true;
+                    }
                     if self.vmem.pending() > before {
                         last_write = Some(i);
                     }

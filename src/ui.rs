@@ -252,6 +252,25 @@ struct Ui {
     setup: bool,
 }
 
+/// Saran memasang pencarian web bila belum ada, paling sering sekali sehari (berkas penanda di folder state).
+fn search_hint() -> Option<String> {
+    if crate::web::search_tool().is_some() || crate::provider::env("LLMY_SEARCH_HINT").as_deref() == Some("off") {
+        return None;
+    }
+    let f = crate::sys::state_dir()?.join("saran-cari");
+    let age = std::fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    if age.is_some_and(|a| a < Duration::from_secs(20 * 3600)) {
+        return None;
+    }
+    std::fs::create_dir_all(f.parent()?).ok()?;
+    std::fs::write(&f, "").ok()?;
+    Some(format!(
+        "Pencarian web belum aktif: model tidak bisa mencari info terbaru di internet. Aktifkan gratis, tanpa kunci: {}. \
+         Sembunyikan: LLMY_SEARCH_HINT=off",
+        crate::web::HOW_TO_SEARCH
+    ))
+}
+
 pub fn restore() {
     let _ = execute!(io::stdout(), event::DisableBracketedPaste);
     let _ = terminal::disable_raw_mode();
@@ -512,6 +531,9 @@ impl Ui {
             Row::new(DIM, &format!("  {dir}"), w),
         ]);
         self.blank();
+        if let Some(h) = search_hint() {
+            self.lines(YELLOW, "  ", &h);
+        }
     }
 
     fn lines(&mut self, style: &'static str, first: &str, text: &str) {
