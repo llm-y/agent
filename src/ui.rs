@@ -720,9 +720,16 @@ impl Ui {
         self.flush()?;
         let mut later = vec![];
         let r = crate::setup::wizard(
-            Box::new(|| loop {
-                match rx.recv() {
-                    Ok(Ev::Term(e)) => return Ok(e),
+            Box::new(|t| loop {
+                let r = match t {
+                    Some(t) => match rx.recv_timeout(t) {
+                        Err(RecvTimeoutError::Timeout) => return Ok(None),
+                        r => r.map_err(|_| ()),
+                    },
+                    None => rx.recv().map_err(|_| ()),
+                };
+                match r {
+                    Ok(Ev::Term(e)) => return Ok(Some(e)),
                     Ok(Ev::TermClosed) | Err(_) => {
                         later.push(Ev::TermClosed);
                         return Err("terminal tertutup".into());

@@ -68,6 +68,32 @@ pub fn shell() -> Command {
     Command::new(path.unwrap_or_else(|| "bash".into()))
 }
 
+/// Jalankan proses yang tetap hidup setelah llmy keluar dan tidak ikut terkena Ctrl-C di terminal
+/// (server SearXNG milik llmy). Di Unix jadi pemimpin grup sendiri, jadi `kill_tree(pid)` mematikannya.
+#[cfg(unix)]
+pub fn spawn_detached(c: &mut Command) -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    c.process_group(0).spawn()
+}
+
+#[cfg(windows)]
+pub fn spawn_detached(c: &mut Command) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    c.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP).spawn()
+}
+
+/// Proses pemasang dalam grup sendiri, supaya pembatalan mematikan turunannya juga.
+#[cfg(unix)]
+pub fn own_group(c: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    c.process_group(0);
+}
+
+#[cfg(windows)]
+pub fn own_group(_: &mut Command) {}
+
 /// Sinyal berhenti: jalankan `f`, lalu keluar. Di Windows Ctrl-C sudah sampai ke
 /// seluruh proses di konsol yang sama, jadi tidak perlu apa-apa.
 #[cfg(unix)]

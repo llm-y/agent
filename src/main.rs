@@ -17,6 +17,7 @@ mod openai;
 mod perm;
 mod provider;
 mod rules;
+mod searx;
 mod session;
 mod setup;
 mod sys;
@@ -54,6 +55,8 @@ Pakai:
                            Cohere, NVIDIA NIM, Cloudflare Workers AI, Z.ai, Gemini, Kilo; juga
                            DeepSeek berbayar) dan kunci tool internet. Di dalam llmy: /setup.
                            Dibuka sendiri bila belum ada provider dan Ollama tidak jalan
+  llmy searxng [perintah]  SearXNG lokal untuk pencarian web tanpa kunci: install (uv, Python, dan
+                           SearXNG tanpa admin), start, stop, status, remove
 
 Opsi:
   -m, --model <nama>   model (env LLMY_MODEL, bawaan qwen3.5:9b atau profil bawaan)
@@ -218,6 +221,9 @@ fn main() {
     let sub = |i: usize| raw_args.get(i).map(String::as_str);
     if sub(1) == Some("setup") || (sub(1) == Some("api") && sub(2) == Some("setup")) {
         std::process::exit(setup::cli());
+    }
+    if sub(1) == Some("searxng") {
+        std::process::exit(searx::cli(&raw_args[2..]));
     }
     if sub(1) == Some("stats") {
         std::process::exit(metrics::cli());

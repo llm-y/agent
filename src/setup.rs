@@ -9,6 +9,7 @@ use crate::ui::sanitize;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::{execute, terminal};
 use std::io::{IsTerminal, Write};
+use std::time::Duration;
 
 const RST: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -142,7 +143,8 @@ pub fn find(name: &str) -> Option<&'static Free> {
 
 /// Sumber tombol: terminal langsung (`llmy setup`), atau antrean event UI (`/setup` di chat), karena di
 /// sana thread UI yang membaca terminal.
-pub type Keys<'a> = Box<dyn FnMut() -> Result<Event, String> + 'a>;
+/// `None` = tunggu sampai ada event; `Some(t)` = paling lama `t`, lalu `Ok(None)`.
+pub type Keys<'a> = Box<dyn FnMut(Option<Duration>) -> Result<Option<Event>, String> + 'a>;
 
 struct Screen<'a> {
     out: std::io::Stderr,
@@ -194,34 +196,46 @@ enum Key {
 
 impl Screen<'_> {
     fn key(&mut self) -> Result<Key, String> {
-        key_of(&mut self.keys)
+        loop {
+            if let Some(e) = (self.keys)(None)?
+                && let Some(k) = to_key(e)
+            {
+                return k;
+            }
+        }
+    }
+
+    /// Satu tombol bila ada dalam `t`; dipakai saat pekerjaan panjang berjalan (Esc membatalkan).
+    fn poll(&mut self, t: Duration) -> Result<Option<Key>, String> {
+        match (self.keys)(Some(t))? {
+            Some(e) => to_key(e).transpose(),
+            None => Ok(None),
+        }
     }
 }
 
-fn key_of(keys: &mut Keys) -> Result<Key, String> {
-    loop {
-        match keys()? {
-            Event::Key(k) if k.kind != KeyEventKind::Release => {
-                let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-                return Ok(match k.code {
-                    KeyCode::Char('c') | KeyCode::Char('d') if ctrl => return Err("dibatalkan".into()),
-                    KeyCode::Char('u') if ctrl => Key::Paste("\u{15}".into()),
-                    KeyCode::Char(c) if !ctrl => Key::Char(c),
-                    KeyCode::Backspace => Key::Back,
-                    KeyCode::Up => Key::Up,
-                    KeyCode::Down => Key::Down,
-                    KeyCode::PageUp => Key::PageUp,
-                    KeyCode::PageDown => Key::PageDown,
-                    KeyCode::Enter => Key::Enter,
-                    KeyCode::Esc => Key::Esc,
-                    _ => continue,
-                });
+fn to_key(e: Event) -> Option<Result<Key, String>> {
+    Some(Ok(match e {
+        Event::Key(k) if k.kind != KeyEventKind::Release => {
+            let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+            match k.code {
+                KeyCode::Char('c') | KeyCode::Char('d') if ctrl => return Some(Err("dibatalkan".into())),
+                KeyCode::Char('u') if ctrl => Key::Paste("\u{15}".into()),
+                KeyCode::Char(c) if !ctrl => Key::Char(c),
+                KeyCode::Backspace => Key::Back,
+                KeyCode::Up => Key::Up,
+                KeyCode::Down => Key::Down,
+                KeyCode::PageUp => Key::PageUp,
+                KeyCode::PageDown => Key::PageDown,
+                KeyCode::Enter => Key::Enter,
+                KeyCode::Esc => Key::Esc,
+                _ => return None,
             }
-            Event::Paste(s) => return Ok(Key::Paste(s)),
-            Event::Resize(..) => return Ok(Key::Redraw),
-            _ => {}
         }
-    }
+        Event::Paste(s) => Key::Paste(s),
+        Event::Resize(..) => Key::Redraw,
+        _ => return None,
+    }))
 }
 
 pub struct Item {
@@ -560,7 +574,7 @@ pub struct WebKey {
 // Paket gratis diperiksa di dokumentasi resmi 2026-12-01 (Tavily dan Firecrawl 1.000 kredit/bulan,
 // Exa dan Linkup kredit bulanan); angkanya sering berubah, jadi tidak ditulis di layar.
 pub const WEB: [WebKey; 8] = [
-    WebKey { var: "SEARXNG_URL", label: "SearXNG (tanpa kunci)", note: "mesin pencari web umum yang Anda jalankan sendiri; isi alamatnya", url: "https://docs.searxng.org (mis. docker, lihat manual llmy)", then: None, secret: false },
+    WebKey { var: "SEARXNG_URL", label: "SearXNG (tanpa kunci)", note: "pencarian web umum; llmy bisa memasangnya (tanpa admin)", url: "https://docs.searxng.org", then: None, secret: false },
     WebKey { var: "TAVILY_API_KEY", label: "Tavily", note: "pencarian web + jawaban singkat · ada paket gratis bulanan", url: "https://app.tavily.com", then: None, secret: true },
     WebKey { var: "EXA_API_KEY", label: "Exa", note: "pencarian web menurut makna · ada kredit gratis", url: "https://dashboard.exa.ai", then: None, secret: true },
     WebKey { var: "LINKUP_API_KEY", label: "Linkup", note: "pencarian web dengan sumber · ada kredit gratis bulanan", url: "https://app.linkup.so", then: None, secret: true },
@@ -596,47 +610,173 @@ fn web(scr: &mut Screen, how: Use) -> Result<bool, String> {
             return Ok(saved);
         };
         let w = &WEB[i];
-        let head: Vec<(&str, String)> = vec![
-            (BOLD, w.label.to_string()),
-            ("", format!("  Buat kunci di: {}", w.url)),
-            (DIM, format!("  {}", w.note)),
-        ];
-        let mut cfg = Config::load_strict()?;
-        let prompt = match cfg.web.get(w.var) {
-            Some(k) if !w.secret => format!("{} (Enter = tetap {k}, - = hapus): ", w.var),
-            Some(k) => format!("{} (Enter = tetap {}, - = hapus): ", w.var, api::mask(k)),
-            None => format!("{}: ", w.var),
-        };
-        let Some(k) = input(scr, &head, &prompt, w.secret)? else { continue };
-        let msg = match k.as_str() {
-            "" => continue,
-            "-" => {
-                cfg.web.remove(w.var);
-                if let Some((z, _)) = w.then {
-                    cfg.web.remove(z);
-                }
-                format!("✓ {} dihapus", w.label)
-            }
-            _ if w.var.ends_with("_URL") && !(k.starts_with("http://") || k.starts_with("https://")) => {
-                flash = Some(format!("✗ {} harus diawali http:// atau https://", w.var));
-                continue;
-            }
-            _ => {
-                cfg.web.insert(w.var.into(), k.trim_end_matches('/').to_string());
-                if let Some((z, what)) = w.then {
-                    let had = cfg.web.get(z).cloned().unwrap_or_default();
-                    let p = if had.is_empty() { format!("{what}: ") } else { format!("{what} (Enter = {had}): ") };
-                    if let Some(v) = input(scr, &head, &p, false)?.filter(|v| !v.is_empty()) {
-                        cfg.web.insert(z.into(), v);
-                    }
-                }
-                format!("✓ {} tersimpan", w.label)
-            }
-        };
-        cfg.save()?;
-        saved = true;
-        flash = Some(msg);
+        let r = if w.var == "SEARXNG_URL" { searxng(scr)? } else { enter_key(scr, w)? };
+        if let Some((s, m)) = r {
+            saved |= s;
+            flash = Some(m);
+        }
     }
+}
+
+/// Isi kunci (atau alamat) satu layanan. Some((tersimpan, pesan)) bila ada yang perlu ditampilkan.
+fn enter_key(scr: &mut Screen, w: &WebKey) -> Result<Option<(bool, String)>, String> {
+    let head: Vec<(&str, String)> = vec![
+        (BOLD, w.label.to_string()),
+        ("", format!("  Buat kunci di: {}", w.url)),
+        (DIM, format!("  {}", w.note)),
+    ];
+    let mut cfg = Config::load_strict()?;
+    let prompt = match cfg.web.get(w.var) {
+        Some(k) if !w.secret => format!("{} (Enter = tetap {k}, - = hapus): ", w.var),
+        Some(k) => format!("{} (Enter = tetap {}, - = hapus): ", w.var, api::mask(k)),
+        None => format!("{}: ", w.var),
+    };
+    let Some(k) = input(scr, &head, &prompt, w.secret)? else { return Ok(None) };
+    let msg = match k.as_str() {
+        "" => return Ok(None),
+        "-" => {
+            cfg.web.remove(w.var);
+            if let Some((z, _)) = w.then {
+                cfg.web.remove(z);
+            }
+            format!("✓ {} dihapus", w.label)
+        }
+        _ if w.var.ends_with("_URL") && !(k.starts_with("http://") || k.starts_with("https://")) => {
+            return Ok(Some((false, format!("✗ {} harus diawali http:// atau https://", w.var))));
+        }
+        _ => {
+            cfg.web.insert(w.var.into(), k.trim_end_matches('/').to_string());
+            if let Some((z, what)) = w.then {
+                let had = cfg.web.get(z).cloned().unwrap_or_default();
+                let p = if had.is_empty() { format!("{what}: ") } else { format!("{what} (Enter = {had}): ") };
+                if let Some(v) = input(scr, &head, &p, false)?.filter(|v| !v.is_empty()) {
+                    cfg.web.insert(z.into(), v);
+                }
+            }
+            format!("✓ {} tersimpan", w.label)
+        }
+    };
+    cfg.save()?;
+    Ok(Some((true, msg)))
+}
+
+// ---- SearXNG milik llmy ----
+
+#[derive(Clone, Copy)]
+enum Sx {
+    Install,
+    Start,
+    Stop,
+    Remove,
+    Manual,
+}
+
+/// SearXNG: pasang otomatis (uv + Python + SearXNG, tanpa admin), kelola, atau isi alamat sendiri.
+fn searxng(scr: &mut Screen) -> Result<Option<(bool, String)>, String> {
+    let w = WEB.iter().find(|w| w.var == "SEARXNG_URL").expect("SEARXNG_URL di WEB");
+    let Some(d) = crate::searx::dir() else { return enter_key(scr, w) };
+    let mut flash = None::<String>;
+    loop {
+        let it = |l: &str, n: String| Item { label: format!("{l:<20}"), note: n };
+        let mut menu: Vec<(Sx, Item)> = vec![];
+        match crate::searx::port(&d) {
+            None => menu.push((Sx::Install, it("Pasang otomatis", "disarankan: uv, Python 3.12, SearXNG; tanpa admin, ±300 MB".into()))),
+            Some(p) => {
+                let st = if crate::searx::alive(p) { format!("jalan di {}", crate::searx::url(p)) } else { "mati; dinyalakan otomatis saat dipakai".into() };
+                menu.push((Sx::Start, it("Nyalakan", st)));
+                menu.push((Sx::Stop, it("Hentikan", String::new())));
+                menu.push((Sx::Install, it("Pasang ulang", "ambil SearXNG terbaru".into())));
+                menu.push((Sx::Remove, it("Hapus pemasangan", format!("folder {}", d.display()))));
+            }
+        }
+        menu.push((Sx::Manual, it("Isi alamat sendiri", "SearXNG yang sudah Anda jalankan sendiri".into())));
+        let (acts, items): (Vec<Sx>, Vec<Item>) = menu.into_iter().unzip();
+        let title = flash.take().unwrap_or_else(|| "SearXNG: pencarian web umum tanpa kunci".into());
+        let Some(i) = pick(scr, &title, "↑↓ atau 1-9 pilih · Enter lanjut · Esc kembali", &items, false)? else { return Ok(None) };
+        let cancel = Cancel::default();
+        match acts[i] {
+            Sx::Manual => return enter_key(scr, w),
+            Sx::Stop => {
+                flash = Some(if crate::searx::stop(&d) { "✓ SearXNG dihentikan".into() } else { "SearXNG tidak sedang dijalankan oleh llmy".into() })
+            }
+            Sx::Start => {
+                scr.draw(&[(DIM, "Menyalakan SearXNG…".into())]);
+                flash = Some(match crate::searx::start(&d, &cancel) {
+                    Ok(p) => format!("✓ SearXNG jalan di {}", crate::searx::url(p)),
+                    Err(e) => format!("✗ {e}"),
+                });
+            }
+            Sx::Remove => {
+                let yes = [Item { label: "Ya, hapus".into(), note: format!("{} beserta uv dan Python milik llmy", d.display()) }, Item { label: "Batal".into(), note: String::new() }];
+                if pick(scr, "Hapus SearXNG?", "1/2 · Enter · Esc kembali", &yes, false)? == Some(0) {
+                    crate::searx::forget_url(&d)?;
+                    crate::searx::remove(&d)?;
+                    return Ok(Some((true, "✓ SearXNG dihapus".into())));
+                }
+            }
+            Sx::Install => {
+                let yes = [
+                    Item { label: "Ya, pasang".into(), note: "uv (bila belum ada), Python 3.12, SearXNG dari GitHub, paket dari PyPI".into() },
+                    Item { label: "Batal".into(), note: String::new() },
+                ];
+                let title = format!("Pasang SearXNG di {}?", d.display());
+                if pick(scr, &title, "1/2 · Enter · Esc kembali · tanpa hak admin; hanya untuk komputer ini (127.0.0.1)", &yes, false)? != Some(0) {
+                    continue;
+                }
+                match install_progress(scr)? {
+                    Ok(u) => {
+                        crate::searx::save_url(&u)?;
+                        return Ok(Some((true, format!("✓ SearXNG terpasang dan jalan di {u}"))));
+                    }
+                    Err(e) => flash = Some(format!("✗ {} (log: {})", e.chars().take(200).collect::<String>(), d.join("install.log").display())),
+                }
+            }
+        }
+    }
+}
+
+/// Pemasangan di thread lain; layar menampilkan langkah dan baris keluaran terakhir. Esc membatalkan.
+fn install_progress(scr: &mut Screen) -> Result<Result<String, String>, String> {
+    use crate::searx::{Prog, STEPS};
+    let cancel = std::sync::Arc::new(Cancel::default());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let c = cancel.clone();
+    let h = std::thread::spawn(move || {
+        let mut p = |x: Prog| {
+            let _ = tx.send(x);
+        };
+        crate::searx::install(&mut p, &c)
+    });
+    let (mut step, mut line, t) = (0, String::new(), std::time::Instant::now());
+    loop {
+        while let Ok(x) = rx.try_recv() {
+            match x {
+                Prog::Step(i) => step = i,
+                Prog::Line(l) => line = l,
+            }
+        }
+        let mut lines: Vec<(&str, String)> = vec![(BOLD, format!("Memasang SearXNG… {} dtk", t.elapsed().as_secs()))];
+        for (i, s) in STEPS.iter().enumerate() {
+            let (st, m) = if i < step { (GREEN, "✓") } else if i == step { ("", "›") } else { (DIM, "·") };
+            lines.push((st, format!("  {m} {s}")));
+        }
+        lines.push((DIM, format!("    {line}")));
+        lines.push((DIM, if cancel.is_set() { "Membatalkan…".into() } else { "Esc batal".into() }));
+        scr.draw(&lines);
+        if h.is_finished() {
+            break;
+        }
+        match scr.poll(Duration::from_millis(200)) {
+            Ok(Some(Key::Esc)) => cancel.cancel(),
+            Ok(_) => {}
+            Err(e) => {
+                cancel.cancel();
+                let _ = h.join();
+                return Err(e);
+            }
+        }
+    }
+    Ok(h.join().unwrap_or_else(|_| Err("pemasang berhenti mendadak".into())))
 }
 
 // ---- alur ----
@@ -678,7 +818,13 @@ pub fn term(how: Use) -> (i32, Option<Done>) {
         return (2, None);
     }
     let _ = execute!(std::io::stderr(), event::EnableBracketedPaste);
-    let r = wizard(Box::new(|| event::read().map_err(|e| e.to_string())), how);
+    let r = wizard(
+        Box::new(|t| match t {
+            Some(t) if !event::poll(t).map_err(|e| e.to_string())? => Ok(None),
+            _ => event::read().map(Some).map_err(|e| e.to_string()),
+        }),
+        how,
+    );
     let _ = execute!(std::io::stderr(), event::DisableBracketedPaste);
     let _ = terminal::disable_raw_mode();
     match r {

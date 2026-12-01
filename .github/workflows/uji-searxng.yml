@@ -1,9 +1,9 @@
-# Uji manual: bisakah SearXNG dipasang dan dijalankan langsung dengan Python, tanpa container,
-# terutama di Windows yang tidak didukung resmi. Langkahnya mengikuti dokumentasi SearXNG
-# (git clone + venv + pip install -e .). Tidak memicu rilis.
+# Uji manual pemasang SearXNG milik llmy (`llmy searxng`, juga dipakai menu `llmy setup`) di Windows,
+# Linux, dan macOS: uv dipasang llmy sendiri (LLMY_UV=own), Python 3.12 lewat uv, SearXNG dari arsip,
+# lalu server dinyalakan, dimatikan, dinyalakan otomatis oleh tool `searxng`, dan dihapus.
+# Tidak memicu rilis.
 #
-# Lulus = server menjawab /search?format=json dengan JSON berisi "results". Jumlah hasil bisa 0
-# bila mesin pencari menolak alamat IP runner; itu dicetak, bukan dianggap gagal pasang.
+# Jumlah hasil pencarian bisa 0 bila mesin pencari menolak alamat IP runner; itu dicetak, bukan gagal.
 name: uji-searxng
 
 on:
@@ -17,100 +17,89 @@ permissions:
   contents: read
 
 jobs:
-  python:
+  llmy:
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.os) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
+    env:
+      XDG_STATE_HOME: ${{ runner.temp }}/state
+      XDG_CONFIG_HOME: ${{ runner.temp }}/config
+      LLMY_UV: own
+      PYTHONUTF8: "1"
     steps:
-      - name: Python bawaan runner
+      - uses: actions/checkout@v7
+
+      - name: Bangun llmy
         run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo build --locked --release
+          if [ "$RUNNER_OS" = Windows ]; then B="$PWD/target/release/llmy.exe"; else B="$PWD/target/release/llmy"; fi
+          echo "B=$B" >> "$GITHUB_ENV"
           if command -v python3 >/dev/null && python3 -c '' 2>/dev/null; then P=python3; else P=python; fi
           echo "P=$P" >> "$GITHUB_ENV"
-          "$P" --version
 
-      # Repo SearXNG memuat beberapa contoh konfigurasi bernama `*.conf:socket` / `*.ini:socket`. ':' dilarang di
-      # nama file Windows, dan Git untuk Windows menolaknya saat membaca indeks, jadi clone maupun sparse-checkout
-      # gagal. Arsip tar.gz diekstrak dengan Python, file ber-':' dilewati (hanya contoh Apache/nginx/uWSGI).
-      - name: Ambil SearXNG (arsip, tanpa git)
+      - name: llmy searxng install
         run: |
-          curl -sSL -o src.tgz https://codeload.github.com/searxng/searxng/tar.gz/refs/heads/master
-          "$P" - <<'PY'
-          import os, tarfile
-          with tarfile.open("src.tgz") as t:
-              semua = t.getmembers()
-              ms = [m for m in semua if ":" not in m.name]
-              root = ms[0].name.split("/")[0]
-              t.extractall(".", members=ms, filter="data")
-          os.rename(root, "searxng-src")
-          print("diekstrak:", len(ms), "dilewati:", [m.name for m in semua if ":" in m.name])
+          "$B" searxng install
+          "$B" searxng status | tee status.txt
+          grep -q "jalan di" status.txt
+          ls "$XDG_STATE_HOME/llmy/searxng/bin"
+
+      - name: Cari lewat API JSON
+        run: |
+          u=$(sed -n 's/.*jalan di \(http[^ ]*\).*/\1/p' status.txt)
+          curl -s -o hasil.json -w "HTTP %{http_code}\n" "$u/search?q=rust+tokio+runtime&format=json"
+          "$P" -c 'import json; v = json.load(open("hasil.json", encoding="utf-8")); print("hasil:", len(v["results"]), "| mesin tidak menjawab:", v.get("unresponsive_engines"))'
+
+      - name: stop, lalu dinyalakan otomatis oleh tool searxng
+        run: |
+          "$B" searxng stop
+          "$B" searxng status | tee status2.txt
+          grep -q "sedang mati" status2.txt
+          mkdir -p uji/.git
+          cat > ollama_tiruan.py <<'PY'
+          import json, subprocess, sys, threading
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          out = []
+          class O(BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+              def log_message(self, *a): pass
+              def do_POST(self):
+                  r = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                  t = [m for m in r["messages"] if m["role"] == "tool"]
+                  if t:
+                      out.append(t[-1]["content"]); msg = {"role": "assistant", "content": "Selesai."}
+                  else:
+                      msg = {"role": "assistant", "content": "", "tool_calls": [{"id": "s1", "function": {"name": "searxng", "arguments": {"query": "rust tokio runtime", "limit": 3}}}]}
+                  b = (json.dumps({"message": msg, "done": True, "done_reason": "stop", "prompt_eval_count": 10, "eval_count": 2}) + "\n").encode()
+                  self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+          s = ThreadingHTTPServer(("127.0.0.1", 0), O)
+          threading.Thread(target=s.serve_forever, daemon=True).start()
+          r = subprocess.run([sys.argv[1], "-m", "qwen3.5:9b", "--url", f"http://127.0.0.1:{s.server_port}", "--no-session", "--allow", "web", "-p", "cari"],
+                             cwd="uji", stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=300)
+          print(r.stderr[-800:])
+          print(out[0][:600] if out else "TIDAK ADA HASIL TOOL")
+          assert r.returncode == 0 and "SearXNG lokal dinyalakan" in r.stderr and out and not out[0].startswith("Error")
           PY
+          "$P" ollama_tiruan.py "$B"
+          "$B" searxng status
 
-      - name: Pasang di venv (langkah dokumentasi resmi)
+      - name: remove
         run: |
-          "$P" -m venv venv
-          if [ -f venv/Scripts/python.exe ]; then V="$PWD/venv/Scripts/python.exe"; else V="$PWD/venv/bin/python"; fi
-          echo "V=$V" >> "$GITHUB_ENV"
-          "$V" -m pip install -U pip setuptools wheel pyyaml msgspec typing-extensions pybind11
-          cd searxng-src
-          "$V" -m pip install --use-pep517 --no-build-isolation -e .
+          "$B" searxng remove
+          test ! -e "$XDG_STATE_HOME/llmy/searxng"
+          if grep -q SEARXNG_URL "$XDG_CONFIG_HOME/llmy/api.json" 2>/dev/null; then echo "SEARXNG_URL masih ada"; exit 1; fi
 
-      # searx/valkeydb.py mengimpor `pwd` (hanya ada di Unix) di tingkat modul, padahal hanya dipakai saat
-      # koneksi Valkey gagal; Valkey mati secara bawaan. Di Windows diberi modul tiruan di venv.
-      - name: pwd tiruan (Windows)
-        if: runner.os == 'Windows'
+      - name: Log
+        if: failure()
         run: |
-          site=$("$V" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
-          cat > "$site/pwd.py" <<'PY'
-          """Tiruan modul Unix `pwd` untuk SearXNG di Windows (dipakai hanya di jalur galat Valkey)."""
-          import collections, getpass
-          struct_passwd = collections.namedtuple("struct_passwd", "pw_name pw_passwd pw_uid pw_gid pw_gecos pw_dir pw_shell")
-          def getpwuid(uid):
-              return struct_passwd(getpass.getuser(), "x", uid, 0, "", "", "")
-          PY
-          "$V" -c 'import pwd; print("pwd tiruan:", pwd.__file__)'
-
-      - name: settings.yml (JSON aktif, hanya 127.0.0.1)
-        run: |
-          key=$("$V" -c 'import secrets; print(secrets.token_hex(24))')
-          cat > settings.yml <<EOF
-          use_default_settings: true
-          server:
-            secret_key: "$key"
-            bind_address: "127.0.0.1"
-            port: 8888
-            limiter: false
-          search:
-            formats: [html, json]
-          EOF
-          cat settings.yml | grep -v secret_key
-
-      - name: Jalankan dan cari
-        run: |
-          export SEARXNG_SETTINGS_PATH="$PWD/settings.yml"
-          (cd searxng-src && "$V" -m searx.webapp > ../searxng.log 2>&1 &)
-          up=0
-          for i in $(seq 1 90); do
-            if curl -sf -o /dev/null http://127.0.0.1:8888/; then up=1; break; fi
-            sleep 2
-          done
-          echo "server siap: $up (setelah $i percobaan)"
-          [ "$up" = 1 ] || exit 1
-          curl -s -o hasil.json -w "HTTP %{http_code}\n" "http://127.0.0.1:8888/search?q=rust+tokio+runtime&format=json"
-          "$V" - <<'PY'
-          import json
-          v = json.load(open("hasil.json", encoding="utf-8"))
-          print("hasil:", len(v["results"]))
-          print("mesin tidak menjawab:", v.get("unresponsive_engines"))
-          for r in v["results"][:5]:
-              print("-", r.get("title"), r.get("url"))
-          PY
-
-      - name: Log server
-        if: always()
-        run: tail -n 80 searxng.log 2>/dev/null || echo "(tidak ada log)"
+          d="$XDG_STATE_HOME/llmy/searxng"
+          tail -n 60 "$d/install.log" 2>/dev/null || true
+          tail -n 60 "$d/searxng.log" 2>/dev/null || true

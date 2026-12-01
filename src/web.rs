@@ -1144,11 +1144,21 @@ fn searxng(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
     if let Some(c) = a["categories"].as_str() {
         url += &format!("&categories={c}");
     }
-    let v = get_json(&url, &[], cancel).map_err(|e| {
+    let first = get_json(&url, &[], cancel);
+    // SearXNG yang dipasang llmy dinyalakan saat dibutuhkan; instance pengguna sendiri tidak disentuh.
+    let (v, note) = match first {
+        Err(e) if !e.starts_with("HTTP ") && !cancel.is_set() && let Some(d) = crate::searx::managed(&base) => {
+            let t = Instant::now();
+            crate::searx::start(&d, cancel).map_err(|s| format!("{e}\nMenyalakan SearXNG lokal gagal: {s}"))?;
+            (get_json(&url, &[], cancel), format!(", SearXNG lokal dinyalakan ({} dtk)", t.elapsed().as_secs()))
+        }
+        r => (r, String::new()),
+    };
+    let v = v.map_err(|e| {
         if e.starts_with("HTTP 403") { "HTTP 403: SearXNG menolak format JSON. Tambahkan `json` ke `search: formats:` di settings.yml instance itu.".into() } else { e }
     })?;
     let (text, n) = searx_results(&v, a["limit"].as_u64().unwrap_or(8) as usize);
-    Ok(done(text, format!("{n} hasil"), max))
+    Ok(done(text, format!("{n} hasil{note}"), max))
 }
 
 fn searx_results(v: &Value, limit: usize) -> (String, usize) {
