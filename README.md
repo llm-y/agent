@@ -7,13 +7,13 @@ Simpan dan pilih API dari beberapa provider lewat `llmy api set` (disimpan di `~
 hanya terbaca pemilik) atau `/api` di dalam sesi. Memori cukup di `AGENTS.md`: bagian `## Memory`
 milik proyek, atau `~/.config/llmy/AGENTS.md` yang terbawa ke semua proyek. Tanpa database.
 
-Tool: `read` (juga per simbol), `head`, `tail`, `grep`, `edit` (juga beberapa bagian sekaligus), `write`,
+Tool: `read` (juga per simbol), `ls` (pohon folder dengan ukuran), `head`, `tail`, `grep`, `edit` (juga beberapa bagian sekaligus), `write`,
 `bash`, `script` (program Python atau Node untuk perubahan yang sama di banyak file sekaligus; model menerima
 diff ringkasnya; `read` ulang atas file yang masih ada di percakapan dijawab "tidak berubah" atau dengan baris yang
 berubah saja), `task` (sub-agent dengan context baru), `essence`, `remember`, dan tool internet
-`curl`, `github`, `openalex`, `doi`, `spider`, `wikipedia`, `stackoverflow` tanpa kunci; `searxng` bila SearXNG terpasang
+`curl`, `github`, `openalex`, `doi`, `datacite`, `spider`, `wikipedia`, `stackoverflow` tanpa kunci; `searxng` bila SearXNG terpasang
 (`llmy searxng install` atau menu `llmy setup`: uv, Python, dan SearXNG tanpa container/admin, dinyalakan otomatis) atau
-alamatnya diisi; `tavily`, `exa`, `linkup`, `firecrawl`, `scopus`, dan
+alamatnya diisi; `tavily`, `exa`, `linkup`, `firecrawl`, `scopus`, `wos`, dan
 `brightdata` muncul bila kuncinya ada (env, atau menu `llmy setup` baris "Kunci tool internet"). Halaman panjang dibagi per bagian; dengan `find`, llmy memilih
 paragraf yang paling cocok secara lokal (BM25), dan halaman yang sudah diambil tidak diambil ulang. Setiap tindakan ditanya, kecuali dengan `--allow` atau
 mode auto (`--auto`, `/auto`, Shift+Tab).
@@ -64,3 +64,8 @@ dan Windows (`.github/workflows/release.yml`). Pesan commit menentukan versinya:
 `#minor` menaikkan minor, `#major` menaikkan major, selain itu patch.
 
 Lisensi GPL-3.0.
+
+Gerbang sumber: DOI di jawaban akhir diperiksa ke hasil tool giliran itu, lalu Crossref dan DataCite (ada? judulnya
+cocok?), dan ke Scopus/Web of Science bila jawaban menyebutnya; yang gagal dikembalikan ke model sekali, lalu
+ditandai untuk pengguna. Tanpa memanggil model. `LLMY_SUMBER=tandai|off`.
+

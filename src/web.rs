@@ -17,7 +17,7 @@ const BODY_MAX: usize = 4 << 20;
 const CUT: &str = "\u{0}cut";
 
 /// Tool yang butuh kunci, dan nama variabel env-nya.
-pub const KEYS: [(&str, &str); 7] = [
+pub const KEYS: [(&str, &str); 8] = [
     ("tavily", "TAVILY_API_KEY"),
     ("exa", "EXA_API_KEY"),
     ("linkup", "LINKUP_API_KEY"),
@@ -26,6 +26,8 @@ pub const KEYS: [(&str, &str); 7] = [
     ("brightdata", "BRIGHTDATA_API_KEY"),
     // Bukan rahasia: alamat SearXNG milik pengguna, mis. http://localhost:8888.
     ("searxng", "SEARXNG_URL"),
+    // Clarivate Web of Science Starter API (paket gratis 50 permintaan/hari).
+    ("wos", "WOS_API_KEY"),
 ];
 
 /// Kunci tool internet: env dulu, lalu yang disimpan `llmy setup` di api.json. Dibaca sekali per
@@ -42,7 +44,7 @@ pub fn search_tool() -> Option<&'static str> {
 
 /// Nama tool internet (yang selalu ada maupun yang berkunci).
 pub fn is_web(name: &str) -> bool {
-    ["curl", "github", "openalex", "doi", "spider", "wikipedia", "stackoverflow"].contains(&name) || key_for(name).is_some()
+    ["curl", "github", "openalex", "doi", "datacite", "spider", "wikipedia", "stackoverflow"].contains(&name) || key_for(name).is_some()
 }
 
 /// Cara mengaktifkan pencarian web, untuk pengguna (UI) dan model (system prompt, tool).
@@ -110,6 +112,8 @@ pub fn schema() -> Vec<Value> {
              json!({"search": s("Keywords"), "from_year": i("Optional first publication year"), "to_year": i("Optional last publication year"), "limit": i("Results, default 10, max 50")}), &["search"]),
         tool("doi", "Look up a DOI on Crossref: title, authors, journal, year, citations, abstract.",
              json!({"doi": s("DOI, e.g. 10.1038/nature14539")}), &["doi"]),
+        tool("datacite", "Look up a DOI on DataCite (arXiv preprints, datasets, software, theses), or search DataCite records. Use when doi (Crossref) does not find it.",
+             json!({"doi": s("DOI, e.g. 10.48550/arXiv.2310.11511"), "query": s("Search words, when there is no DOI")}), &[]),
         tool("spider", "Crawl a website: fetch the start page and follow links on the same host. Returns the text of each page.",
              json!({"url": s("Start URL"), "depth": i("Link depth, default 1, max 3"), "limit": i("Max pages, default 5, max 30"), "find": s("What you need from the page, e.g. a question or keywords. Returns only the most relevant passages instead of the whole page"), "part": i("Show part N of a long page (the result says how many parts)")}), &["url"]),
         // Dua tool ini masuk setiap permintaan: deskripsi dibuat pendek (model kecil, context 32K).
@@ -137,6 +141,10 @@ pub fn schema() -> Vec<Value> {
     if has("firecrawl") {
         v.push(tool("firecrawl", "Firecrawl: scrape one page to clean markdown, or crawl a site.",
             json!({"url": s("URL"), "action": {"type":"string","enum":["scrape","crawl"]}, "limit": i("Crawl: max pages, default 5, max 30"), "find": s("What you need from the page, e.g. a question or keywords. Returns only the most relevant passages instead of the whole page"), "part": i("Show part N of a long page (the result says how many parts)")}), &["url"]));
+    }
+    if has("wos") {
+        v.push(tool("wos", "Search Web of Science Core Collection (Clarivate). WoS syntax with field tags, e.g. TS=(deep learning) AND PY=2020-2024, or DO=10.1145/3381831.",
+            json!({"query": s("WoS query"), "limit": i("Default 10, max 50")}), &["query"]));
     }
     if has("scopus") {
         v.push(tool("scopus", "Search Scopus (Elsevier) for articles with citation counts. Scopus syntax, e.g. TITLE-ABS-KEY(deep learning) AND PUBYEAR > 2020.",
@@ -185,7 +193,7 @@ fn bool_of(a: &Value, k: &str) -> bool {
 pub type Call = (String, Vec<String>, Value);
 
 pub fn prepare(name: &str, a: &Value) -> Option<Result<Call, String>> {
-    let known = ["curl", "github", "openalex", "doi", "spider", "wikipedia", "stackoverflow"].contains(&name) || key_for(name).is_some();
+    let known = is_web(name);
     if !known {
         return None;
     }
@@ -244,6 +252,14 @@ fn prepare_inner(name: &str, a: &Value) -> Result<Call, String> {
             let d = clean_doi(&need(a, "doi")?)?;
             (format!("doi {d}"), json!({"doi": d}))
         }
+        "datacite" => match (str_of(a, "doi"), str_of(a, "query")) {
+            (Some(d), _) => {
+                let d = clean_doi(&d)?;
+                (format!("datacite {d}"), json!({"doi": d}))
+            }
+            (None, Some(q)) => (format!("datacite cari {q}"), json!({"query": q})),
+            _ => return Err("isi `doi`, atau `query` untuk mencari".into()),
+        },
         "spider" => {
             let url = need(a, "url")?;
             if search_page(&split_url(&url)?) {
@@ -281,6 +297,10 @@ fn prepare_inner(name: &str, a: &Value) -> Result<Call, String> {
             let action = if str_of(a, "action").as_deref() == Some("crawl") { "crawl" } else { "scrape" };
             let limit = int_of(a, "limit").unwrap_or(5).clamp(1, 30);
             (format!("firecrawl {action} {url}"), json!({"url": url, "action": action, "limit": limit}))
+        }
+        "wos" => {
+            let q = need(a, "query")?;
+            (format!("wos {q}"), json!({"query": q, "limit": int_of(a, "limit").unwrap_or(10).clamp(1, 50)}))
         }
         "scopus" => {
             let q = need(a, "query")?;
@@ -908,12 +928,14 @@ pub fn run(tool: &str, a: &Value, max: usize, cancel: &Cancel) -> Output {
         "github" => github(a, max, cancel),
         "openalex" => openalex(a, max, cancel),
         "doi" => doi(a, max, cancel),
+        "datacite" => datacite(a, max, cancel),
         "spider" => spider(a, max, cancel),
         "tavily" => tavily(a, max, cancel),
         "exa" => exa(a, max, cancel),
         "linkup" => linkup(a, max, cancel),
         "firecrawl" => firecrawl(a, max, cancel),
         "scopus" => scopus(a, max, cancel),
+        "wos" => wos(a, max, cancel),
         "brightdata" => brightdata(a, max, cancel),
         "wikipedia" => wikipedia(a, max, cancel),
         "stackoverflow" => stackoverflow(a, max, cancel),
@@ -1232,6 +1254,66 @@ fn searx_results(v: &Value, limit: usize) -> (String, usize) {
     (out, items.len())
 }
 
+const DATACITE: &str = "https://api.datacite.org";
+
+fn datacite(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
+    if let Some(d) = a["doi"].as_str() {
+        let v = get_json(&format!("{DATACITE}/dois/{}", doi_path(d)), &[], cancel).map_err(|e| {
+            if e.starts_with("HTTP 404") { format!("{d} tidak terdaftar di DataCite; coba doi (Crossref) atau openalex") } else { e }
+        })?;
+        let t = datacite_text(&v["data"]);
+        return Ok(done(t, d.chars().take(60).collect(), max));
+    }
+    let url = format!("{DATACITE}/dois?query={}&page%5Bsize%5D=8", enc(&j(&a["query"])));
+    let v = get_json(&url, &[], cancel)?;
+    let items = v["data"].as_array().cloned().unwrap_or_default();
+    let mut out = format!("{} hasil total\n", j(&v["meta"]["total"]));
+    for d in &items {
+        out += &format!("\n{}", datacite_text(d));
+    }
+    Ok(done(out, format!("{} hasil", items.len()), max))
+}
+
+/// Satu rekaman DataCite: judul, pembuat, penerbit, tahun, jenis, DOI.
+pub fn datacite_text(d: &Value) -> String {
+    let a = &d["attributes"];
+    let creators: Vec<String> = a["creators"].as_array().map(|x| x.iter().take(8).map(|c| {
+        let n = j(&c["name"]);
+        if n.is_empty() { format!("{} {}", j(&c["givenName"]), j(&c["familyName"])).trim().to_string() } else { n }
+    }).collect()).unwrap_or_default();
+    let mut out = format!("- {} ({})\n  {}\n  {} · {} · DOI: {}\n", j(&a["titles"][0]["title"]), j(&a["publicationYear"]), creators.join("; "),
+        j(&a["publisher"]), j(&a["types"]["resourceTypeGeneral"]), j(&a["doi"]));
+    if let Some(ab) = a["descriptions"].as_array().and_then(|x| x.iter().find(|d| d["descriptionType"] == "Abstract")) {
+        out += &format!("  Abstrak: {}\n", one_line(&j(&ab["description"])).chars().take(600).collect::<String>());
+    }
+    out
+}
+
+fn doi_path(d: &str) -> String {
+    d.chars().map(|c| match c { ' ' => "%20".into(), '#' => "%23".into(), '?' => "%3F".into(), c => c.to_string() }).collect()
+}
+
+/// Judul terdaftar sebuah DOI: Crossref dulu, lalu DataCite (arXiv dan data penelitian ada di DataCite).
+/// Ok(None) = tidak terdaftar di keduanya; Err = tidak bisa diperiksa (jaringan, server).
+pub fn doi_title(d: &str, cancel: &Cancel) -> Result<Option<String>, String> {
+    // Khusus uji: registry tiruan (`<base>/crossref/works/...`, `<base>/datacite/dois/...`).
+    let test = crate::provider::env("LLMY_REGISTRI_UJI");
+    let (cr, dc) = match &test {
+        Some(b) => (format!("{b}/crossref/works"), format!("{b}/datacite/dois")),
+        None => ("https://api.crossref.org/works".to_string(), format!("{DATACITE}/dois")),
+    };
+    match get_json(&format!("{cr}/{}", doi_path(d)), &[], cancel) {
+        Ok(v) => return Ok(Some(j(&v["message"]["title"][0]))),
+        Err(e) if !e.starts_with("HTTP 404") => return Err(e),
+        Err(_) => {}
+    }
+    match get_json(&format!("{dc}/{}", doi_path(d)), &[], cancel) {
+        Ok(v) => Ok(Some(j(&v["data"]["attributes"]["titles"][0]["title"]))),
+        Err(e) if e.starts_with("HTTP 404") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn spider(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
     static HREF: OnceLock<Regex> = OnceLock::new();
     // Bentuk baku agar `https://x` dan `https://X/` tidak dikunjungi dua kali.
@@ -1381,7 +1463,7 @@ fn firecrawl(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
 
 fn scopus(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
     let h = [("X-ELS-APIKey", key("scopus")?), ("Accept", "application/json".into())];
-    let url = format!("https://api.elsevier.com/content/search/scopus?query={}&count={}", enc(&j(&a["query"])), a["limit"].as_u64().unwrap_or(10));
+    let url = format!("{}?query={}&count={}", index_base("scopus"), enc(&j(&a["query"])), a["limit"].as_u64().unwrap_or(10));
     let v = get_json(&url, &h, cancel)?;
     let r = &v["search-results"];
     let items: Vec<Value> = r["entry"].as_array().cloned().unwrap_or_default().into_iter().filter(|e| e["error"].is_null()).collect();
@@ -1391,6 +1473,51 @@ fn scopus(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
             j(&e["prism:coverDate"]), j(&e["prism:doi"]), j(&e["citedby-count"]));
     }
     Ok(done(out, format!("{} hasil", items.len()), max))
+}
+
+/// Alamat API indeks; `LLMY_REGISTRI_UJI` mengarahkan ke server uji (`<base>/scopus`, `<base>/wos`).
+fn index_base(name: &str) -> String {
+    match (crate::provider::env("LLMY_REGISTRI_UJI"), name) {
+        (Some(b), n) => format!("{b}/{n}"),
+        (None, "scopus") => "https://api.elsevier.com/content/search/scopus".into(),
+        (None, _) => "https://api.clarivate.com/apis/wos-starter/v1/documents".into(),
+    }
+}
+
+fn wos_get(q: &str, limit: u64, cancel: &Cancel) -> Result<Value, String> {
+    let h = [("X-ApiKey", key("wos")?), ("Accept", "application/json".into())];
+    get_json(&format!("{}?db=WOS&q={}&limit={limit}", index_base("wos"), enc(q)), &h, cancel)
+}
+
+fn wos(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
+    // Tanpa hasil, WoS Starter bisa membalas 404 ("no record found").
+    let v = match wos_get(&j(&a["query"]), a["limit"].as_u64().unwrap_or(10), cancel) {
+        Err(e) if e.starts_with("HTTP 404") => json!({"metadata": {"total": 0}, "hits": []}),
+        r => r?,
+    };
+    let hits = v["hits"].as_array().cloned().unwrap_or_default();
+    let mut out = format!("{} hasil total\n", j(&v["metadata"]["total"]));
+    for h in &hits {
+        out += &format!("\n- {}\n  {} ({})\n  DOI: {} · {}\n", j(&h["title"]), j(&h["source"]["sourceTitle"]), j(&h["source"]["publishYear"]),
+            j(&h["identifiers"]["doi"]), j(&h["uid"]));
+    }
+    Ok(done(out, format!("{} hasil", hits.len()), max))
+}
+
+/// Apakah DOI ini terindeks? `name`: "scopus" atau "wos". Err bila kunci tidak ada atau API gagal.
+pub fn indexed(name: &str, doi: &str, cancel: &Cancel) -> Result<bool, String> {
+    if name == "wos" {
+        return match wos_get(&format!("DO={doi}"), 1, cancel) {
+            Ok(v) => Ok(v["metadata"]["total"].as_u64().unwrap_or(0) > 0),
+            Err(e) if e.starts_with("HTTP 404") => Ok(false),
+            Err(e) => Err(e),
+        };
+    }
+    let h = [("X-ELS-APIKey", key("scopus")?), ("Accept", "application/json".into())];
+    let q = format!("DOI(\"{doi}\")");
+    let v = get_json(&format!("{}?query={}&count=1", index_base("scopus"), enc(&q)), &h, cancel)?;
+    let n = &v["search-results"]["opensearch:totalResults"];
+    Ok(n.as_str().and_then(|s| s.parse::<u64>().ok()).or(n.as_u64()).unwrap_or(0) > 0)
 }
 
 fn brightdata(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {

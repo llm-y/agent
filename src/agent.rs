@@ -145,6 +145,9 @@ pub struct Agent {
     /// Tool internet gagal di giliran ini; saran pencarian web sudah ditampilkan di proses ini.
     web_fail: bool,
     search_hinted: bool,
+    /// Gerbang sumber (`sumber.rs`) dan DOI yang muncul di hasil tool giliran ini.
+    source: crate::sumber::Mode,
+    turn_dois: std::collections::HashSet<String>,
 }
 
 enum GateEnd {
@@ -267,6 +270,7 @@ impl Agent {
             wrapped: false, seen: Default::default(), repo: None, views: Default::default(), stubbed: Default::default(),
             reread: crate::provider::env("LLMY_REREAD").is_none_or(|v| v != "off"),
             web_fail: false, search_hinted: false,
+            source: crate::sumber::Mode::from_env(), turn_dois: Default::default(),
         };
         // JSON skema + pembungkus per provider (perkiraan).
         a.schema_bytes = a.tools.to_string().len() * 11 / 10;
@@ -671,8 +675,12 @@ impl Agent {
         let mut trail: Vec<u64> = vec![];
         let mut cycles = 0;
         let mut fails = 0;
-        // Uji yang gagal dikembalikan ke model paling banyak dua kali per giliran.
+        // Uji yang gagal dikembalikan ke model paling banyak dua kali per giliran; DOI yang gagal sekali.
         let mut gate_left = 2;
+        let mut source_left = 1;
+        if !self.sub {
+            self.turn_dois.clear();
+        }
         // Tanpa batas langkah: giliran berakhir bila model berhenti memanggil tool, pengguna
         // menekan Esc, izin ditolak, atau panggilan yang sama diulang.
         loop {
@@ -794,6 +802,13 @@ impl Agent {
                         GateEnd::Pass | GateEnd::Skip => {}
                     }
                 }
+                if !self.sub && !self.cancel.is_set() && self.source != crate::sumber::Mode::Off
+                    && let Some(fb) = self.source_gate(&r.content, source_left > 0 && self.source == crate::sumber::Mode::On)
+                {
+                    source_left -= 1;
+                    self.push(json!({"role":"user","content":fb}));
+                    continue;
+                }
                 if r.content.trim().is_empty() {
                     self.send(Ev::Info("Model tidak memberi jawaban.".into()));
                 }
@@ -840,6 +855,9 @@ impl Agent {
                 } else {
                     let before = self.vmem.pending();
                     let (o, s) = self.call(c, &mut history);
+                    if o.ok {
+                        self.turn_dois.extend(crate::sumber::dois(&o.text));
+                    }
                     if !o.ok && crate::web::is_web(c["function"]["name"].as_str().unwrap_or("")) {
                         self.web_fail = true;
                     }
@@ -1212,10 +1230,10 @@ impl Agent {
                 return (Output::err(e), Step::Continue);
             }
         };
-        if self.readonly && !matches!(p.action, Action::Read { .. } | Action::Grep { .. }) {
+        if self.readonly && !matches!(p.action, Action::Read { .. } | Action::List { .. } | Action::Grep { .. }) {
             self.send(Ev::Tool { title: p.title.clone(), detail: vec![] });
             self.send(Ev::ToolDone { ok: false, summary: "sub-agent baca-saja".into() });
-            return (Output::err("this sub-agent is read-only: only read, grep, head, and tail are available"), Step::Continue);
+            return (Output::err("this sub-agent is read-only: only read, ls, grep, head, and tail are available"), Step::Continue);
         }
         if let Action::Task { task, files, readonly } = &p.action {
             if *readonly && !self.sub {
@@ -1516,6 +1534,31 @@ impl Agent {
         let n = crate::iface::check(path, &old, new)?;
         self.stat.iface_warn += 1;
         Some(n)
+    }
+
+    /// Gerbang sumber: DOI di jawaban akhir harus muncul di hasil tool giliran ini atau terdaftar dengan judul yang
+    /// cocok. Some(umpan balik) bila model perlu memperbaiki; selain itu yang masih bermasalah ditandai untuk pengguna.
+    fn source_gate(&mut self, answer: &str, feedback: bool) -> Option<String> {
+        let found = crate::sumber::dois(answer);
+        if found.is_empty() {
+            return None;
+        }
+        // Registry hanya dihubungi bila tool internet boleh dipakai tanpa bertanya.
+        let online = self.perm.is_all() || self.perm.allow_web;
+        self.send(Ev::Tool { title: "periksa sumber".into(), detail: found.iter().take(12).map(|d| ('·', 0, d.clone())).collect() });
+        let f = crate::sumber::check(answer, &self.turn_dois, online, &self.cancel);
+        let bad = f.iter().filter(|x| x.bad()).count();
+        self.stat.dois = f.len() as u32;
+        self.stat.dois_bad = bad as u32;
+        self.send(Ev::ToolDone { ok: bad == 0, summary: crate::sumber::summary(&f) });
+        if feedback && bad > 0 {
+            self.stat.source_fail += 1;
+            return Some(crate::sumber::feedback(&f));
+        }
+        if let Some(w) = crate::sumber::warning(&f) {
+            self.send(Ev::Info(w));
+        }
+        None
     }
 
     /// Uji proyek untuk file yang berubah di giliran ini, bila belum lulus untuk isi yang sama.
@@ -1819,7 +1862,7 @@ pub(crate) fn user_part(t: &str) -> &str {
     }
 }
 
-const READONLY_RULE: &str = "\n- You can only read and search (read, grep, head, tail); you cannot change files or run commands. Report exact file paths and line numbers.";
+const READONLY_RULE: &str = "\n- You can only read and search (read, ls, grep, head, tail); you cannot change files or run commands. Report exact file paths and line numbers.";
 
 const SUB_RULE: &str = "\n- You are a sub-agent. The main agent gave you one task and cannot see your messages, only your final reply. Do the task with the tools; there is no user to ask. Then reply with a short report: what you found or changed (with file paths), and anything not done.";
 
@@ -1937,7 +1980,7 @@ fn script_diff(rel: &str, before: Option<&str>, after: Option<&str>) -> String {
     }
     s
 }
-const HINT: &str = "bash needs the user's permission; nothing was run. Use a tool that does not: read with path \".\" lists a directory, read opens a file, grep with only glob (e.g. *.rs) finds files by name, grep with pattern searches contents. Call bash again only if these cannot do it.";
+const HINT: &str = "bash needs the user's permission; nothing was run. Use a tool that does not: ls lists a directory, read opens a file, grep with only glob (e.g. *.rs) finds files by name, grep with pattern searches contents. Call bash again only if these cannot do it.";
 
 const HINT_PATH: &str = "that path is outside the working directory or may hold secrets and needs the user's permission; nothing was read. Omit path to search the working directory. Use an outside path only if the user asked for it.";
 const MAX_HINTS: usize = 3;
@@ -2023,7 +2066,7 @@ fn shrink_inner(msgs: &mut Vec<Value>, limit: usize) -> (usize, usize) {
 
 fn detail(p: &Prepared) -> Detail {
     match &p.action {
-        Action::Read { .. } | Action::Grep { .. } | Action::Essence { .. } => vec![],
+        Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } => vec![],
         Action::Task { task, .. } => task.lines().map(|l| (' ', 0, l.to_string())).collect(),
         Action::Web { lines, .. } => lines.iter().map(|l| (' ', 0, l.clone())).collect(),
         // Perintah selalu tampil utuh: pengguna menyetujui apa yang ia lihat.

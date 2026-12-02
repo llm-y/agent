@@ -573,12 +573,13 @@ pub struct WebKey {
 
 // Paket gratis diperiksa di dokumentasi resmi 2026-12-01 (Tavily dan Firecrawl 1.000 kredit/bulan,
 // Exa dan Linkup kredit bulanan); angkanya sering berubah, jadi tidak ditulis di layar.
-pub const WEB: [WebKey; 8] = [
+pub const WEB: [WebKey; 9] = [
     WebKey { var: "SEARXNG_URL", label: "SearXNG (tanpa kunci)", note: "pencarian web umum; llmy bisa memasangnya (tanpa admin)", url: "https://docs.searxng.org", then: None, secret: false },
     WebKey { var: "TAVILY_API_KEY", label: "Tavily", note: "pencarian web + jawaban singkat · ada paket gratis bulanan", url: "https://app.tavily.com", then: None, secret: true },
     WebKey { var: "EXA_API_KEY", label: "Exa", note: "pencarian web menurut makna · ada kredit gratis", url: "https://dashboard.exa.ai", then: None, secret: true },
     WebKey { var: "LINKUP_API_KEY", label: "Linkup", note: "pencarian web dengan sumber · ada kredit gratis bulanan", url: "https://app.linkup.so", then: None, secret: true },
     WebKey { var: "FIRECRAWL_API_KEY", label: "Firecrawl", note: "ambil isi halaman dan situs · ada paket gratis bulanan", url: "https://www.firecrawl.dev", then: None, secret: true },
+    WebKey { var: "WOS_API_KEY", label: "Web of Science", note: "cek terindeks WoS (Clarivate Starter API) · paket gratis 50 permintaan/hari", url: "https://developer.clarivate.com/apis/wos-starter", then: None, secret: true },
     WebKey { var: "SCOPUS_API_KEY", label: "Scopus (Elsevier)", note: "cari artikel jurnal terindeks Scopus", url: "https://dev.elsevier.com", then: None, secret: true },
     WebKey { var: "BRIGHTDATA_API_KEY", label: "Bright Data", note: "ambil halaman yang memblokir bot (Web Unlocker) · berbayar", url: "https://brightdata.com", then: Some(("BRIGHTDATA_ZONE", "Nama zone Web Unlocker")), secret: true },
     WebKey { var: "GITHUB_TOKEN", label: "GitHub token", note: "opsional: menaikkan batas permintaan tool github", url: "https://github.com/settings/tokens", then: None, secret: true },

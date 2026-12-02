@@ -30,7 +30,7 @@ const FILE_MAX: u64 = 10 << 20;
 /// Tool untuk sub-agent baca-saja.
 pub fn readonly_schema() -> Value {
     Value::Array(schema().as_array().into_iter().flatten()
-        .filter(|t| matches!(t["function"]["name"].as_str(), Some("read" | "grep" | "head" | "tail"))).cloned().collect())
+        .filter(|t| matches!(t["function"]["name"].as_str(), Some("read" | "ls" | "grep" | "head" | "tail"))).cloned().collect())
 }
 
 pub fn schema() -> Value {
@@ -43,6 +43,8 @@ pub fn schema() -> Value {
     let mut v = json!([
         f("read", "Read a text file (with line numbers) or list a directory. With symbol, opens the file at the definition of that function, type, or class (path may then be a directory or omitted).",
           json!({"path": s("File or directory path, relative to the working directory"), "offset": i("First line, 1-based"), "limit": i("Number of lines"), "symbol": s("Name of a function, method, struct, class, or type; for LaTeX a section title, \\label key, or \\newcommand name; for BibTeX a citation key")}), &[]),
+        f("ls", "List a directory: names, folders ending in /, and file sizes. depth 2-3 shows subfolders as a tree.",
+          json!({"path": s("Directory, relative to the working directory; default ."), "depth": i("1 (default) to 3")}), &[]),
         f("head", "Show the first lines of a text file.",
           json!({"path": s("File path, relative to the working directory"), "lines": i("Number of lines, default 20")}), &["path"]),
         f("tail", "Show the last lines of a text file, e.g. the end of a log.",
@@ -76,6 +78,8 @@ fn names() -> String {
 
 pub enum Action {
     Read { path: PathBuf, offset: usize, limit: usize },
+    /// Daftar isi folder (`ls`), sampai kedalaman 3.
+    List { path: PathBuf, depth: usize },
     Grep { path: PathBuf, query: grep::Query },
     Write { path: PathBuf, old: Option<String>, new: String, is_edit: bool },
     /// `script`: kode program dari tool `script` (bahasa, kode), untuk ditampilkan saat izin dan
@@ -250,6 +254,21 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
                     offset: int_arg(a, "offset").unwrap_or(1).max(1) as usize,
                     limit: int_arg(a, "limit").unwrap_or(400).clamp(1, 2000) as usize,
                 },
+            })
+        }
+        "ls" => {
+            let at = if a["path"].is_null() { String::new() } else { str_arg(a, "path")? };
+            let path = resolve(cwd, if at.trim().is_empty() { "." } else { &at })?;
+            if !path.is_dir() {
+                let what = if path.is_file() { "file, bukan folder; pakai read" } else { "tidak ada" };
+                return Err(format!("{} {what}. Pakai path relatif terhadap folder kerja", show(cwd, &path)));
+            }
+            let depth = int_arg(a, "depth").unwrap_or(1).clamp(1, 3) as usize;
+            Ok(Prepared {
+                title: format!("ls {}{}", show(cwd, &path), if depth > 1 { format!(" (kedalaman {depth})") } else { String::new() }),
+                guarded: is_secret_path(cwd, &path),
+                memory: false,
+                action: Action::List { path, depth },
             })
         }
         "head" | "tail" => {
@@ -709,6 +728,7 @@ impl Output {
 pub fn run(p: Prepared, cwd: &Path, ctx: u64, cancel: &Cancel) -> Output {
     match p.action {
         Action::Read { path, offset, limit } => read(&path, offset, limit, cap(READ_MAX, ctx)).unwrap_or_else(Output::err),
+        Action::List { path, depth } => list(&path, depth),
         Action::Grep { path, query } => {
             search(&query, &path, cwd, cap(GREP_MAX, ctx), cancel).unwrap_or_else(Output::err)
         }
@@ -746,6 +766,55 @@ fn symbol(cwd: &Path, base: &Path, name: &str) -> Result<Vec<(PathBuf, usize)>, 
         }
     }
     Ok(out)
+}
+
+/// Folder yang ditampilkan tetapi tidak ditelusuri: isinya besar dan jarang berguna bagi model.
+const HEAVY: [&str; 10] = [".git", "node_modules", "target", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".cache"];
+const LIST_MAX: usize = 400;
+
+fn human(n: u64) -> String {
+    match n {
+        0..1024 => format!("{n} B"),
+        1024..1_048_576 => format!("{:.1} KB", n as f64 / 1024.0),
+        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
+    }
+}
+
+/// `ls`: nama (folder diakhiri /) dan ukuran file, sebagai pohon bila depth > 1.
+fn list(path: &Path, depth: usize) -> Output {
+    fn walk(dir: &Path, level: usize, depth: usize, out: &mut Vec<String>, total: &mut usize) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        let mut items: Vec<(String, bool, u64, PathBuf)> = rd.flatten().map(|e| {
+            let d = e.file_type().is_ok_and(|t| t.is_dir());
+            let size = if d { 0 } else { e.metadata().map(|m| m.len()).unwrap_or(0) };
+            (e.file_name().to_string_lossy().into_owned(), d, size, e.path())
+        }).collect();
+        // Folder dulu, lalu file; masing-masing urut nama.
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let pad = "  ".repeat(level);
+        for (name, d, size, p) in items {
+            *total += 1;
+            if out.len() >= LIST_MAX {
+                continue;
+            }
+            if d {
+                let heavy = HEAVY.contains(&name.as_str());
+                out.push(format!("{pad}{name}/{}", if heavy && level + 1 < depth { "  (tidak ditelusuri)" } else { "" }));
+                if level + 1 < depth && !heavy {
+                    walk(&p, level + 1, depth, out, total);
+                }
+            } else {
+                out.push(format!("{pad}{name}  {}", human(size)));
+            }
+        }
+    }
+    let (mut out, mut total) = (vec![], 0);
+    walk(path, 0, depth, &mut out, &mut total);
+    if total > out.len() {
+        out.push(format!("... {} entri lagi; pakai depth lebih kecil atau ls pada subfolder", total - out.len()));
+    }
+    let text = if total == 0 { "(folder kosong)".into() } else { out.join("\n") };
+    Output { text, summary: format!("{total} entri"), ok: true }
 }
 
 fn read(path: &Path, offset: usize, limit: usize, max: usize) -> Result<Output, String> {
@@ -957,6 +1026,28 @@ fn bash(cmd: &str, timeout: u64, cwd: &Path, max: usize, cancel: &Cancel) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ls_pohon_ukuran_dan_folder_berat() {
+        let d = std::env::temp_dir().join(format!("llmy-ls-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("src/inti")).unwrap();
+        fs::create_dir_all(d.join("node_modules/x")).unwrap();
+        fs::write(d.join("README.md"), "halo\n").unwrap();
+        fs::write(d.join("src/main.rs"), vec![b'a'; 2048]).unwrap();
+        fs::write(d.join("src/inti/dalam.rs"), "x").unwrap();
+        fs::write(d.join("node_modules/x/berat.js"), "x").unwrap();
+        let o = list(&d, 1);
+        assert_eq!(o.text, "node_modules/\nsrc/\nREADME.md  5 B");
+        let o = list(&d, 2);
+        assert_eq!(o.text, "node_modules/  (tidak ditelusuri)\nsrc/\n  inti/\n  main.rs  2.0 KB\nREADME.md  5 B");
+        assert!(list(&d, 3).text.contains("    dalam.rs  1 B") && !list(&d, 3).text.contains("berat.js"));
+        let cwd = d.clone();
+        assert!(prepare("ls", &json!({"path": "README.md"}), &cwd).err().is_some_and(|e| e.contains("pakai read")));
+        let p = prepare("ls", &json!({"depth": 9}), &cwd).unwrap();
+        assert!(matches!(p.action, Action::List { depth: 3, .. }) && !p.guarded);
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     fn dir(n: &str) -> PathBuf {
         let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test").join(n);

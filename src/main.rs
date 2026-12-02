@@ -20,6 +20,7 @@ mod rules;
 mod searx;
 mod session;
 mod setup;
+mod sumber;
 mod sys;
 mod text;
 mod tools;
@@ -100,11 +101,13 @@ Instruksi dibaca dari AGENTS.md (atau CLAUDE.md), akar git sampai folder kerja.
 Memori: bagian Memory di AGENTS.md proyek, atau ~/.config/llmy/AGENTS.md untuk semua proyek.
 API tersimpan di ~/.config/llmy/api.json (Windows: %APPDATA%\\llmy), hanya bisa dibaca pemiliknya.
 Sesi disimpan di ~/.local/state/llmy/sessions (Windows: %LOCALAPPDATA%\\llmy), hanya bisa dibaca pemiliknya.
-Tool internet tanpa kunci (curl, github, openalex, doi, spider, wikipedia, stackoverflow) selalu ada;
+Tool internet tanpa kunci (curl, github, openalex, doi, datacite, spider, wikipedia, stackoverflow) selalu ada;
 searxng muncul bila alamat SearXNG Anda ada (SEARXNG_URL atau llmy setup); tavily, exa, linkup, firecrawl,
 scopus, dan brightdata muncul bila kuncinya ada di env (TAVILY_API_KEY, EXA_API_KEY,
 LINKUP_API_KEY, FIRECRAWL_API_KEY, SCOPUS_API_KEY, BRIGHTDATA_API_KEY + BRIGHTDATA_ZONE) atau
-tersimpan lewat `llmy setup`. GITHUB_TOKEN opsional untuk github.
+tersimpan lewat `llmy setup`; wos dengan WOS_API_KEY. GITHUB_TOKEN opsional untuk github.
+Gerbang sumber: DOI di jawaban akhir diperiksa ke Crossref/DataCite (dan Scopus/WoS bila disebut) tanpa
+memanggil model; yang gagal dikembalikan sekali lalu ditandai. LLMY_SUMBER=tandai hanya menandai, off mematikan.
 edit berlaku hanya di dalam folder kerja. bash berjalan dengan hak akses Anda.";
 
 struct Opts {
