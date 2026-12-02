@@ -105,6 +105,16 @@ pub fn dois(text: &str) -> Vec<String> {
     out
 }
 
+/// Kalimat hasil tool `doi`/`datacite` untuk DOI yang tidak ada di kedua registry (`web::unregistered`).
+pub const UNREGISTERED: &str = "tidak terdaftar di Crossref maupun DataCite";
+
+/// DOI yang bersumber dari hasil tool: semua DOI di teks, kecuali yang dinyatakan tidak terdaftar oleh tool itu sendiri
+/// (E15c: DOI yang dicek lalu ditolak tool tetap dipakai model, dan lolos sebagai "bersumber").
+pub fn sources(text: &str) -> Vec<String> {
+    let refuted: HashSet<String> = text.lines().filter(|l| l.contains(UNREGISTERED)).flat_map(dois).collect();
+    dois(text).into_iter().filter(|d| !refuted.contains(d)).collect()
+}
+
 /// Kata bermakna minimal di blok rujukan sebelum DOI bersumber dinilai judulnya.
 const SOURCED_MIN: usize = 8;
 
@@ -370,6 +380,16 @@ mod tests {
         // Blok berhenti di DOI sebelumnya: judul rujukan 1 tidak dipakai untuk rujukan 2.
         let rapat = "1. Green AI. CACM. 10.1145/3381831\n2. Smith. Protein folding in yeast cells. Nature. 10.9999/x.1";
         assert!(!context(rapat, "10.9999/x.1").contains("green"));
+    }
+
+    #[test]
+    fn doi_yang_ditolak_tool_bukan_sumber() {
+        let tolak = format!("DOI 10.9999/x.1 {}: kemungkinan besar karangan.", UNREGISTERED);
+        assert!(sources(&tolak).is_empty());
+        // Hasil lain yang menyebut DOI tetap sumber, termasuk DOI lain di hasil yang sama.
+        let campur = format!("{tolak}\nLihat juga 10.1145/3381831 (Green AI).");
+        assert_eq!(sources(&campur), vec!["10.1145/3381831"]);
+        assert_eq!(sources("Green AI. 10.1145/3381831"), vec!["10.1145/3381831"]);
     }
 
     #[test]

@@ -1075,8 +1075,8 @@ fn abstract_of(v: &Value) -> String {
 /// Hasil "tidak terdaftar" adalah jawaban, bukan kegagalan tool: E15b, DOI karangan yang diperiksa model dihitung
 /// gagal dan delapan berturut-turut menghentikan giliran sebelum gerbang sumber sempat menandai file.
 fn unregistered(d: &str, max: usize) -> Output {
-    done(format!("DOI {d} tidak terdaftar di Crossref maupun DataCite: kemungkinan besar karangan. Jangan dipakai; \
-                  cari rujukan yang benar dengan openalex atau datacite, atau tulis bahwa rujukan itu belum terverifikasi."),
+    done(format!("DOI {d} {}: kemungkinan besar karangan. Jangan dipakai; cari rujukan yang benar dengan openalex atau \
+                  datacite, atau tulis bahwa rujukan itu belum terverifikasi.", crate::sumber::UNREGISTERED),
          "tidak terdaftar".into(), max)
 }
 

@@ -860,7 +860,7 @@ impl Agent {
                     let before = self.vmem.pending();
                     let (o, s) = self.call(c, &mut history);
                     if o.ok {
-                        self.turn_dois.extend(crate::sumber::dois(&o.text));
+                        self.turn_dois.extend(crate::sumber::sources(&o.text));
                     }
                     if !o.ok && crate::web::is_web(c["function"]["name"].as_str().unwrap_or("")) {
                         self.web_fail = true;
