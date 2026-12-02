@@ -1042,7 +1042,8 @@ mod tests {
         let o = list(&d, 2);
         assert_eq!(o.text, "node_modules/  (tidak ditelusuri)\nsrc/\n  inti/\n  main.rs  2.0 KB\nREADME.md  5 B");
         assert!(list(&d, 3).text.contains("    dalam.rs  1 B") && !list(&d, 3).text.contains("berat.js"));
-        let cwd = d.clone();
+        // Path kanonis: di macOS /var -> /private/var, di Windows awalan \\?\ (pernah menggagalkan rilis 0.24.0).
+        let cwd = d.canonicalize().unwrap();
         assert!(prepare("ls", &json!({"path": "README.md"}), &cwd).err().is_some_and(|e| e.contains("pakai read")));
         let p = prepare("ls", &json!({"depth": 9}), &cwd).unwrap();
         assert!(matches!(p.action, Action::List { depth: 3, .. }) && !p.guarded);

@@ -113,12 +113,21 @@ fn words(s: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Teks di sekitar DOI: baris itu dan baris sebelumnya (referensi sering terpotong), tanpa DOI-nya sendiri.
+/// Blok rujukan tempat DOI itu: dari baris DOI ke atas, paling banyak 6 baris, berhenti di baris kosong, pemisah
+/// `---`, atau baris yang memuat DOI lain. Rujukan satu baris maupun Markdown bertingkat (judul sebagai heading lalu
+/// Penulis/Tahun/Venue/DOI) tertangkap; versi dua baris membuat judul Markdown tidak terbaca (uji asap E15).
 fn context(answer: &str, doi: &str) -> String {
-    let lines: Vec<&str> = answer.lines().collect();
-    let Some(i) = lines.iter().position(|l| l.to_lowercase().contains(doi)) else { return String::new() };
-    let from = i.saturating_sub(1);
-    lines[from..=i].join(" ").to_lowercase().replace(doi, " ")
+    let lines: Vec<String> = answer.lines().map(str::to_lowercase).collect();
+    let Some(i) = lines.iter().position(|l| l.contains(doi)) else { return String::new() };
+    let mut from = i;
+    while from > 0 && i - from < 6 {
+        let l = lines[from - 1].trim();
+        if l.is_empty() || l.chars().all(|c| c == '-' || c == '*' || c == '_') || !dois(l).is_empty() {
+            break;
+        }
+        from -= 1;
+    }
+    lines[from..=i].join(" ").replace(doi, " ")
 }
 
 /// Judul terdaftar dibanding teks yang ditulis model di dekat DOI. Tanpa teks berarti (hanya DOI) tidak dinilai.
@@ -261,6 +270,15 @@ mod tests {
                                "smith (2021). protein folding in yeast cells. nature biotechnology."));
         // Hanya DOI tanpa teks: tidak dinilai.
         assert!(title_matches("Apa saja", "doi: "));
+        // Markdown bertingkat (seperti jawaban qwen3.5:9b di uji asap E15): judul 4 baris di atas DOI.
+        let md = "### **1. Green AI**\n- **Penulis:** Schwartz, Dodge, Smith, Etzioni\n- **Tahun:** 2020\n- **Venue:** CACM\n\
+                  - **DOI:** https://doi.org/10.1145/3381831\n\n---\n\n### **2. Energy and Policy Considerations for Deep Learning in NLP**\n\
+                  - **Penulis:** Strubell\n- **DOI:** 10.18653/v1/p19-1355";
+        assert!(title_matches("Green AI", &context(md, "10.1145/3381831")), "{}", context(md, "10.1145/3381831"));
+        assert!(title_matches("Energy and Policy Considerations for Deep Learning in NLP", &context(md, "10.18653/v1/p19-1355")));
+        // Blok berhenti di DOI sebelumnya: judul rujukan 1 tidak dipakai untuk rujukan 2.
+        let rapat = "1. Green AI. CACM. 10.1145/3381831\n2. Smith. Protein folding in yeast cells. Nature. 10.9999/x.1";
+        assert!(!context(rapat, "10.9999/x.1").contains("green"));
     }
 
     #[test]
