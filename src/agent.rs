@@ -940,6 +940,11 @@ impl Agent {
         if !self.sub && let Some(n) = self.restore_best() {
             e += &format!(" {n}");
         }
+        // Gerbang akhir tidak sempat berjalan: DOI baru di file yang ditulis giliran ini tetap ditandai untuk pengguna
+        // (tanpa umpan balik ke model). E15b: giliran berhenti oleh MAX_FAILS meninggalkan file berisi DOI karangan.
+        if !self.sub && !self.cancel.is_set() && self.source != crate::sumber::Mode::Off {
+            self.source_gate("", false);
+        }
         self.send(if self.sub { Ev::Info(e.clone()) } else { Ev::Error(e.clone()) });
         End::Stuck(e)
     }

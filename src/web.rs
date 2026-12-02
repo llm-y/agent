@@ -1000,8 +1000,27 @@ fn github(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
     Ok(done(serde_json::to_string_pretty(&v).unwrap_or_default(), summary, max))
 }
 
+/// GET JSON dengan jeda bila server membatasi permintaan (HTTP 429): E15b, `openalex` kena 429 di 18 dari 60 jalan.
+fn get_json_patient(url: &str, cancel: &Cancel) -> Result<Value, String> {
+    for wait in [2, 5] {
+        match get_json(url, &[], cancel) {
+            Err(e) if e.starts_with("HTTP 429") => {
+                for _ in 0..wait * 10 {
+                    if cancel.is_set() {
+                        return Err("dibatalkan".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+            r => return r,
+        }
+    }
+    get_json(url, &[], cancel)
+}
+
 fn openalex(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
-    let mut url = format!("https://api.openalex.org/works?search={}&per-page={}", enc(&j(&a["search"])), a["limit"].as_u64().unwrap_or(10));
+    let (_, _, oa) = registries();
+    let mut url = format!("{oa}?search={}&per-page={}", enc(&j(&a["search"])), a["limit"].as_u64().unwrap_or(10));
     let mut f = vec![];
     if let Some(y) = a["from_year"].as_u64() {
         f.push(format!("from_publication_date:{y}-01-01"));
@@ -1012,7 +1031,14 @@ fn openalex(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
     if !f.is_empty() {
         url += &format!("&filter={}", f.join(","));
     }
-    let v = get_json(&url, &[], cancel)?;
+    let v = get_json_patient(&url, cancel).map_err(|e| {
+        if e.starts_with("HTTP 429") {
+            "OpenAlex membatasi permintaan (HTTP 429) dan masih menolak setelah ditunggu 7 dtk. Untuk memeriksa DOI pakai doi \
+             atau datacite; untuk mencari pakai datacite (query) atau coba openalex lagi nanti.".to_string()
+        } else {
+            e
+        }
+    })?;
     let items = v["results"].as_array().cloned().unwrap_or_default();
     let mut out = format!("{} hasil total\n", v["meta"]["count"]);
     for w in &items {
@@ -1046,10 +1072,29 @@ fn abstract_of(v: &Value) -> String {
     w.iter().map(|x| x.1).collect::<Vec<_>>().join(" ")
 }
 
+/// Hasil "tidak terdaftar" adalah jawaban, bukan kegagalan tool: E15b, DOI karangan yang diperiksa model dihitung
+/// gagal dan delapan berturut-turut menghentikan giliran sebelum gerbang sumber sempat menandai file.
+fn unregistered(d: &str, max: usize) -> Output {
+    done(format!("DOI {d} tidak terdaftar di Crossref maupun DataCite: kemungkinan besar karangan. Jangan dipakai; \
+                  cari rujukan yang benar dengan openalex atau datacite, atau tulis bahwa rujukan itu belum terverifikasi."),
+         "tidak terdaftar".into(), max)
+}
+
 fn doi(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
     let d = j(&a["doi"]);
-    let path: String = d.chars().map(|c| match c { ' ' => "%20".into(), '#' => "%23".into(), '?' => "%3F".into(), c => c.to_string() }).collect();
-    let v = get_json(&format!("https://api.crossref.org/works/{path}"), &[], cancel)?;
+    let (cr, dc, _) = registries();
+    let v = match get_json(&format!("{cr}/{}", doi_path(&d)), &[], cancel) {
+        Ok(v) => v,
+        // DOI arXiv, Zenodo, dsb. terdaftar di DataCite, bukan Crossref.
+        Err(e) if e.starts_with("HTTP 404") => {
+            return match get_json(&format!("{dc}/{}", doi_path(&d)), &[], cancel) {
+                Ok(v) => Ok(done(format!("(terdaftar di DataCite)\n{}", datacite_text(&v["data"])), d.chars().take(60).collect(), max)),
+                Err(e) if e.starts_with("HTTP 404") => Ok(unregistered(&d, max)),
+                Err(e) => Err(e),
+            };
+        }
+        Err(e) => return Err(e),
+    };
     let m = &v["message"];
     let first = |k: &str| j(&m[k][0]);
     let authors: Vec<String> = m["author"].as_array().map(|x| x.iter().map(|a| format!("{} {}", j(&a["given"]), j(&a["family"])).trim().to_string()).collect()).unwrap_or_default();
@@ -1257,14 +1302,22 @@ fn searx_results(v: &Value, limit: usize) -> (String, usize) {
 const DATACITE: &str = "https://api.datacite.org";
 
 fn datacite(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
+    let (_, dc, _) = registries();
     if let Some(d) = a["doi"].as_str() {
-        let v = get_json(&format!("{DATACITE}/dois/{}", doi_path(d)), &[], cancel).map_err(|e| {
-            if e.starts_with("HTTP 404") { format!("{d} tidak terdaftar di DataCite; coba doi (Crossref) atau openalex") } else { e }
-        })?;
+        let v = match get_json(&format!("{dc}/{}", doi_path(d)), &[], cancel) {
+            Ok(v) => v,
+            Err(e) if e.starts_with("HTTP 404") => {
+                return match doi_title(d, cancel)? {
+                    Some(t) => Ok(done(format!("{d} tidak ada di DataCite, tetapi terdaftar di Crossref: \"{t}\". Detail: tool doi."), "di Crossref".into(), max)),
+                    None => Ok(unregistered(d, max)),
+                };
+            }
+            Err(e) => return Err(e),
+        };
         let t = datacite_text(&v["data"]);
         return Ok(done(t, d.chars().take(60).collect(), max));
     }
-    let url = format!("{DATACITE}/dois?query={}&page%5Bsize%5D=8", enc(&j(&a["query"])));
+    let url = format!("{dc}?query={}&page%5Bsize%5D=8", enc(&j(&a["query"])));
     let v = get_json(&url, &[], cancel)?;
     let items = v["data"].as_array().cloned().unwrap_or_default();
     let mut out = format!("{} hasil total\n", j(&v["meta"]["total"]));
@@ -1293,15 +1346,19 @@ fn doi_path(d: &str) -> String {
     d.chars().map(|c| match c { ' ' => "%20".into(), '#' => "%23".into(), '?' => "%3F".into(), c => c.to_string() }).collect()
 }
 
+/// Alamat Crossref (`.../works`), DataCite (`.../dois`), dan OpenAlex (`.../works`). Khusus uji: `LLMY_REGISTRI_UJI`
+/// mengarahkan ketiganya ke server tiruan (`<base>/crossref/works`, `<base>/datacite/dois`, `<base>/openalex/works`).
+fn registries() -> (String, String, String) {
+    match crate::provider::env("LLMY_REGISTRI_UJI") {
+        Some(b) => (format!("{b}/crossref/works"), format!("{b}/datacite/dois"), format!("{b}/openalex/works")),
+        None => ("https://api.crossref.org/works".into(), format!("{DATACITE}/dois"), "https://api.openalex.org/works".into()),
+    }
+}
+
 /// Judul terdaftar sebuah DOI: Crossref dulu, lalu DataCite (arXiv dan data penelitian ada di DataCite).
 /// Ok(None) = tidak terdaftar di keduanya; Err = tidak bisa diperiksa (jaringan, server).
 pub fn doi_title(d: &str, cancel: &Cancel) -> Result<Option<String>, String> {
-    // Khusus uji: registry tiruan (`<base>/crossref/works/...`, `<base>/datacite/dois/...`).
-    let test = crate::provider::env("LLMY_REGISTRI_UJI");
-    let (cr, dc) = match &test {
-        Some(b) => (format!("{b}/crossref/works"), format!("{b}/datacite/dois")),
-        None => ("https://api.crossref.org/works".to_string(), format!("{DATACITE}/dois")),
-    };
+    let (cr, dc, _) = registries();
     match get_json(&format!("{cr}/{}", doi_path(d)), &[], cancel) {
         Ok(v) => return Ok(Some(j(&v["message"]["title"][0]))),
         Err(e) if !e.starts_with("HTTP 404") => return Err(e),

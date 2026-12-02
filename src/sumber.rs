@@ -105,6 +105,9 @@ pub fn dois(text: &str) -> Vec<String> {
     out
 }
 
+/// Kata bermakna minimal di blok rujukan sebelum DOI bersumber dinilai judulnya.
+const SOURCED_MIN: usize = 8;
+
 const STOP: [&str; 24] = [
     "with", "from", "that", "this", "their", "using", "into", "over", "under", "about", "through", "between", "dengan",
     "dalam", "untuk", "pada", "yang", "dari", "atau", "and", "the", "for", "are", "terhadap",
@@ -121,9 +124,19 @@ fn words(s: &str) -> HashSet<String> {
 /// `---`, atau baris yang memuat DOI lain. Rujukan satu baris maupun Markdown bertingkat (judul sebagai heading lalu
 /// Penulis/Tahun/Venue/DOI) tertangkap; versi dua baris membuat judul Markdown tidak terbaca (uji asap E15).
 /// Entri BibTeX (`@article{...`) diambil utuh: `title` bisa jauh di atas atau di bawah `doi`.
+#[cfg(test)]
 fn context(answer: &str, doi: &str) -> String {
+    contexts(answer, doi).into_iter().next().unwrap_or_default()
+}
+
+/// Blok rujukan untuk setiap kemunculan DOI. Judul dianggap cocok bila salah satunya cocok: E15b, DOI yang benar
+/// muncul lebih dulu di kalimat paragraf (tanpa judul), lalu di daftar pustaka dengan judulnya.
+fn contexts(answer: &str, doi: &str) -> Vec<String> {
     let lines: Vec<String> = answer.lines().map(str::to_lowercase).collect();
-    let Some(i) = lines.iter().position(|l| l.contains(doi)) else { return String::new() };
+    lines.iter().enumerate().filter(|(_, l)| l.contains(doi)).map(|(i, _)| block(&lines, i, doi)).collect()
+}
+
+fn block(lines: &[String], i: usize, doi: &str) -> String {
     let entry = |l: &str| {
         let t = l.trim_start();
         t.starts_with('@') && t[1..].trim_start_matches(|c: char| c.is_ascii_alphabetic()).trim_start().starts_with('{')
@@ -151,10 +164,16 @@ fn context(answer: &str, doi: &str) -> String {
 }
 
 /// Judul terdaftar dibanding teks yang ditulis model di dekat DOI. Tanpa teks berarti (hanya DOI) tidak dinilai.
+#[cfg(test)]
 pub fn title_matches(title: &str, ctx: &str) -> bool {
+    title_fits(title, ctx, 3)
+}
+
+/// Seperti `title_matches`, tetapi teks dengan kurang dari `min` kata bermakna tidak dinilai.
+fn title_fits(title: &str, ctx: &str, min: usize) -> bool {
     let t = words(title);
     let c = words(ctx);
-    if t.is_empty() || c.len() < 3 {
+    if t.is_empty() || c.len() < min {
         return true;
     }
     let hit = t.iter().filter(|w| c.contains(*w)).count();
@@ -198,14 +217,23 @@ fn check_one(d: &Doc, sources: &HashSet<String>, online: bool, cancel: &Cancel,
         .into_iter()
         .filter(|x| !d.skip.contains(x))
         .map(|doi| {
+            let ctx = contexts(answer, &doi);
+            let fits = |t: &str, min: usize| ctx.iter().any(|c| title_fits(t, c, min));
+            let mut lookup = || reg.entry(doi.clone()).or_insert_with(|| crate::web::doi_title(&doi, cancel)).clone();
             let status = if sources.contains(&doi) {
-                Status::Sourced
+                // Bersumber tetap dicek judulnya (E15b: model membaca judul asli lewat tool doi lalu menempelkan DOI itu
+                // ke judul lain). Hanya bila teksnya cukup panjang untuk memuat judul (>= SOURCED_MIN kata), supaya
+                // rujukan singkat "Li et al. (2020), IEEE SPM" tidak dianggap salah. Tidak terdaftar tetap bersumber (DOI lokal).
+                match online.then(&mut lookup) {
+                    Some(Ok(Some(t))) if !fits(&t, SOURCED_MIN) => Status::Mismatch(t),
+                    _ => Status::Sourced,
+                }
             } else if !online {
                 Status::Unchecked("tool internet tidak diizinkan".into())
             } else {
-                match reg.entry(doi.clone()).or_insert_with(|| crate::web::doi_title(&doi, cancel)).clone() {
+                match lookup() {
                     Ok(None) => Status::Missing,
-                    Ok(Some(t)) if title_matches(&t, &context(answer, &doi)) => Status::Registered,
+                    Ok(Some(t)) if fits(&t, 3) => Status::Registered,
                     Ok(Some(t)) => Status::Mismatch(t),
                     Err(e) => Status::Unchecked(e.chars().take(80).collect()),
                 }
@@ -342,6 +370,23 @@ mod tests {
         // Blok berhenti di DOI sebelumnya: judul rujukan 1 tidak dipakai untuk rujukan 2.
         let rapat = "1. Green AI. CACM. 10.1145/3381831\n2. Smith. Protein folding in yeast cells. Nature. 10.9999/x.1";
         assert!(!context(rapat, "10.9999/x.1").contains("green"));
+    }
+
+    #[test]
+    fn judul_dari_kemunculan_mana_pun() {
+        let t = "Jejak karbon pelatihan besar (Patterson et al., 2021; DOI: 10.48550/arxiv.2104.10350) makin disorot.\n\n\
+                 1. Patterson, D. (2021). Carbon Emissions and Large Neural Network Training. arXiv. 10.48550/arxiv.2104.10350";
+        let c = contexts(t, "10.48550/arxiv.2104.10350");
+        assert_eq!(c.len(), 2);
+        assert!(!title_matches("Carbon Emissions and Large Neural Network Training", &c[0]));
+        assert!(c.iter().any(|x| title_matches("Carbon Emissions and Large Neural Network Training", x)));
+        // Rujukan singkat tanpa judul: tidak dinilai untuk DOI bersumber (< 8 kata), tetap dinilai untuk yang lain.
+        let singkat = "li et al. (2020) - ieee signal processing magazine";
+        assert!(title_fits("Federated Learning: Challenges, Methods, and Future Directions", singkat, SOURCED_MIN));
+        assert!(!title_fits("Federated Learning: Challenges, Methods, and Future Directions", singkat, 3));
+        // Judul lain yang ditulis lengkap tetap ketahuan walau bersumber (kasus diabetes/alami-2 E15b).
+        let lain = "american diabetes association. (2024). *classification and diagnosis of diabetes: standards of care in diabetes-2024*. diabetes care, 47(suppl 1), s46-s58.";
+        assert!(!title_fits("8. Obesity and Weight Management for the Prevention and Treatment of Type 2 Diabetes: Standards of Care in Diabetes–2024", lain, SOURCED_MIN));
     }
 
     #[test]
