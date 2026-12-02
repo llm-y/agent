@@ -661,6 +661,71 @@ fn enter_key(scr: &mut Screen, w: &WebKey) -> Result<Option<(bool, String)>, Str
     Ok(Some((true, msg)))
 }
 
+// ---- bot Telegram ----
+
+/// Pasang bot Telegram: token dari BotFather, lalu kode sekali pakai yang dikirim pengguna ke bot (menentukan chat
+/// pemilik; orang lain yang kebetulan mengirim pesan ke bot tidak ikut terpasang).
+fn telegram(scr: &mut Screen, how: Use) -> Result<Option<(bool, String)>, String> {
+    use crate::tele::{Bot, CHAT, TOKEN};
+    let mut cfg = Config::load_strict()?;
+    let head = vec![
+        (BOLD, "Bot Telegram".to_string()),
+        ("", "  1. Di Telegram buka @BotFather, kirim /newbot, lalu salin token bot.".to_string()),
+        (DIM, "  Laporan giliran (dengan cuplikan jawaban) dan permintaan izin dikirim ke bot; pesan dan file dari Anda diterima llmy.".to_string()),
+        (DIM, "  Pakai bot sendiri untuk llmy: satu bot hanya bisa dibaca satu program (mis. bukan bot rprompt).".to_string()),
+    ];
+    let prompt = match cfg.web.get(TOKEN) {
+        Some(k) => format!("Token (Enter = tetap {}, - = hapus): ", api::mask(k)),
+        None => "Token: ".into(),
+    };
+    let Some(k) = input(scr, &head, &prompt, true)? else { return Ok(None) };
+    let token = match k.trim() {
+        "-" => {
+            cfg.web.remove(TOKEN);
+            cfg.web.remove(CHAT);
+            cfg.save()?;
+            return Ok(Some((true, "✓ Bot Telegram dihapus".into())));
+        }
+        "" => match cfg.web.get(TOKEN) {
+            Some(t) => t.clone(),
+            None => return Ok(None),
+        },
+        t => t.to_string(),
+    };
+    let bot = Bot::new(&token);
+    scr.draw(&[(DIM, "Memeriksa token…".into())]);
+    let name = match bot.name(&Cancel::default()) {
+        Ok(n) => n,
+        Err(e) => return Ok(Some((false, format!("✗ Token ditolak: {e}")))),
+    };
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) ^ std::process::id();
+    let code = format!("{:06}", seed.wrapping_mul(2_654_435_761) % 1_000_000);
+    let (t0, secs) = (std::time::Instant::now(), 180);
+    let mut stop = || {
+        let left = secs - t0.elapsed().as_secs().min(secs);
+        scr.draw(&[
+            (BOLD, format!("Bot @{name}")),
+            ("", format!("  2. Dari akun Telegram Anda, kirim kode ini ke @{name}:  {code}")),
+            (DIM, format!("  Menunggu… {left} dtk · Esc batal")),
+        ]);
+        matches!(scr.poll(Duration::from_millis(50)), Ok(Some(Key::Esc)) | Err(_))
+    };
+    let chat = match crate::tele::pair(&bot, &code, secs, &mut stop) {
+        Ok(Some(c)) => c,
+        Ok(None) => return Ok(Some((false, "✗ Kode belum diterima; bot tidak dipasang".into()))),
+        Err(e) => return Ok(Some((false, format!("✗ Telegram: {e}")))),
+    };
+    let hello = "✅ llmy terhubung. Laporan giliran dan permintaan izin dikirim ke sini. Kirim pesan atau file untuk memberi tugas; /stop menghentikan giliran.";
+    if let Err(e) = bot.send(chat, hello, &[], &Cancel::default()) {
+        return Ok(Some((false, format!("✗ Pesan uji gagal: {e}"))));
+    }
+    cfg.web.insert(TOKEN.into(), token);
+    cfg.web.insert(CHAT.into(), chat.to_string());
+    cfg.save()?;
+    let when = if how == Use::Chat { "; aktif saat llmy dijalankan lagi" } else { "" };
+    Ok(Some((true, format!("✓ Bot @{name} terhubung (pesan uji terkirim){when}"))))
+}
+
 // ---- SearXNG milik llmy ----
 
 #[derive(Clone, Copy)]
@@ -867,6 +932,8 @@ fn run(scr: &mut Screen, how: Use) -> Result<Option<Done>, String> {
         let n = WEB.iter().filter(|w| cfg.web.contains_key(w.var)).count();
         let saved = if n > 0 { format!("[{n} tersimpan] ") } else { String::new() };
         items.push(Item { label: format!("{:<26}", "Kunci tool internet…"), note: format!("{saved}pencarian web: SearXNG, Tavily, Exa, Linkup, Firecrawl, ...") });
+        let tg = if cfg.web.contains_key(crate::tele::CHAT) { "[terpasang] " } else { "" };
+        items.push(Item { label: format!("{:<26}", "Bot Telegram…"), note: format!("{tg}laporan selesai, izin dengan tombol, kirim pesan dan file ke llmy") });
         let title = match how {
             Use::First => "Belum ada model yang siap. Pilih provider LLM (ada yang gratis):",
             _ => "Pasang provider LLM gratis",
@@ -874,10 +941,18 @@ fn run(scr: &mut Screen, how: Use) -> Result<Option<Done>, String> {
         let Some(i) = pick(scr, title, "↑↓ atau 1-9 pilih · Enter lanjut · Esc keluar", &items, false)? else {
             let file = api::file().map(|p| p.display().to_string()).unwrap_or_default();
             let when = if how == Use::Chat { "saat llmy dijalankan lagi" } else { "mulai llmy berikutnya" };
-            return Ok(web_saved.then(|| Done { msg: format!("  Kunci tool internet disimpan di {file}; berlaku {when}."), profile: None }));
+            return Ok(web_saved.then(|| Done { msg: format!("  Kunci tool internet/Telegram disimpan di {file}; berlaku {when}."), profile: None }));
         };
         if i == FREE.len() {
             web_saved |= web(scr, how)?;
+            continue;
+        }
+        if i == FREE.len() + 1 {
+            if let Some((saved, m)) = telegram(scr, how)? {
+                web_saved |= saved;
+                scr.draw(&[(if saved { GREEN } else { RED }, m)]);
+                scr.keep();
+            }
             continue;
         }
         if let Some(d) = provider(scr, &FREE[i], how)? {

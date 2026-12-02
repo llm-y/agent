@@ -23,6 +23,7 @@ mod session;
 mod setup;
 mod sumber;
 mod sys;
+mod tele;
 mod text;
 mod tools;
 mod track;

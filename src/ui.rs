@@ -202,6 +202,56 @@ struct Ask {
     reply: Sender<Answer>,
     sel: usize,
     since: Instant,
+    /// Nomor izin untuk tombol Telegram.
+    n: u64,
+    guarded: bool,
+}
+
+/// Keadaan bot Telegram di UI (`tele.rs`).
+struct Tele {
+    out: Sender<crate::tele::Out>,
+    /// Nomor izin terakhir; izin yang sudah dikirim ke Telegram.
+    n: u64,
+    sent: Option<u64>,
+    /// Ada pesan atau file dari Telegram sejak notifikasi terakhir: giliran berikutnya selalu dilaporkan.
+    active: bool,
+    /// Catatan file dari Telegram untuk pesan berikutnya.
+    note: Option<String>,
+    /// Tool terakhir (judul dan perintah) untuk pesan izin.
+    last_tool: String,
+    error: Option<String>,
+    /// Giliran ini menghasilkan jawaban (cuplikan diambil dari `last_answer`).
+    answered: bool,
+    /// Laporkan giliran yang lebih lama dari `min`; kirim izin yang belum dijawab sesudah `wait`.
+    min: Duration,
+    wait: Duration,
+}
+
+impl Tele {
+    fn new(out: Sender<crate::tele::Out>) -> Tele {
+        let secs = |k: &str, d: u64| Duration::from_secs(crate::provider::env(k).and_then(|v| v.parse().ok()).unwrap_or(d));
+        Tele {
+            out, n: 0, sent: None, active: false, note: None, last_tool: String::new(), error: None, answered: false,
+            min: secs("LLMY_TELEGRAM_MIN", 30), wait: secs("LLMY_TELEGRAM_WAIT", 20),
+        }
+    }
+
+    fn send(&self, o: crate::tele::Out) {
+        let _ = self.out.send(o);
+    }
+}
+
+fn label(a: Answer) -> &'static str {
+    match a {
+        Answer::Yes => "Ya",
+        Answer::Always => "Ya, selalu",
+        Answer::No => "Tidak",
+    }
+}
+
+fn dur(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 { format!("{s} dtk") } else { format!("{}m {}d", s / 60, s % 60) }
 }
 
 impl Ask {
@@ -257,6 +307,7 @@ struct Ui {
     model_menu: bool,
     /// Alamat server model yang sedang dipakai (untuk daftar Ollama di menu `/model`).
     base: String,
+    tele: Option<Tele>,
 }
 
 /// Tombol untuk menu (`/setup`, `/model`) dari antrean event UI; event agent yang datang ditahan di `later`.
@@ -330,6 +381,10 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
     terminal::enable_raw_mode()?;
     // Di konsol Windows lama bisa tidak didukung; tempel tetap jalan sebagai ketikan.
     let _ = execute!(io::stdout(), event::EnableBracketedPaste);
+    let tele = crate::tele::configured().map(|(bot, chat)| {
+        crate::tele::listen(bot.clone(), chat, cwd.clone(), tx.clone());
+        Tele::new(crate::tele::outbox(bot, chat))
+    });
     std::thread::spawn(move || {
         while let Ok(e) = event::read() {
             if tx.send(Ev::Term(e)).is_err() {
@@ -346,7 +401,7 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
         partial: String::new(), in_text: false, in_code: false, answer: String::new(), last_answer: String::new(),
         thought: 0, tool: None, status: (0, 1, String::new(), false),
         cwd, cancel: cancel.clone(), cmd, auto, quit: false, setup: false, task: String::new(),
-        title: title_on().then(String::new), model_menu: false, base: String::new(),
+        title: title_on().then(String::new), model_menu: false, base: String::new(), tele,
     };
     if ui.title.is_some() && !cfg!(windows) {
         // Simpan judul asli (XTWINOPS push) agar bisa dipulihkan saat keluar.
@@ -377,6 +432,7 @@ impl Ui {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            self.tele_tick();
             if std::mem::take(&mut self.setup) {
                 self.run_setup(&rx)?;
             }
@@ -606,6 +662,110 @@ impl Ui {
         if let Some(h) = search_hint() {
             self.lines(YELLOW, "  ", &h);
         }
+        if self.tele.is_some() {
+            self.lines(DIM, "  ", "Telegram aktif: laporan giliran dan izin dikirim ke bot; pesan dan file dari bot diterima di sini.");
+        }
+    }
+
+    fn folder(&self) -> String {
+        self.cwd.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// Izin yang belum dijawab di terminal dikirim ke Telegram (langsung bila pengguna sedang memakai Telegram).
+    fn tele_tick(&mut self) {
+        let folder = self.folder();
+        let (Some(t), Some(a)) = (&mut self.tele, &self.ask) else { return };
+        if t.sent == Some(a.n) || (!t.active && a.since.elapsed() < t.wait) {
+            return;
+        }
+        t.sent = Some(a.n);
+        let mut text = format!("✋ llmy · {folder} · menunggu izin\n{}", a.question);
+        if !t.last_tool.is_empty() {
+            text += &format!("\n\n{}", t.last_tool);
+        }
+        if a.guarded {
+            text += "\n\nPath yang dijaga: jawab di terminal.";
+        }
+        t.send(crate::tele::Out::Ask { n: a.n, text, buttons: crate::tele::ask_buttons(a.n, a.always, a.guarded) });
+    }
+
+    /// Laporan akhir giliran ke Telegram: selalu bila pengguna memakai Telegram, selain itu bila giliran lama.
+    fn tele_done(&mut self) {
+        let (folder, took, task) = (self.folder(), self.started.elapsed(), self.task.clone());
+        let Some(t) = &mut self.tele else { return };
+        if !t.active && took < t.min {
+            t.error = None;
+            return;
+        }
+        t.active = false;
+        let text = match t.error.take() {
+            Some(e) => format!("⚠ llmy · {folder} · berhenti ({})\n› {task}\n\n{e}", dur(took)),
+            None => {
+                let a = if t.answered { self.last_answer.trim() } else { "" };
+                let mut snip: String = a.chars().take(500).collect();
+                if a.chars().count() > 500 {
+                    snip += "…";
+                }
+                format!("✅ llmy · {folder} · selesai ({})\n› {task}{}", dur(took), if snip.is_empty() { String::new() } else { format!("\n\n{snip}") })
+            }
+        };
+        t.send(crate::tele::Out::Text(text));
+    }
+
+    fn tsend(&self, o: crate::tele::Out) {
+        if let Some(t) = &self.tele {
+            t.send(o);
+        }
+    }
+
+    fn tele_event(&mut self, i: crate::tele::In) {
+        use crate::tele::{In, Out};
+        let Some(t) = &mut self.tele else { return };
+        match i {
+            In::Answer(n, a, cb) => {
+                if self.ask.as_ref().is_some_and(|q| q.n == n && !q.guarded) {
+                    t.sent = None;
+                    self.tsend(Out::Callback { id: cb, text: "Diterima".into() });
+                    self.tsend(Out::Resolve { n, text: format!("Izin dijawab lewat Telegram: {}", label(a)) });
+                    self.lines(DIM, "  ", &format!("Izin dijawab lewat Telegram: {}", label(a)));
+                    self.answer_ask(a);
+                } else {
+                    self.tsend(Out::Callback { id: cb, text: "Sudah tidak berlaku".into() });
+                }
+            }
+            In::Text(s) if s.starts_with('/') => {
+                self.tsend(Out::Text("Perintah / hanya dari terminal. Kirim /stop untuk menghentikan giliran.".into()));
+            }
+            In::Text(s) => {
+                t.active = true;
+                if self.busy {
+                    self.tsend(Out::Text("Diantrekan: dikerjakan sesudah giliran ini.".into()));
+                }
+                self.lines(DIM, "  ", "Pesan dari Telegram:");
+                self.submit(s);
+            }
+            In::File { path, caption } => {
+                t.active = true;
+                let note = format!("(File dari Telegram: {path})");
+                t.note = Some(match t.note.take() {
+                    Some(n) => format!("{n}\n{note}"),
+                    None => note,
+                });
+                if caption.is_empty() {
+                    self.tsend(Out::Text(format!("Tersimpan di {path}. Kirim pesan untuk memakainya.")));
+                    self.lines(DIM, "  ", &format!("File dari Telegram: {path} (disertakan ke pesan berikutnya)"));
+                } else {
+                    self.lines(DIM, "  ", &format!("File dari Telegram: {path}"));
+                    self.submit(caption);
+                }
+            }
+            In::Stop if self.busy => {
+                self.tsend(Out::Text("Dihentikan.".into()));
+                self.stop();
+            }
+            In::Stop => self.tsend(Out::Text("Tidak ada giliran yang berjalan.".into())),
+            In::Note(s) => self.lines(YELLOW, "  ", &s),
+        }
     }
 
     fn lines(&mut self, style: &'static str, first: &str, text: &str) {
@@ -649,6 +809,9 @@ impl Ui {
         }
         if !self.answer.trim().is_empty() {
             self.last_answer = std::mem::take(&mut self.answer);
+            if let Some(t) = &mut self.tele {
+                t.answered = true;
+            }
         }
         self.answer.clear();
         self.in_text = false;
@@ -676,6 +839,10 @@ impl Ui {
             Ev::Work(s) => self.tool = Some(s.into()),
             Ev::Tool { title, detail } => {
                 self.end_text();
+                if let Some(t) = &mut self.tele {
+                    let cmd: Vec<&str> = detail.iter().filter(|d| d.0 == '$').map(|d| d.2.as_str()).collect();
+                    t.last_tool = format!("{title}\n{}", cmd.join("\n")).trim().chars().take(1500).collect();
+                }
                 let title = sanitize(&title);
                 let w = self.w - 1;
                 let mut rows = wrap(&[(BOLD, title.clone())], w, (CYAN, "● ".into()), "  ");
@@ -700,8 +867,12 @@ impl Ui {
                 let first = if ok { "  └ " } else { "  ✗ " };
                 self.lines(st, first, &summary);
             }
-            Ev::Ask { question, always, reply } => {
-                self.ask = Some(Ask { question, always, reply, sel: 0, since: Instant::now() });
+            Ev::Ask { question, always, guarded, reply } => {
+                let n = self.tele.as_mut().map_or(0, |t| {
+                    t.n += 1;
+                    t.n
+                });
+                self.ask = Some(Ask { question, always, reply, sel: 0, since: Instant::now(), n, guarded });
             }
             Ev::Status { tokens, ctx, model, think, base } => {
                 self.status = (tokens, ctx, model, think);
@@ -714,10 +885,17 @@ impl Ui {
             }
             Ev::Error(s) => {
                 self.end_text();
+                if let Some(t) = &mut self.tele
+                    && self.busy
+                {
+                    t.error = Some(s.chars().take(1000).collect());
+                }
                 self.lines(RED, "✗ ", &s);
             }
+            Ev::Tele(i) => self.tele_event(i),
             Ev::Done => {
                 self.end_text();
+                self.tele_done();
                 self.busy = false;
                 self.tool = None;
                 if let Some(q) = self.queue.pop_front() {
@@ -734,6 +912,10 @@ impl Ui {
             Cmd::User(t) => t.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(48).collect(),
             _ => "perintah".into(),
         };
+        if let Some(t) = &mut self.tele {
+            t.error = None;
+            t.answered = false;
+        }
         // Reset di sini, bukan di thread agent, supaya Esc tepat setelah Enter tidak hilang.
         self.cancel.reset();
         self.busy = true;
@@ -775,6 +957,10 @@ impl Ui {
         // Hanya kata tanpa '/' kedua dianggap perintah, jadi path absolut tetap pesan biasa.
         let (name, arg) = t.split_once(char::is_whitespace).unwrap_or((&t, ""));
         if !name.starts_with('/') || name[1..].contains('/') {
+            let t = match self.tele.as_mut().and_then(|x| x.note.take()) {
+                Some(n) => format!("{t}\n\n{n}"),
+                None => t,
+            };
             return self.start(Cmd::User(t));
         }
         match name {
@@ -872,6 +1058,11 @@ impl Ui {
 
     fn answer_ask(&mut self, a: Answer) {
         if let Some(q) = self.ask.take() {
+            if let Some(t) = &mut self.tele
+                && t.sent.take() == Some(q.n)
+            {
+                t.send(crate::tele::Out::Resolve { n: q.n, text: format!("Izin dijawab di terminal: {}", label(a)) });
+            }
             if a == Answer::No {
                 self.stop();
             }

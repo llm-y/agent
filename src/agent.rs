@@ -48,11 +48,14 @@ pub enum Ev {
     Work(&'static str),
     Tool { title: String, detail: Detail },
     ToolDone { ok: bool, summary: String },
-    Ask { question: String, always: Option<&'static str>, reply: Sender<Answer> },
+    /// `guarded`: path di luar folder kerja, .git, atau rahasia (tidak bisa dijawab dari Telegram).
+    Ask { question: String, always: Option<&'static str>, guarded: bool, reply: Sender<Answer> },
     Status { tokens: u64, ctx: u64, model: String, think: bool, base: String },
     Info(String),
     Error(String),
     Done,
+    /// Dari bot Telegram (`tele.rs`), hanya mode interaktif.
+    Tele(crate::tele::In),
 }
 
 pub enum Cmd {
@@ -1608,7 +1611,7 @@ impl Agent {
             }
             self.send(Ev::Tool { title: "uji proyek".into(), detail: run.iter().map(|(_, c)| ('$', 0, c.clone())).collect() });
             let (reply, rx) = channel();
-            self.send(Ev::Ask { question: "Jalankan uji proyek sebelum selesai?".into(), always: Some("Ya, selalu uji selama sesi"), reply });
+            self.send(Ev::Ask { question: "Jalankan uji proyek sebelum selesai?".into(), always: Some("Ya, selalu uji selama sesi"), guarded: false, reply });
             match rx.recv().unwrap_or(Answer::No) {
                 Answer::Yes => {}
                 Answer::Always => self.verify_ok = true,
@@ -1695,7 +1698,7 @@ impl Agent {
                 return None;
             }
             let (reply, rx) = channel();
-            self.send(Ev::Ask { question: "Jalankan verifikasi setelah edit?".into(), always: Some("Ya, selalu verifikasi selama sesi"), reply });
+            self.send(Ev::Ask { question: "Jalankan verifikasi setelah edit?".into(), always: Some("Ya, selalu verifikasi selama sesi"), guarded: false, reply });
             match rx.recv().unwrap_or(Answer::No) {
                 Answer::Yes => {}
                 Answer::Always => self.verify_ok = true,
@@ -1779,7 +1782,7 @@ impl Agent {
         } else if p.guarded {
             question += " (di luar folder kerja, di .git, atau file rahasia)";
         }
-        self.send(Ev::Ask { question, always: Perm::always_label(p), reply });
+        self.send(Ev::Ask { question, always: Perm::always_label(p), guarded: p.guarded, reply });
         rx.recv().unwrap_or(Answer::No)
     }
 

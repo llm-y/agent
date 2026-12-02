@@ -983,6 +983,7 @@ fn bash(cmd: &str, timeout: u64, cwd: &Path, max: usize, cancel: &Cancel) -> Res
     for (_, k) in web::KEYS {
         c.env_remove(k);
     }
+    c.env_remove(crate::tele::TOKEN);
     let mut child = c.spawn().map_err(io)?;
     drop(c); // tutup ujung tulis milik kita agar pembaca mendapat EOF
     let pid = child.id();

@@ -173,6 +173,20 @@ pub fn request(
     cancel: &Cancel,
     on_line: &mut dyn FnMut(&str) -> Result<(), String>,
 ) -> Result<(), Fail> {
+    send(req, cancel, &mut Sink::Lines(on_line)).map(|_| ())
+}
+
+/// Badan balasan apa adanya (file biner) ke `out`, paling banyak `max` byte. Jumlah byte.
+pub fn download(req: &Req, cancel: &Cancel, out: &mut dyn Write, max: u64) -> Result<u64, Fail> {
+    send(req, cancel, &mut Sink::Bytes(out, max))
+}
+
+enum Sink<'a> {
+    Lines(&'a mut dyn FnMut(&str) -> Result<(), String>),
+    Bytes(&'a mut dyn Write, u64),
+}
+
+fn send(req: &Req, cancel: &Cancel, sink: &mut Sink) -> Result<u64, Fail> {
     let t = parse_base(req.base)?;
     let addrs = t.addr.to_socket_addrs().map_err(|e| format!("alamat {}: {e}", t.addr))?;
     let mut last = format!("alamat {} tidak ditemukan", t.addr);
@@ -189,17 +203,12 @@ pub fn request(
     let sock = sock.ok_or(last)?;
     let _ = sock.set_nodelay(true);
     cancel.set_sock(sock.try_clone().ok());
-    let r = exchange(sock, &t, req, on_line);
+    let r = exchange(sock, &t, req, sink);
     cancel.set_sock(None);
     if cancel.is_set() { Err("dibatalkan".to_string().into()) } else { r }
 }
 
-fn exchange(
-    sock: TcpStream,
-    t: &Target,
-    req: &Req,
-    on_line: &mut dyn FnMut(&str) -> Result<(), String>,
-) -> Result<(), Fail> {
+fn exchange(sock: TcpStream, t: &Target, req: &Req, sink: &mut Sink) -> Result<u64, Fail> {
     let io = |e: std::io::Error| Fail::from(format!("koneksi: {e}"));
     let mut s: Box<dyn Duplex> = if t.tls {
         let _ = sock.set_read_timeout(Some(IDLE));
@@ -228,13 +237,15 @@ fn exchange(
     s.write_all(head.as_bytes()).map_err(io)?;
     s.write_all(req.body.as_bytes()).map_err(io)?;
     s.flush().map_err(io)?;
-    read_response(BufReader::new(s), on_line)
+    read_body(BufReader::new(s), sink)
 }
 
-fn read_response<R: BufRead>(
-    mut r: R,
-    on_line: &mut dyn FnMut(&str) -> Result<(), String>,
-) -> Result<(), Fail> {
+#[cfg(test)]
+fn read_response<R: BufRead>(r: R, on_line: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<(), Fail> {
+    read_body(r, &mut Sink::Lines(on_line)).map(|_| ())
+}
+
+fn read_body<R: BufRead>(mut r: R, sink: &mut Sink) -> Result<u64, Fail> {
     let io = |e: std::io::Error| {
         Fail::from(match e.kind() {
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "server diam terlalu lama".to_string(),
@@ -280,13 +291,25 @@ fn read_response<R: BufRead>(
         let msg = format!("HTTP {status}: {}", error_text(&String::from_utf8_lossy(&b)));
         return Err(Fail { status, msg, retry_after, no_retry, location });
     }
+    let on_line = match sink {
+        Sink::Bytes(out, max) => {
+            let n = std::io::copy(&mut (&mut body).take(*max + 1), out).map_err(io)?;
+            if n > *max {
+                return Err(format!("file lebih dari {} MB", *max >> 20).into());
+            }
+            return Ok(n);
+        }
+        Sink::Lines(f) => f,
+    };
     let mut buf = Vec::new();
+    let mut total = 0;
     loop {
         buf.clear();
         let n = (&mut body).take(MAX_LINE).read_until(b'\n', &mut buf).map_err(io)?;
         if n == 0 {
-            return Ok(());
+            return Ok(total);
         }
+        total += n as u64;
         let s = String::from_utf8_lossy(&buf);
         if !s.trim().is_empty() {
             on_line(s.trim())?;
@@ -314,6 +337,17 @@ mod tests {
             Ok(())
         });
         (r, v)
+    }
+
+    #[test]
+    fn unduh_biner_apa_adanya() {
+        let mut raw = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n".to_vec();
+        raw.extend([0u8, 0xff, b'\n', b' ', 0x89, b'P']);
+        let mut out = vec![];
+        assert_eq!(read_body(&raw[..], &mut Sink::Bytes(&mut out, 100)).ok(), Some(6));
+        assert_eq!(out, [0u8, 0xff, b'\n', b' ', 0x89, b'P']);
+        let mut out = vec![];
+        assert!(read_body(&raw[..], &mut Sink::Bytes(&mut out, 5)).is_err(), "melebihi batas");
     }
 
     #[test]
