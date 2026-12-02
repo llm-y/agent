@@ -1537,17 +1537,33 @@ impl Agent {
         Some(n)
     }
 
-    /// Gerbang sumber: DOI di jawaban akhir harus muncul di hasil tool giliran ini atau terdaftar dengan judul yang
-    /// cocok. Some(umpan balik) bila model perlu memperbaiki; selain itu yang masih bermasalah ditandai untuk pengguna.
+    /// Gerbang sumber: DOI di jawaban akhir dan DOI baru di file yang ditulis giliran ini harus muncul di hasil tool
+    /// giliran ini atau terdaftar dengan judul yang cocok. Some(umpan balik) bila model perlu memperbaiki; selain itu
+    /// yang masih bermasalah ditandai untuk pengguna.
     fn source_gate(&mut self, answer: &str, feedback: bool) -> Option<String> {
-        let found = crate::sumber::dois(answer);
+        // File: isi sekarang (teks <= 1 MB), DOI yang sudah ada sebelum giliran tidak diperiksa.
+        let files: Vec<(String, String, std::collections::HashSet<String>)> = self
+            .turn_log
+            .iter()
+            .filter_map(|(p, before)| {
+                if std::fs::metadata(p).ok()?.len() > 1 << 20 {
+                    return None;
+                }
+                let now = std::fs::read_to_string(p).ok()?;
+                let name = p.strip_prefix(&self.cwd).unwrap_or(p).display().to_string().replace('\\', "/");
+                Some((name, now, before.as_deref().map(crate::sumber::dois).unwrap_or_default().into_iter().collect()))
+            })
+            .collect();
+        let mut docs = vec![crate::sumber::Doc { file: None, text: answer, skip: Default::default() }];
+        docs.extend(files.iter().map(|(n, t, skip)| crate::sumber::Doc { file: Some(n.clone()), text: t, skip: skip.clone() }));
+        let found = crate::sumber::doc_dois(&docs);
         if found.is_empty() {
             return None;
         }
         // Registry hanya dihubungi bila tool internet boleh dipakai tanpa bertanya.
         let online = self.perm.is_all() || self.perm.allow_web;
         self.send(Ev::Tool { title: "periksa sumber".into(), detail: found.iter().take(12).map(|d| ('·', 0, d.clone())).collect() });
-        let f = crate::sumber::check(answer, &self.turn_dois, online, &self.cancel);
+        let f = crate::sumber::check_docs(&docs, &self.turn_dois, online, &self.cancel);
         let bad = f.iter().filter(|x| x.bad()).count();
         self.stat.dois = f.len() as u32;
         self.stat.dois_bad = bad as u32;

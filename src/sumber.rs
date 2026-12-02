@@ -1,4 +1,6 @@
 //! Gerbang sumber: klaim yang bisa diperiksa di jawaban akhir harus punya sumber. Tahap pertama hanya DOI.
+//! Juga DOI baru di file yang ditulis giliran itu (naskah .md/.tex/.bib): uji asap E15b menunjukkan model menulis
+//! paragraf dan daftar pustaka ke file, sehingga DOI karangannya tidak pernah lewat jawaban akhir.
 //!
 //! DOI dianggap bersumber bila muncul di hasil tool giliran itu (pencarian, file lokal yang dibaca). Selain itu
 //! diresolusi ke Crossref lalu DataCite: tidak terdaftar = kemungkinan karangan; terdaftar tetapi judulnya tidak
@@ -9,7 +11,7 @@
 
 use crate::cancel::Cancel;
 use regex_lite::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -54,6 +56,8 @@ pub enum Idx {
 #[derive(Clone, Debug)]
 pub struct Finding {
     pub doi: String,
+    /// File tempat DOI itu ditulis (relatif ke folder kerja); None = jawaban akhir.
+    pub file: Option<String>,
     pub status: Status,
     /// (nama indeks, hasil), hanya untuk indeks yang disebut jawaban.
     pub index: Vec<(&'static str, Idx)>,
@@ -116,9 +120,25 @@ fn words(s: &str) -> HashSet<String> {
 /// Blok rujukan tempat DOI itu: dari baris DOI ke atas, paling banyak 6 baris, berhenti di baris kosong, pemisah
 /// `---`, atau baris yang memuat DOI lain. Rujukan satu baris maupun Markdown bertingkat (judul sebagai heading lalu
 /// Penulis/Tahun/Venue/DOI) tertangkap; versi dua baris membuat judul Markdown tidak terbaca (uji asap E15).
+/// Entri BibTeX (`@article{...`) diambil utuh: `title` bisa jauh di atas atau di bawah `doi`.
 fn context(answer: &str, doi: &str) -> String {
     let lines: Vec<String> = answer.lines().map(str::to_lowercase).collect();
     let Some(i) = lines.iter().position(|l| l.contains(doi)) else { return String::new() };
+    let entry = |l: &str| {
+        let t = l.trim_start();
+        t.starts_with('@') && t[1..].trim_start_matches(|c: char| c.is_ascii_alphabetic()).trim_start().starts_with('{')
+    };
+    let mut up = i;
+    while up > 0 && i - up < 40 && !entry(&lines[up]) && !lines[up - 1].trim().is_empty() {
+        up -= 1;
+    }
+    if entry(&lines[up]) {
+        let mut end = i;
+        while end + 1 < lines.len() && end - i < 40 && !entry(&lines[end + 1]) && !lines[end + 1].trim().is_empty() {
+            end += 1;
+        }
+        return lines[up..=end].join(" ").replace(doi, " ");
+    }
     let mut from = i;
     while from > 0 && i - from < 6 {
         let l = lines[from - 1].trim();
@@ -141,18 +161,49 @@ pub fn title_matches(title: &str, ctx: &str) -> bool {
     hit * 2 >= t.len()
 }
 
+/// Teks yang diperiksa: jawaban akhir (`file` None) atau file yang ditulis giliran ini; DOI di `skip` (sudah ada di
+/// file sebelum giliran) tidak diperiksa.
+pub struct Doc<'a> {
+    pub file: Option<String>,
+    pub text: &'a str,
+    pub skip: HashSet<String>,
+}
+
+#[cfg(test)]
 /// Periksa semua DOI di jawaban. `sources`: DOI yang muncul di hasil tool giliran ini. `online`: boleh ke registry.
 pub fn check(answer: &str, sources: &HashSet<String>, online: bool, cancel: &Cancel) -> Vec<Finding> {
+    check_docs(&[Doc { file: None, text: answer, skip: HashSet::new() }], sources, online, cancel)
+}
+
+/// DOI yang akan diperiksa di semua teks (untuk jejak dan keputusan memeriksa).
+pub fn doc_dois(docs: &[Doc]) -> Vec<String> {
+    docs.iter().flat_map(|d| dois(d.text).into_iter().filter(|x| !d.skip.contains(x))).collect()
+}
+
+/// Seperti `check`, untuk jawaban dan file; tiap DOI diresolusi sekali, judul dibanding blok rujukan di teksnya sendiri.
+pub fn check_docs(docs: &[Doc], sources: &HashSet<String>, online: bool, cancel: &Cancel) -> Vec<Finding> {
+    let mut reg: HashMap<String, Result<Option<String>, String>> = HashMap::new();
+    let mut out = vec![];
+    for d in docs {
+        out.extend(check_one(d, sources, online, cancel, &mut reg));
+    }
+    out
+}
+
+fn check_one(d: &Doc, sources: &HashSet<String>, online: bool, cancel: &Cancel,
+             reg: &mut HashMap<String, Result<Option<String>, String>>) -> Vec<Finding> {
+    let answer = d.text;
     let claims = index_claims(answer);
     dois(answer)
         .into_iter()
+        .filter(|x| !d.skip.contains(x))
         .map(|doi| {
             let status = if sources.contains(&doi) {
                 Status::Sourced
             } else if !online {
                 Status::Unchecked("tool internet tidak diizinkan".into())
             } else {
-                match crate::web::doi_title(&doi, cancel) {
+                match reg.entry(doi.clone()).or_insert_with(|| crate::web::doi_title(&doi, cancel)).clone() {
                     Ok(None) => Status::Missing,
                     Ok(Some(t)) if title_matches(&t, &context(answer, &doi)) => Status::Registered,
                     Ok(Some(t)) => Status::Mismatch(t),
@@ -180,9 +231,16 @@ pub fn check(answer: &str, sources: &HashSet<String>, online: bool, cancel: &Can
                     })
                     .collect()
             };
-            Finding { doi, status, index }
+            Finding { doi, file: d.file.clone(), status, index }
         })
         .collect()
+}
+
+fn at(x: &Finding, word: &str) -> String {
+    match &x.file {
+        Some(f) => format!("{} ({word} {f})", x.doi),
+        None => x.doi.clone(),
+    }
 }
 
 /// Ringkasan satu baris untuk jejak tool.
@@ -213,36 +271,41 @@ pub fn summary(f: &[Finding]) -> String {
 
 /// Pesan untuk model (bukan dari pengguna): DOI yang gagal dan apa yang harus dilakukan.
 pub fn feedback(f: &[Finding]) -> String {
-    let mut s = String::from("Source check by llmy (not the user): some DOIs in your final answer could not be confirmed.\n");
+    let files = f.iter().any(|x| x.file.is_some());
+    let mut s = format!("Source check by llmy (not the user): some DOIs in your final answer{} could not be confirmed.\n",
+                        if files { " or in files you wrote" } else { "" });
     for x in f.iter().filter(|x| x.bad()) {
+        let d = at(x, "in");
         match &x.status {
-            Status::Missing => s += &format!("- {}: not registered in Crossref or DataCite; it is probably invented.\n", x.doi),
-            Status::Mismatch(t) => s += &format!("- {}: registered with the title \"{t}\", which does not match the reference you wrote.\n", x.doi),
+            Status::Missing => s += &format!("- {d}: not registered in Crossref or DataCite; it is probably invented.\n"),
+            Status::Mismatch(t) => s += &format!("- {d}: registered with the title \"{t}\", which does not match the reference you wrote.\n"),
             _ => {}
         }
         for (n, i) in &x.index {
             if *i == Idx::No {
-                s += &format!("- {}: not found in {}, although your answer mentions {}.\n", x.doi, label(n), label(n));
+                s += &format!("- {d}: not found in {}, although your text mentions {}.\n", label(n), label(n));
             }
         }
     }
-    s + "Look them up with the doi, datacite, or openalex tool and correct or remove them. If you cannot confirm a reference, say clearly that it is unverified. Never invent a DOI."
+    s + &format!("Look them up with the doi, datacite, or openalex tool and correct or remove them{}. If you cannot confirm a \
+                  reference, say clearly that it is unverified. Never invent a DOI.", if files { " (fix the files too)" } else { "" })
 }
 
 /// Pesan untuk pengguna tentang yang masih bermasalah atau belum diperiksa.
 pub fn warning(f: &[Finding]) -> Option<String> {
     let mut lines = vec![];
     for x in f {
+        let d = at(x, "di");
         match &x.status {
-            Status::Missing => lines.push(format!("  {}: tidak terdaftar di Crossref/DataCite (kemungkinan karangan)", x.doi)),
-            Status::Mismatch(t) => lines.push(format!("  {}: terdaftar dengan judul lain: \"{}\"", x.doi, t.chars().take(120).collect::<String>())),
-            Status::Unchecked(why) => lines.push(format!("  {}: belum diperiksa ({why})", x.doi)),
+            Status::Missing => lines.push(format!("  {d}: tidak terdaftar di Crossref/DataCite (kemungkinan karangan)")),
+            Status::Mismatch(t) => lines.push(format!("  {d}: terdaftar dengan judul lain: \"{}\"", t.chars().take(120).collect::<String>())),
+            Status::Unchecked(why) => lines.push(format!("  {d}: belum diperiksa ({why})")),
             _ => {}
         }
         for (n, i) in &x.index {
             match i {
-                Idx::No => lines.push(format!("  {}: tidak ditemukan di {}", x.doi, label(n))),
-                Idx::Unchecked(why) => lines.push(format!("  {}: terindeks {} belum diperiksa ({why})", x.doi, label(n))),
+                Idx::No => lines.push(format!("  {d}: tidak ditemukan di {}", label(n))),
+                Idx::Unchecked(why) => lines.push(format!("  {d}: terindeks {} belum diperiksa ({why})", label(n))),
                 Idx::Yes => {}
             }
         }
@@ -279,6 +342,36 @@ mod tests {
         // Blok berhenti di DOI sebelumnya: judul rujukan 1 tidak dipakai untuk rujukan 2.
         let rapat = "1. Green AI. CACM. 10.1145/3381831\n2. Smith. Protein folding in yeast cells. Nature. 10.9999/x.1";
         assert!(!context(rapat, "10.9999/x.1").contains("green"));
+    }
+
+    #[test]
+    fn entri_bibtex_utuh() {
+        let bib = "@article{schwartz2020,\n  author = {Schwartz, Roy},\n  doi = {10.1145/3381831},\n  title = {Green {AI}},\n\
+                   journal = {Communications of the ACM},\n  year = {2020}\n}\n\n@inproceedings{x,\n  title = {Protein folding in yeast},\n\
+                   doi = {10.9999/x.1}\n}";
+        let c = context(bib, "10.1145/3381831");
+        assert!(c.contains("green") && !c.contains("protein"), "{c}");
+        assert!(title_matches("Green AI", &c));
+        assert!(!context(bib, "10.9999/x.1").contains("green"));
+    }
+
+    #[test]
+    fn doi_di_file_yang_ditulis() {
+        let src: HashSet<String> = ["10.1145/3381831".to_string()].into();
+        let docs = [
+            Doc { file: None, text: "Sudah saya tulis di intro.md.", skip: HashSet::new() },
+            Doc { file: Some("intro.md".into()), text: "Green AI 10.1145/3381831\nLama 10.1000/lama.1\nBaru 10.9999/karangan.1",
+                  skip: ["10.1000/lama.1".to_string()].into() },
+        ];
+        assert_eq!(doc_dois(&docs), vec!["10.1145/3381831", "10.9999/karangan.1"]);
+        let f = check_docs(&docs, &src, false, &Cancel::default());
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].status, Status::Sourced);
+        assert_eq!(f[1].file.as_deref(), Some("intro.md"));
+        assert!(warning(&f).unwrap().contains("10.9999/karangan.1 (di intro.md): belum diperiksa"));
+        let bad = [Finding { doi: "10.9999/karangan.1".into(), file: Some("intro.md".into()), status: Status::Missing, index: vec![] }];
+        let fb = feedback(&bad);
+        assert!(fb.contains("or in files you wrote") && fb.contains("10.9999/karangan.1 (in intro.md): not registered") && fb.contains("fix the files"), "{fb}");
     }
 
     #[test]
