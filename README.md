@@ -69,3 +69,7 @@ Gerbang sumber: DOI di jawaban akhir diperiksa ke hasil tool giliran itu, lalu C
 cocok?), dan ke Scopus/Web of Science bila jawaban menyebutnya; yang gagal dikembalikan ke model sekali, lalu
 ditandai untuk pengguna. Tanpa memanggil model. `LLMY_SUMBER=tandai|off`.
 
+Python lewat uv bila tersedia: uji proyek `uv run ... pytest` (pytest selalu ada, dependensi dari `.venv`/`uv.lock`/
+`requirements.txt`), `script` lewat `uv run --no-project`, `pip install` di `bash` dialihkan ke `.venv`; cadangan
+`python3` bila uv tidak siap. `LLMY_PYTHON=system` mematikannya.
+

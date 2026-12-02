@@ -286,7 +286,8 @@ pub fn gates(cwd: &Path, custom: Option<&str>) -> Vec<Gate> {
         let has_pytest = pytest || std::process::Command::new(py).args(["-c", "import pytest"]).stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
         let cmd = if has_pytest { format!("{py} -m pytest -q -x 2>&1") } else { format!("{py} -m unittest discover -q -p '*test*.py' 2>&1") };
-        v.push(g(&cmd, cwd.to_path_buf(), vec!["py"]));
+        // Lewat uv bila ada: pytest selalu tersedia dan dependensi proyek ikut; perintah di atas jadi cadangan.
+        v.push(g(&crate::pyenv::pytest_cmd(cwd, &cmd), cwd.to_path_buf(), vec!["py"]));
     }
     let js = vec!["js", "mjs", "cjs", "ts", "tsx"];
     // Tanpa file uji, `npm test` (mis. jest) gagal dengan "No tests found": umpan balik yang menyesatkan.

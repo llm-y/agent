@@ -357,6 +357,11 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
                 return Err("command kosong atau tidak valid".into());
             }
             let timeout = int_arg(a, "timeout").unwrap_or(120).clamp(1, 600);
+            // `pip install` ke Python sistem ditolak PEP 668 di distro baru: dialihkan ke .venv lewat uv, dan
+            // perintah yang ditampilkan untuk izin adalah perintah hasil pengalihan.
+            if let Some(r) = crate::pyenv::pip_rewrite(&cmd) {
+                return Ok(Prepared { title: "bash (pip dialihkan ke uv)".into(), guarded: false, memory: false, action: Action::Bash { cmd: r, timeout, script: None } });
+            }
             Ok(Prepared { title: "bash".into(), guarded: false, memory: false, action: Action::Bash { cmd, timeout, script: None } })
         }
         "script" => {
@@ -733,7 +738,13 @@ pub fn run(p: Prepared, cwd: &Path, ctx: u64, cancel: &Cancel) -> Output {
             search(&query, &path, cwd, cap(GREP_MAX, ctx), cancel).unwrap_or_else(Output::err)
         }
         Action::Write { path, old, new, is_edit } => write(&path, old, &new, is_edit).unwrap_or_else(Output::err),
-        Action::Bash { cmd, timeout, .. } => bash(&cmd, timeout, cwd, cap(BASH_MAX, ctx), cancel).unwrap_or_else(Output::err),
+        Action::Bash { cmd, timeout, .. } => {
+            let mut o = bash(&cmd, timeout, cwd, cap(BASH_MAX, ctx), cancel).unwrap_or_else(Output::err);
+            if cmd.starts_with("{ [ -d .venv ] ||") {
+                o.text = format!("{}\n[{}]", o.text, crate::pyenv::PIP_NOTE);
+            }
+            o
+        }
         Action::Web { tool, args, .. } => web::run(&tool, &args, cap(WEB_MAX, ctx), cancel),
         Action::Essence { text } => web::essence(&text),
         Action::Task { .. } => Output::err("task dijalankan oleh agent"),
@@ -952,7 +963,7 @@ fn script_cmd(lang: &str, code: &str) -> String {
     let run = match lang {
         "node" => "node -".to_string(),
         // UTF-8 mode: tanpa itu Python di Windows membaca dan menulis file dengan cp1252.
-        _ => "if python3 -c '' 2>/dev/null; then P=python3; else P=python; fi; PYTHONUTF8=1 \"$P\" -".to_string(),
+        _ => crate::pyenv::script_runner(),
     };
     let code = code.strip_suffix('\n').unwrap_or(code);
     format!("{run} <<'{end}'\n{code}\n{end}")

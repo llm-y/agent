@@ -16,6 +16,7 @@ mod ollama;
 mod openai;
 mod perm;
 mod provider;
+mod pyenv;
 mod rules;
 mod searx;
 mod session;
