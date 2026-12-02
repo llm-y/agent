@@ -922,6 +922,93 @@ fn reachable(url: &str) -> bool {
     addr.to_socket_addrs().is_ok_and(|mut it| it.any(|a| TcpStream::connect_timeout(&a, t).is_ok()))
 }
 
+// ---- /model: menu pilihan model ----
+
+enum Pilih {
+    Pakai(String),
+    /// Ambil daftar lengkap dari server profil ini (spesifikasi provider untuk membuatnya).
+    Muat(String, String),
+}
+
+fn daftar_server(spec: &str, url: Option<String>) -> Result<Vec<String>, String> {
+    let p = crate::provider::Provider::with_options(spec, url, None, None, Default::default())?;
+    let mut v = p.models(&Cancel::default())?;
+    v.sort();
+    Ok(v)
+}
+
+/// Pilihan model dari semua provider yang terpasang: model aktif, Ollama lokal, profil tersimpan (model tersimpan,
+/// saran untuk provider gratis, dan "muat daftar lengkap"), serta API resmi yang kuncinya ada di env. Daftar lengkap
+/// dari server hanya diambil bila dipilih, agar menu cepat dan tidak memakan kuota. Hasil: spesifikasi untuk `/model`.
+pub fn model_menu(keys: Keys, current: &str, base: &str) -> Result<Option<String>, String> {
+    let mut scr = Screen { out: std::io::stderr(), drawn: 0, keys };
+    let r = model_loop(&mut scr, current, base);
+    scr.draw(&[]);
+    r
+}
+
+fn model_loop(scr: &mut Screen, current: &str, base: &str) -> Result<Option<String>, String> {
+    scr.draw(&[(DIM, "Memuat daftar model…".into())]);
+    let mut menu: Vec<(Pilih, Item)> = vec![];
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |menu: &mut Vec<(Pilih, Item)>, spec: String, note: &str| {
+        if seen.insert(spec.clone()) {
+            let n = if spec == current || spec.ends_with(&format!("/{current}")) && !current.contains('/') { format!("● aktif · {note}") } else { note.to_string() };
+            menu.push((Pilih::Pakai(spec.clone()), Item { label: spec, note: n }));
+        }
+    };
+    if !current.is_empty() {
+        let spec = if current.contains('/') { current.to_string() } else { format!("ollama/{current}") };
+        add(&mut menu, spec, "model saat ini");
+    }
+    // Ollama: dari server yang sedang dipakai bila model aktif dari Ollama (bisa --url, domain, atau cloud), selain
+    // itu dari alamat bawaan (LLMY_URL, profil, localhost). Cepat, jadi diambil langsung.
+    let ollama_url = (!current.contains('/') && !base.is_empty()).then(|| base.to_string());
+    match daftar_server("ollama/_", ollama_url.clone()) {
+        Ok(v) => v.into_iter().for_each(|m| add(&mut menu, format!("ollama/{m}"), "Ollama lokal")),
+        Err(_) => menu.push((Pilih::Muat("ollama".into(), "ollama/_".into()), Item { label: "ollama/…".into(), note: "Ollama tidak menjawab; coba lagi".into() })),
+    }
+    let cfg = Config::load();
+    for (name, p) in cfg.providers.iter().filter(|(n, _)| n.as_str() != "ollama") {
+        if let Some(m) = &p.model {
+            add(&mut menu, format!("{name}/{m}"), "tersimpan");
+        }
+        for m in find(name).map(|f| f.models).unwrap_or(&[]) {
+            add(&mut menu, format!("{name}/{m}"), "disarankan");
+        }
+        let spec = format!("{name}/{}", p.model.clone().unwrap_or_else(|| "_".into()));
+        menu.push((Pilih::Muat(name.clone(), spec), Item { label: format!("{name}/…"), note: "muat daftar lengkap dari server".into() }));
+    }
+    for (name, var) in [("anthropic", "ANTHROPIC_API_KEY"), ("openai", "OPENAI_API_KEY"), ("gemini", "GEMINI_API_KEY")] {
+        if !cfg.providers.contains_key(name) && crate::provider::env(var).is_some() {
+            menu.push((Pilih::Muat(name.into(), format!("{name}/_")), Item { label: format!("{name}/…"), note: format!("kunci dari {var}; muat daftar") }));
+        }
+    }
+    let mut flash = None::<String>;
+    loop {
+        let items: Vec<Item> = menu.iter().map(|(_, i)| Item { label: i.label.clone(), note: i.note.clone() }).collect();
+        let title = flash.take().unwrap_or_else(|| "Pilih model".into());
+        let Some(i) = pick(scr, &title, "ketik untuk menyaring · ↑↓ pilih · Enter pakai · Esc batal", &items, true)? else { return Ok(None) };
+        match &menu[i].0 {
+            Pilih::Pakai(spec) => return Ok(Some(spec.clone())),
+            Pilih::Muat(name, spec) => {
+                scr.draw(&[(DIM, format!("Mengambil daftar model {name}…"))]);
+                match daftar_server(spec, if name == "ollama" { ollama_url.clone() } else { None }) {
+                    Ok(v) if !v.is_empty() => {
+                        let items: Vec<Item> = v.iter().map(|m| Item { label: m.clone(), note: String::new() }).collect();
+                        let t = format!("{name} · {} model", v.len());
+                        if let Some(j) = pick(scr, &t, "ketik untuk menyaring · ↑↓ pilih · Enter pakai · Esc kembali", &items, true)? {
+                            return Ok(Some(format!("{name}/{}", v[j])));
+                        }
+                    }
+                    Ok(_) => flash = Some(format!("✗ {name}: daftar model kosong")),
+                    Err(e) => flash = Some(format!("✗ {name}: {}", e.chars().take(120).collect::<String>())),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

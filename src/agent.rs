@@ -49,7 +49,7 @@ pub enum Ev {
     Tool { title: String, detail: Detail },
     ToolDone { ok: bool, summary: String },
     Ask { question: String, always: Option<&'static str>, reply: Sender<Answer> },
-    Status { tokens: u64, ctx: u64, model: String, think: bool },
+    Status { tokens: u64, ctx: u64, model: String, think: bool, base: String },
     Info(String),
     Error(String),
     Done,
@@ -357,6 +357,7 @@ impl Agent {
             ctx: self.provider.ctx,
             model: self.provider.label(),
             think: self.provider.think,
+            base: self.provider.base.clone(),
         });
     }
 

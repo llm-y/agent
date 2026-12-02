@@ -73,3 +73,7 @@ Python lewat uv bila tersedia: uji proyek `uv run ... pytest` (pytest selalu ada
 `requirements.txt`), `script` lewat `uv run --no-project`, `pip install` di `bash` dialihkan ke `.venv`; cadangan
 `python3` bila uv tidak siap. `LLMY_PYTHON=system` mematikannya.
 
+`/model` tanpa argumen membuka menu pilihan model dari semua provider yang terpasang. Judul tab terminal mengikuti
+keadaan llmy (ikon beranimasi saat bekerja; `LLMY_TITLE=off`). Ollama bisa di domain mana pun (`--url`, `LLMY_URL`,
+profil); kunci (`OLLAMA_API_KEY` atau profil) hanya dikirim lewat https, untuk Ollama Cloud atau proxy berautentikasi.
+

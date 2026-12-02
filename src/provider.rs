@@ -121,7 +121,7 @@ fn env_key(kind: Kind) -> (Option<String>, bool) {
 
 fn env_key_name(kind: Kind) -> &'static str {
     match kind {
-        Kind::Ollama => "",
+        Kind::Ollama => "OLLAMA_API_KEY",
         Kind::Anthropic => "ANTHROPIC_API_KEY",
         Kind::OpenAi => "OPENAI_API_KEY",
         Kind::Gemini => "GEMINI_API_KEY",
@@ -226,8 +226,10 @@ impl Provider {
             })
             .unwrap_or_else(|| api::default_url(kind).into());
 
+        // Ollama: kunci hanya untuk server ber-https (Ollama Cloud di https://ollama.com, atau server di balik proxy
+        // berautentikasi); Ollama lokal tidak butuh kunci. Sumber: sesi, profil, lalu OLLAMA_API_KEY.
         let (api_key, auth_bearer) = if kind == Kind::Ollama {
-            (None, false)
+            (sess.and_then(|p| p.key.clone()).or_else(|| disk.and_then(|p| p.key.clone())).or_else(|| env("OLLAMA_API_KEY")), true)
         } else if let Some(k) = sess.and_then(|p| p.key.clone()) {
             (Some(k), false)
         } else if builtin {
@@ -335,7 +337,11 @@ impl Provider {
 
     pub fn headers(&self) -> Result<Vec<(&'static str, String)>, String> {
         if self.kind == Kind::Ollama {
-            return Ok(vec![]);
+            // Lewat http (lokal atau LAN) kunci tidak pernah dikirim, sama seperti provider lain di jaringan lokal.
+            return Ok(match &self.api_key {
+                Some(k) if http::is_tls(&self.base) => vec![("Authorization", format!("Bearer {k}"))],
+                _ => vec![],
+            });
         }
         let free = crate::setup::find(&self.profile).filter(|_| !api::is_builtin(&self.profile));
         let name = self.key_name();
@@ -594,6 +600,16 @@ pub fn sse(line: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kunci_ollama_hanya_lewat_https() {
+        let cloud = Provider::with_options("ollama/gpt-oss:120b", Some("https://ollama.com".into()), Some("rahasia".into()), None, Default::default()).unwrap();
+        assert_eq!(cloud.headers().unwrap(), vec![("Authorization", "Bearer rahasia".to_string())]);
+        let lokal = Provider::with_options("ollama/qwen3.5:9b", Some("http://localhost:11434".into()), Some("rahasia".into()), None, Default::default()).unwrap();
+        assert!(lokal.headers().unwrap().is_empty());
+        let lan = Provider::with_options("ollama/qwen3.5:9b", Some("http://192.168.1.5:11434".into()), Some("rahasia".into()), None, Default::default()).unwrap();
+        assert!(lan.headers().unwrap().is_empty());
+    }
 
     #[test]
     fn pilih_provider() {

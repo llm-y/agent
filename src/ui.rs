@@ -30,7 +30,7 @@ const ASK_GUARD: Duration = Duration::from_millis(500);
 
 const COMMANDS: [(&str, &str); 14] = [
     ("/help", "bantuan"),
-    ("/model", "lihat atau ganti model"),
+    ("/model", "pilih model dari menu, atau /model <nama>"),
     ("/api", "atur atau pilih API provider"),
     ("/setup", "menu: pasang provider dan kunci tool internet"),
     ("/think", "aktif/nonaktifkan thinking"),
@@ -250,6 +250,41 @@ struct Ui {
     quit: bool,
     /// `/setup` diminta: menu dibuka oleh `main_loop`, yang memegang antrean event.
     setup: bool,
+    /// Ringkasan permintaan yang sedang dikerjakan, dan judul terminal terakhir yang ditulis (None = mati).
+    task: String,
+    title: Option<String>,
+    /// `/model` tanpa argumen: menu dibuka oleh `main_loop`.
+    model_menu: bool,
+    /// Alamat server model yang sedang dipakai (untuk daftar Ollama di menu `/model`).
+    base: String,
+}
+
+/// Tombol untuk menu (`/setup`, `/model`) dari antrean event UI; event agent yang datang ditahan di `later`.
+fn menu_keys<'a>(rx: &'a Receiver<Ev>, later: &'a mut Vec<Ev>) -> crate::setup::Keys<'a> {
+    Box::new(move |t| loop {
+        let r = match t {
+            Some(t) => match rx.recv_timeout(t) {
+                Err(RecvTimeoutError::Timeout) => return Ok(None),
+                r => r.map_err(|_| ()),
+            },
+            None => rx.recv().map_err(|_| ()),
+        };
+        match r {
+            Ok(Ev::Term(e)) => return Ok(Some(e)),
+            Ok(Ev::TermClosed) | Err(_) => {
+                later.push(Ev::TermClosed);
+                return Err("terminal tertutup".into());
+            }
+            Ok(e) => later.push(e),
+        }
+    })
+}
+
+/// Ikon judul terminal saat bekerja, berganti tiap 250 ms (sama dengan spinner).
+const FRAMES: [&str; 8] = ["✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳"];
+
+fn title_on() -> bool {
+    crate::provider::env("LLMY_TITLE").as_deref() != Some("off")
 }
 
 /// Saran memasang pencarian web bila belum ada, paling sering sekali sehari (berkas penanda di folder state).
@@ -274,6 +309,14 @@ fn search_hint() -> Option<String> {
 pub fn restore() {
     let _ = execute!(io::stdout(), event::DisableBracketedPaste);
     let _ = terminal::disable_raw_mode();
+    if title_on() {
+        // Judul asli dipulihkan (XTWINOPS pop); di Windows dikosongkan agar kembali ke judul bawaan.
+        if cfg!(windows) {
+            let _ = execute!(io::stdout(), terminal::SetTitle(""));
+        } else {
+            print!("\x1b[23;0t");
+        }
+    }
     print!("{RST}\x1b[?25h\r\n");
     let _ = io::stdout().flush();
 }
@@ -302,8 +345,13 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
         popup: vec![], popup_sel: 0, popup_off: false, files: None, exit_hint: None,
         partial: String::new(), in_text: false, in_code: false, answer: String::new(), last_answer: String::new(),
         thought: 0, tool: None, status: (0, 1, String::new(), false),
-        cwd, cancel: cancel.clone(), cmd, auto, quit: false, setup: false,
+        cwd, cancel: cancel.clone(), cmd, auto, quit: false, setup: false, task: String::new(),
+        title: title_on().then(String::new), model_menu: false, base: String::new(),
     };
+    if ui.title.is_some() && !cfg!(windows) {
+        // Simpan judul asli (XTWINOPS push) agar bisa dipulihkan saat keluar.
+        print!("\x1b[22;0t");
+    }
     ui.intro();
     let r = ui.main_loop(rx);
     cancel.cancel();
@@ -332,12 +380,36 @@ impl Ui {
             if std::mem::take(&mut self.setup) {
                 self.run_setup(&rx)?;
             }
+            if std::mem::take(&mut self.model_menu) {
+                self.run_model_menu(&rx)?;
+            }
             if self.exit_hint.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
                 self.exit_hint = None;
             }
             self.render()?;
+            self.set_title();
         }
         Ok(())
+    }
+
+    /// Judul tab terminal: ikon beranimasi dan apa yang sedang dikerjakan; ditulis hanya bila berubah.
+    fn set_title(&mut self) {
+        let Some(last) = &self.title else { return };
+        let folder = self.cwd.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let t = if self.ask.is_some() {
+            "✋ llmy · menunggu izin".to_string()
+        } else if self.busy {
+            let i = (self.started.elapsed().as_millis() / 250) as usize % FRAMES.len();
+            let what = self.tool.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| self.task.clone());
+            format!("{} llmy · {}", FRAMES[i], what)
+        } else {
+            format!("llmy · {folder}")
+        };
+        let t: String = sanitize(&t).replace(['\n', '\r', '\x07'], " ").chars().take(80).collect();
+        if *last != t {
+            let _ = execute!(io::stdout(), terminal::SetTitle(&t));
+            self.title = Some(t);
+        }
     }
 
     // ---- gambar ----
@@ -631,7 +703,10 @@ impl Ui {
             Ev::Ask { question, always, reply } => {
                 self.ask = Some(Ask { question, always, reply, sel: 0, since: Instant::now() });
             }
-            Ev::Status { tokens, ctx, model, think } => self.status = (tokens, ctx, model, think),
+            Ev::Status { tokens, ctx, model, think, base } => {
+                self.status = (tokens, ctx, model, think);
+                self.base = base;
+            }
             Ev::Info(s) => {
                 self.end_text();
                 self.tool = None;
@@ -655,6 +730,10 @@ impl Ui {
     // ---- input ----
 
     fn start(&mut self, c: Cmd) {
+        self.task = match &c {
+            Cmd::User(t) => t.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(48).collect(),
+            _ => "perintah".into(),
+        };
         // Reset di sini, bukan di thread agent, supaya Esc tepat setelah Enter tidak hilang.
         self.cancel.reset();
         self.busy = true;
@@ -707,10 +786,8 @@ impl Ui {
             "/remember" if arg.trim().is_empty() => self.lines(DIM, "  ", "Pakai: /remember <fakta> (proyek ini) atau /remember all <fakta> (semua proyek)"),
             "/remember" => self.start(Cmd::Remember(arg.trim().into())),
             "/memory" => self.start(Cmd::Memory),
-            "/model" => {
-                let a = arg.trim();
-                self.start(Cmd::Model((!a.is_empty()).then(|| a.to_string())));
-            }
+            "/model" if arg.trim().is_empty() => self.model_menu = true,
+            "/model" => self.start(Cmd::Model(Some(arg.trim().to_string()))),
             "/api" => self.start(Cmd::Api(arg.trim().into())),
             "/setup" => self.setup = true,
             "/mode" => {
@@ -737,28 +814,30 @@ impl Ui {
 
     /// Menu `llmy setup` di tengah chat. Tombol datang dari thread pembaca terminal lewat `rx`; event
     /// agent yang datang sementara itu ditahan lalu diputar sesudahnya.
+    /// `/model` tanpa argumen: menu pilihan model; tombol dari antrean event seperti `/setup`.
+    fn run_model_menu(&mut self, rx: &Receiver<Ev>) -> io::Result<()> {
+        self.erase();
+        self.flush()?;
+        let mut later = vec![];
+        let r = crate::setup::model_menu(menu_keys(rx, &mut later), &self.status.2, &self.base);
+        (self.w, self.h) = size(terminal::size().unwrap_or((0, 0)));
+        match r {
+            Ok(Some(spec)) => self.start(Cmd::Model(Some(spec))),
+            Ok(None) => {}
+            Err(e) => self.lines(RED, "✗ ", &e),
+        }
+        for e in later {
+            self.event(e);
+        }
+        Ok(())
+    }
+
     fn run_setup(&mut self, rx: &Receiver<Ev>) -> io::Result<()> {
         self.erase();
         self.flush()?;
         let mut later = vec![];
         let r = crate::setup::wizard(
-            Box::new(|t| loop {
-                let r = match t {
-                    Some(t) => match rx.recv_timeout(t) {
-                        Err(RecvTimeoutError::Timeout) => return Ok(None),
-                        r => r.map_err(|_| ()),
-                    },
-                    None => rx.recv().map_err(|_| ()),
-                };
-                match r {
-                    Ok(Ev::Term(e)) => return Ok(Some(e)),
-                    Ok(Ev::TermClosed) | Err(_) => {
-                        later.push(Ev::TermClosed);
-                        return Err("terminal tertutup".into());
-                    }
-                    Ok(e) => later.push(e),
-                }
-            }),
+            menu_keys(rx, &mut later),
             crate::setup::Use::Chat,
         );
         (self.w, self.h) = size(terminal::size().unwrap_or((0, 0)));

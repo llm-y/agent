@@ -270,7 +270,14 @@ fn main() {
     sys::on_signal(move || {
         c.cancel();
         if interactive {
-            ui::restore();
+            // Terminal yang tidak lagi dibaca (mis. server `s` mati sementara llmy memegang master pty-nya) membuat
+            // tulisan pemulihan tertahan selamanya: dibatasi 0,5 dtk, lalu keluar apa pun yang terjadi.
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                ui::restore();
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
         }
     });
     let auto = o.perm.all.clone();
