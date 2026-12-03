@@ -51,6 +51,8 @@ pub enum Out {
     /// Ganti pesan izin `n` (tombol hilang).
     Resolve { n: u64, text: String },
     Callback { id: String, text: String },
+    /// Pesan dengan tombol tautan (laporan bug siap kirim, `lapor.rs`).
+    Link { text: String, label: String, url: String },
 }
 
 /// Bot yang dipasang: (bot, chat id), atau None.
@@ -77,11 +79,14 @@ impl Bot {
 
     /// Panggil method Bot API. Err((status HTTP, pesan)); status 0 = jaringan.
     pub fn call(&self, method: &str, body: &Value, cancel: &Cancel) -> Result<Value, (u16, String)> {
+        self.post(method, &[], body.to_string().as_bytes(), cancel)
+    }
+
+    fn post(&self, method: &str, headers: &[(&str, String)], body: &[u8], cancel: &Cancel) -> Result<Value, (u16, String)> {
         let path = format!("/bot{}/{method}", self.token);
-        let b = body.to_string();
-        let req = Req { base: &self.base, method: "POST", path: &path, headers: &[], body: &b };
+        let req = Req { base: &self.base, method: "POST", path: &path, headers, body: "" };
         let mut raw = String::new();
-        let r = http::request(&req, cancel, &mut |l| {
+        let r = http::upload(&req, body, cancel, &mut |l| {
             raw.push_str(l);
             raw.push('\n');
             Ok(())
@@ -110,6 +115,38 @@ impl Bot {
             body["reply_markup"] = json!({"inline_keyboard": [row]});
         }
         let v = self.call("sendMessage", &body, cancel).map_err(|e| e.1)?;
+        Ok(v["message_id"].as_i64().unwrap_or(0))
+    }
+
+    /// Pesan dengan satu tombol tautan (inline keyboard `url`); bila tombol ditolak (URL terlalu panjang), tautan masuk ke teks.
+    pub fn send_link(&self, chat: i64, text: &str, label: &str, url: &str, cancel: &Cancel) -> Result<i64, String> {
+        let body = json!({"chat_id": chat, "text": clip(text), "disable_web_page_preview": true,
+            "reply_markup": {"inline_keyboard": [[{"text": label, "url": url}]]}});
+        match self.call("sendMessage", &body, cancel) {
+            Ok(v) => Ok(v["message_id"].as_i64().unwrap_or(0)),
+            Err(_) => self.send(chat, &format!("{}\n\n{label}: {url}", clip(text)), &[], cancel),
+        }
+    }
+
+    /// Kirim file (multipart): `how` = (method `send*`, nama bagian file `photo`/`audio`/`document`/...).
+    pub fn send_file(&self, chat: i64, how: (&str, &str), name: &str, data: &[u8], caption: &str, cancel: &Cancel) -> Result<i64, String> {
+        let (method, field) = how;
+        let boundary = format!("llmy{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        // Nama file di header bagian: tanpa kutip dan ganti baris.
+        let name: String = name.chars().map(|c| if c == '"' || c == '\\' || c.is_control() { '_' } else { c }).collect();
+        let mut body = Vec::with_capacity(data.len() + 512);
+        let mut part = |k: &str, v: &str| {
+            body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+        };
+        part("chat_id", &chat.to_string());
+        if !caption.is_empty() {
+            part("caption", caption);
+        }
+        body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
+        body.extend(data);
+        body.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let headers = [("Content-Type", format!("multipart/form-data; boundary={boundary}"))];
+        let v = self.post(method, &headers, &body, cancel).map_err(|e| e.1)?;
         Ok(v["message_id"].as_i64().unwrap_or(0))
     }
 
@@ -209,6 +246,9 @@ pub fn outbox(bot: Bot, chat: i64) -> Sender<Out> {
             match o {
                 Out::Text(t) => {
                     let _ = bot.send(chat, &t, &[], &cancel);
+                }
+                Out::Link { text, label, url } => {
+                    let _ = bot.send_link(chat, &text, &label, &url, &cancel);
                 }
                 Out::Ask { n, text, buttons } => {
                     if let Ok(id) = bot.send(chat, &text, &buttons, &cancel) {
@@ -356,8 +396,141 @@ pub fn pair(bot: &Bot, code: &str, secs: u64, stop: &mut dyn FnMut() -> bool) ->
     Ok(None)
 }
 
+// ---- tool `telegram`: model mengirim pesan dan file ke Telegram pemilik (2026-12-03, usul pengguna) ----
+
+/// Batas unggah Bot API.
+pub const MAX_UPLOAD: u64 = 50 << 20;
+/// Batas foto (`sendPhoto`); lebih besar dikirim sebagai dokumen.
+const MAX_PHOTO: u64 = 10 << 20;
+/// Batas keterangan file.
+const MAX_CAPTION: usize = 1000;
+
+/// Jenis kiriman untuk file: (jenis, method Bot API, nama bagian file). `kind` dari model menang bila dikenal; selain itu
+/// dari ekstensi. Format yang tidak diputar Telegram (wav, flac, mov) dikirim sebagai dokumen.
+pub fn media(path: &Path, kind: &str, size: u64) -> (&'static str, &'static str, &'static str) {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let k = match kind {
+        "photo" | "picture" | "image" => "photo",
+        "animation" | "gif" => "animation",
+        "voice" => "voice",
+        "audio" | "sound" | "music" => "audio",
+        "video" => "video",
+        "document" | "file" => "document",
+        _ => match ext.as_str() {
+            "jpg" | "jpeg" | "png" | "webp" => "photo",
+            "gif" => "animation",
+            "ogg" | "oga" | "opus" => "voice",
+            "mp3" | "m4a" => "audio",
+            "mp4" => "video",
+            _ => "document",
+        },
+    };
+    match k {
+        "photo" if size <= MAX_PHOTO => ("photo", "sendPhoto", "photo"),
+        "animation" => ("animation", "sendAnimation", "animation"),
+        "voice" => ("voice", "sendVoice", "voice"),
+        "audio" => ("audio", "sendAudio", "audio"),
+        "video" => ("video", "sendVideo", "video"),
+        _ => ("document", "sendDocument", "document"),
+    }
+}
+
+/// Nilai rahasia yang dikenal llmy (kunci provider dan tool, token bot) diganti `***` sebelum teks keluar.
+pub fn redact(text: &str) -> String {
+    let mut out = text.to_string();
+    let mut names: Vec<String> = crate::web::KEYS.iter().map(|(_, k)| k.to_string()).collect();
+    names.push(TOKEN.into());
+    names.extend(std::env::vars().map(|(k, _)| k).filter(|k| ["_KEY", "_TOKEN", "_SECRET"].iter().any(|s| k.ends_with(s))));
+    let mut vals: Vec<String> = names.iter().filter_map(|n| crate::web::secret(n)).collect();
+    vals.extend(crate::api::Config::load().providers.into_values().filter_map(|p| p.key));
+    for v in vals {
+        if v.trim().len() >= 8 {
+            out = out.replace(v.trim(), "***");
+        }
+    }
+    out
+}
+
+/// Jalankan tool `telegram`: teks saja, file saja, atau file dengan keterangan. Penerima selalu chat pemilik yang dipasang.
+pub fn run_tool(text: &str, file: Option<&Path>, kind: &str, cancel: &Cancel) -> crate::tools::Output {
+    use crate::tools::Output;
+    let Some((bot, chat)) = configured() else {
+        return Output::err("bot Telegram belum dipasang (llmy setup -> Bot Telegram)");
+    };
+    let text = redact(text.trim());
+    let Some(path) = file else {
+        // Teks panjang: dikirim sebagai file .txt, bukan dipotong.
+        if text.chars().count() > MAX_TEXT {
+            return match bot.send_file(chat, ("sendDocument", "document"), "pesan.txt", text.as_bytes(), "", cancel) {
+                Ok(_) => Output { text: "Sent to the user's Telegram as pesan.txt (the text was too long for one message).".into(), summary: "terkirim sebagai pesan.txt".into(), ok: true },
+                Err(e) => Output::err(format!("Telegram: {e}")),
+            };
+        }
+        return match bot.send(chat, &text, &[], cancel) {
+            Ok(_) => Output { text: "Message sent to the user's Telegram.".into(), summary: "pesan terkirim".into(), ok: true },
+            Err(e) => Output::err(format!("Telegram: {e}")),
+        };
+    };
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(e) => return Output::err(format!("membaca {}: {e}", path.display())),
+    };
+    if data.len() as u64 > MAX_UPLOAD {
+        return Output::err(format!("{} lebih dari 50 MB, batas unggah bot Telegram", path.display()));
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+    let (k, method, field) = media(path, kind, data.len() as u64);
+    // Keterangan panjang dikirim sebagai pesan sendiri sesudah file.
+    let (caption, after) = if text.chars().count() <= MAX_CAPTION { (text.as_str(), "") } else { ("", text.as_str()) };
+    let size = if data.len() >= 1 << 20 { format!("{:.1} MB", data.len() as f64 / (1 << 20) as f64) } else { format!("{} KB", data.len().div_ceil(1024)) };
+    let label = match k {
+        "photo" => "gambar",
+        "animation" => "animasi",
+        "voice" => "pesan suara",
+        "audio" => "audio",
+        "video" => "video",
+        _ => "dokumen",
+    };
+    match bot.send_file(chat, (method, field), &name, &data, caption, cancel) {
+        Ok(_) => {
+            if !after.is_empty() && let Err(e) = bot.send(chat, after, &[], cancel) {
+                return Output::err(format!("{name} terkirim, tetapi pesannya gagal: {e}"));
+            }
+            Output { text: format!("Sent {name} to the user's Telegram as {k} ({size})."), summary: format!("{label} {name} terkirim ({size})"), ok: true }
+        }
+        Err(e) => Output::err(format!("Telegram {method}: {e}")),
+    }
+}
+
+pub fn tool_schema() -> Option<Value> {
+    configured()?;
+    Some(json!({"type":"function","function":{"name":"telegram",
+        "description":"Send a message, file, picture, or sound to the user's own Telegram (the bot paired in llmy setup). Use it only when the user asks to send something to Telegram or to their phone. The recipient is always the user. Pictures (jpg, png, webp), gif, voice (ogg), audio (mp3, m4a), and mp4 video are sent so Telegram shows or plays them; other files as documents. Max 50 MB.",
+        "parameters":{"type":"object","properties":{
+            "text":{"type":"string","description":"Message, or caption when path is given"},
+            "path":{"type":"string","description":"File to send, relative to the working directory"},
+            "kind":{"type":"string","enum":["auto","photo","animation","voice","audio","video","document"],"description":"Default auto: chosen from the file extension"}},
+        "required":[]}}}))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jenis_kiriman_dari_ekstensi_dan_kind() {
+        let m = |p: &str, k: &str, n: u64| media(Path::new(p), k, n);
+        assert_eq!(m("a/grafik.PNG", "auto", 100), ("photo", "sendPhoto", "photo"));
+        assert_eq!(m("besar.jpg", "auto", 11 << 20), ("document", "sendDocument", "document"));
+        assert_eq!(m("x.gif", "", 1).1, "sendAnimation");
+        assert_eq!(m("x.ogg", "auto", 1).1, "sendVoice");
+        assert_eq!(m("x.mp3", "auto", 1).1, "sendAudio");
+        assert_eq!(m("x.wav", "auto", 1).1, "sendDocument");
+        assert_eq!(m("x.mp4", "auto", 1).1, "sendVideo");
+        assert_eq!(m("x.pdf", "auto", 1).1, "sendDocument");
+        assert_eq!(m("x.pdf", "photo", 1).1, "sendPhoto");
+        assert_eq!(m("x.png", "document", 1).1, "sendDocument");
+        assert_eq!(m("x.wav", "sound", 1).1, "sendAudio");
+    }
+
     use super::*;
 
     #[test]

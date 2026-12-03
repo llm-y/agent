@@ -10,6 +10,7 @@ mod git;
 mod grep;
 mod http;
 mod iface;
+mod lapor;
 mod memory;
 mod metrics;
 mod ollama;
@@ -55,6 +56,8 @@ Pakai:
   llmy [opsi] -p <prompt>  sekali jalan (stdin ikut dibaca bila dipipa)
   llmy api [perintah]      atur API beberapa provider (set, list, use, remove)
   llmy stats               ringkasan metrik lokal per giliran (LLMY_METRICS=off mematikan)
+  llmy lapor [catatan]     tautan laporan bug siap kirim ke @buglaporbot (Telegram); isinya ditampilkan dulu.
+                           Di dalam llmy: /lapor. Ditawarkan sendiri saat giliran macet (LLMY_LAPOR=off)
   llmy setup               menu: pasang provider gratis (Groq, Cerebras, OpenRouter (:free),
                            Cohere, NVIDIA NIM, Cloudflare Workers AI, Z.ai, Gemini, Kilo; juga
                            DeepSeek berbayar) dan kunci tool internet. Di dalam llmy: /setup.
@@ -82,7 +85,7 @@ Opsi:
   -r, --resume <id>    lanjutkan sesi tertentu
       --sessions       daftar sesi di folder ini
       --no-session     jangan simpan sesi
-      --allow <daftar> tanpa tanya: edit, bash, memory, web, atau all (pisahkan dengan koma)
+      --allow <daftar> tanpa tanya: edit, bash, memory, web, telegram, atau all (pisahkan dengan koma)
       --verify <cmd>   periksa setelah edit dengan perintah ini (env LLMY_VERIFY); off mematikan.
                        Bawaan: cargo check, go build/vet, tsc, atau py_compile menurut proyek
                        (ditanya seperti bash, kecuali --auto atau --allow bash)
@@ -202,6 +205,7 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
                         "bash" => o.perm.allow_bash = true,
                         "memory" => o.perm.allow_memory = true,
                         "web" => o.perm.allow_web = true,
+                        "telegram" => o.perm.allow_telegram = true,
                         "all" => o.perm.all.store(true, std::sync::atomic::Ordering::Relaxed),
                         _ => return Err(format!("--allow tidak mengenal `{s}`")),
                     }
@@ -233,6 +237,9 @@ fn main() {
     }
     if sub(1) == Some("searxng") {
         std::process::exit(searx::cli(&raw_args[2..]));
+    }
+    if sub(1) == Some("lapor") {
+        std::process::exit(lapor::cli(&raw_args[2..]));
     }
     if sub(1) == Some("stats") {
         std::process::exit(metrics::cli());
@@ -375,6 +382,7 @@ fn print_mode(rx: std::sync::mpsc::Receiver<Ev>, replay: bool) -> i32 {
                 eprintln!("Error: {}", ui::sanitize(&s));
                 code = 1;
             }
+            Ev::Report { url, .. } => eprintln!("Laporkan masalah ini ke @{} (isi terisi di Telegram, Anda yang menekan kirim):\n{url}", lapor::bot()),
             Ev::Done => break,
             _ => {}
         }

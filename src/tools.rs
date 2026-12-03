@@ -69,6 +69,7 @@ pub fn schema() -> Value {
     let a = v.as_array_mut().expect("array");
     a.push(web::essence_schema());
     a.extend(web::schema());
+    a.extend(crate::tele::tool_schema());
     v
 }
 
@@ -89,6 +90,8 @@ pub enum Action {
     Web { tool: String, args: Value, lines: Vec<String> },
     /// Ringkas teks tanpa jaringan.
     Essence { text: String },
+    /// Kirim ke Telegram pemilik (`tele::run_tool`); `lines` ditampilkan saat meminta izin.
+    Telegram { text: String, file: Option<PathBuf>, kind: String, lines: Vec<String> },
     /// Sub-agent dengan context baru (dijalankan oleh `Agent`, bukan `run`). `readonly`: hanya
     /// tool baca; beberapa sekaligus dijalankan paralel.
     Task { task: String, files: Vec<String>, readonly: bool },
@@ -419,6 +422,43 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
                 action: Action::Write { path, old, new, is_edit: true },
             })
         }
+        "telegram" => {
+            if crate::tele::configured().is_none() {
+                return Err("bot Telegram belum dipasang (llmy setup -> Bot Telegram)".into());
+            }
+            let text = if a["text"].is_null() { String::new() } else { str_arg(a, "text")? };
+            let kind = a["kind"].as_str().unwrap_or("auto").trim().to_lowercase();
+            let file = match a["path"].as_str().map(str::trim).filter(|p| !p.is_empty()) {
+                Some(p) => {
+                    let path = resolve(cwd, p)?;
+                    let size = std::fs::metadata(&path).ok().filter(|m| m.is_file()).map(|m| m.len())
+                        .ok_or_else(|| format!("{} tidak ada atau bukan file", show(cwd, &path)))?;
+                    if size > crate::tele::MAX_UPLOAD {
+                        return Err(format!("{} lebih dari 50 MB, batas unggah bot Telegram", show(cwd, &path)));
+                    }
+                    Some((path, size))
+                }
+                None => None,
+            };
+            if text.trim().is_empty() && file.is_none() {
+                return Err("isi text (pesan), path (file), atau keduanya".into());
+            }
+            let mut lines = vec![];
+            let title = match &file {
+                Some((path, size)) => {
+                    let (k, method, _) = crate::tele::media(path, &kind, *size);
+                    lines.push(format!("{} ({k}, {method}, {} KB)", show(cwd, path), size.div_ceil(1024)));
+                    format!("telegram {}", show(cwd, path))
+                }
+                None => "telegram pesan".into(),
+            };
+            lines.extend(text.lines().take(8).map(String::from));
+            if text.lines().count() > 8 {
+                lines.push(format!("... {} baris lagi", text.lines().count() - 8));
+            }
+            let guarded = file.as_ref().is_some_and(|(p, _)| guarded(cwd, p));
+            Ok(Prepared { title, guarded, memory: false, action: Action::Telegram { text, file: file.map(|f| f.0), kind, lines } })
+        }
         _ => match web::prepare(name, a) {
             Some(r) => {
                 let (title, lines, args) = r?;
@@ -747,6 +787,7 @@ pub fn run(p: Prepared, cwd: &Path, ctx: u64, cancel: &Cancel) -> Output {
         }
         Action::Web { tool, args, .. } => web::run(&tool, &args, cap(WEB_MAX, ctx), cancel),
         Action::Essence { text } => web::essence(&text),
+        Action::Telegram { text, file, kind, .. } => crate::tele::run_tool(&text, file.as_deref(), &kind, cancel),
         Action::Task { .. } => Output::err("task dijalankan oleh agent"),
     }
 }

@@ -178,12 +178,22 @@ pub fn request(
     cancel: &Cancel,
     on_line: &mut dyn FnMut(&str) -> Result<(), String>,
 ) -> Result<(), Fail> {
-    send(req, cancel, &mut Sink::Lines(on_line)).map(|_| ())
+    send(req, req.body.as_bytes(), cancel, &mut Sink::Lines(on_line)).map(|_| ())
+}
+
+/// Seperti `request`, tetapi badan permintaan biner (`req.body` diabaikan), mis. multipart berisi file.
+pub fn upload(
+    req: &Req,
+    body: &[u8],
+    cancel: &Cancel,
+    on_line: &mut dyn FnMut(&str) -> Result<(), String>,
+) -> Result<(), Fail> {
+    send(req, body, cancel, &mut Sink::Lines(on_line)).map(|_| ())
 }
 
 /// Badan balasan apa adanya (file biner) ke `out`, paling banyak `max` byte. Jumlah byte.
 pub fn download(req: &Req, cancel: &Cancel, out: &mut dyn Write, max: u64) -> Result<u64, Fail> {
-    send(req, cancel, &mut Sink::Bytes(out, max))
+    send(req, req.body.as_bytes(), cancel, &mut Sink::Bytes(out, max))
 }
 
 enum Sink<'a> {
@@ -191,7 +201,7 @@ enum Sink<'a> {
     Bytes(&'a mut dyn Write, u64),
 }
 
-fn send(req: &Req, cancel: &Cancel, sink: &mut Sink) -> Result<u64, Fail> {
+fn send(req: &Req, body: &[u8], cancel: &Cancel, sink: &mut Sink) -> Result<u64, Fail> {
     let t = parse_base(req.base)?;
     let addrs = t.addr.to_socket_addrs().map_err(|e| format!("alamat {}: {e}", t.addr))?;
     let mut last = format!("alamat {} tidak ditemukan", t.addr);
@@ -208,12 +218,12 @@ fn send(req: &Req, cancel: &Cancel, sink: &mut Sink) -> Result<u64, Fail> {
     let sock = sock.ok_or(last)?;
     let _ = sock.set_nodelay(true);
     cancel.set_sock(sock.try_clone().ok());
-    let r = exchange(sock, &t, req, sink);
+    let r = exchange(sock, &t, req, body, sink);
     cancel.set_sock(None);
     if cancel.is_set() { Err("dibatalkan".to_string().into()) } else { r }
 }
 
-fn exchange(sock: TcpStream, t: &Target, req: &Req, sink: &mut Sink) -> Result<u64, Fail> {
+fn exchange(sock: TcpStream, t: &Target, req: &Req, body: &[u8], sink: &mut Sink) -> Result<u64, Fail> {
     let io = |e: std::io::Error| Fail::from(format!("koneksi: {e}"));
     let mut s: Box<dyn Duplex> = if t.tls {
         let _ = sock.set_read_timeout(Some(IDLE));
@@ -224,7 +234,7 @@ fn exchange(sock: TcpStream, t: &Target, req: &Req, sink: &mut Sink) -> Result<u
     };
     let mut head = format!(
         "{} {}{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: llmy\r\nContent-Length: {}\r\nConnection: close\r\n",
-        req.method, t.prefix, req.path, t.host, req.body.len()
+        req.method, t.prefix, req.path, t.host, body.len()
     );
     if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
         head += "Content-Type: application/json\r\n";
@@ -240,7 +250,7 @@ fn exchange(sock: TcpStream, t: &Target, req: &Req, sink: &mut Sink) -> Result<u
     }
     head += "\r\n";
     s.write_all(head.as_bytes()).map_err(io)?;
-    s.write_all(req.body.as_bytes()).map_err(io)?;
+    s.write_all(body).map_err(io)?;
     s.flush().map_err(io)?;
     read_body(BufReader::new(s), sink)
 }

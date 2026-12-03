@@ -44,6 +44,9 @@ pub struct Free {
     pub models: &'static [&'static str],
     /// Hanya model berakhiran `:free` (OpenRouter).
     pub only_free: bool,
+    /// Model gratis tidak tercantum di `/models` server (Z.ai, BigModel: hanya model berbayar yang terdaftar): saran llmy
+    /// selalu tampil sebagai "gratis", model lain dari server ditandai berbayar.
+    pub unlisted: bool,
     pub note: &'static str,
 }
 
@@ -55,14 +58,14 @@ pub const FREE: [Free; 11] = [
         label: "Groq", base: "https://api.groq.com/openai/v1", list: None, check: None, public_list: false,
         key_url: "https://console.groq.com/keys", key_hint: "",
         models: &["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "llama-3.3-70b-versatile"],
-        only_free: false, note: "sangat cepat; gratis 30 permintaan dan 8K token per menit",
+        only_free: false, unlisted: false, note: "sangat cepat; gratis 30 permintaan dan 8K token per menit",
     },
     Free {
         name: "cerebras", kind: Kind::OpenAi, env: &["CEREBRAS_API_KEY"], keyless: false,
         label: "Cerebras", base: "https://api.cerebras.ai/v1", list: None, check: None, public_list: false,
         key_url: "https://cloud.cerebras.ai", key_hint: "",
         models: &["qwen-3.8-27b", "gpt-oss-120b"],
-        only_free: false, note: "sangat cepat; kredit uji coba, gpt-oss-120b hanya 5 permintaan per menit",
+        only_free: false, unlisted: false, note: "sangat cepat; kredit uji coba, gpt-oss-120b hanya 5 permintaan per menit",
     },
     Free {
         name: "openrouter", kind: Kind::OpenAi, env: &["OPENROUTER_API_KEY"], keyless: false,
@@ -70,7 +73,7 @@ pub const FREE: [Free; 11] = [
         check: Some("https://openrouter.ai/api/v1/key"), public_list: true,
         key_url: "https://openrouter.ai/keys", key_hint: "sk-or-v1-",
         models: &["nvidia/nemotron-3-ultra-550b-a55b:free", "google/gemma-4-31b-it:free"],
-        only_free: true, note: "model :free berganti-ganti; 20 permintaan per menit, 50 per hari",
+        only_free: true, unlisted: false, note: "model :free berganti-ganti; 20 permintaan per menit, 50 per hari",
     },
     Free {
         name: "cohere", kind: Kind::OpenAi, env: &["COHERE_API_KEY"], keyless: false,
@@ -78,14 +81,14 @@ pub const FREE: [Free; 11] = [
         list: Some("https://api.cohere.com/v1/models?endpoint=chat"), check: None, public_list: false,
         key_url: "https://dashboard.cohere.com/api-keys", key_hint: "",
         models: &["command-a-plus-05-2026", "command-a-03-2025", "command-a-reasoning-08-2025"],
-        only_free: false, note: "kunci trial: 20 permintaan per menit, 1.000 per bulan",
+        only_free: false, unlisted: false, note: "kunci trial: 20 permintaan per menit, 1.000 per bulan",
     },
     Free {
         name: "nvidia", kind: Kind::OpenAi, env: &["NVIDIA_API_KEY"], keyless: false,
         label: "NVIDIA NIM", base: "https://integrate.api.nvidia.com/v1", list: None, check: None, public_list: true,
         key_url: "https://build.nvidia.com (Get API Key di halaman model)", key_hint: "",
         models: &["nvidia/nemotron-3-ultra-550b-a55b", "z-ai/glm-5.3-flash", "moonshotai/kimi-k3.1-pro"],
-        only_free: false, note: "gratis untuk pengembangan; sekitar 40 permintaan per menit",
+        only_free: false, unlisted: false, note: "gratis untuk pengembangan; sekitar 40 permintaan per menit",
     },
     Free {
         name: "cloudflare", kind: Kind::OpenAi, env: &["CLOUDFLARE_API_TOKEN"], keyless: false,
@@ -94,29 +97,31 @@ pub const FREE: [Free; 11] = [
         check: None, public_list: false,
         key_url: "https://dash.cloudflare.com/profile/api-tokens (API token, izin Workers AI)", key_hint: "",
         models: &["@cf/qwen/qwen3.8-27b", "@cf/zai-org/glm-4.7-flash", "@cf/openai/gpt-oss-120b"],
-        only_free: false, note: "10.000 neuron per hari gratis; butuh Account ID",
+        only_free: false, unlisted: false, note: "10.000 neuron per hari gratis; butuh Account ID",
     },
     // Ditambahkan 2026-11-26 dari dokumentasi resmi dan uji endpoint (tanpa kunci / kunci salah).
     Free {
         name: "zai", kind: Kind::OpenAi, env: &["ZAI_API_KEY", "Z_AI_API_KEY"], keyless: false,
         label: "Z.ai (GLM Flash)", base: "https://api.z.ai/api/paas/v4", list: None, check: None, public_list: false,
         key_url: "https://z.ai/manage-apikey/apikey-list (Standard API Key, bukan Coding Plan)", key_hint: "",
-        models: &["glm-4.7-flash", "glm-4.5-flash"],
-        only_free: false, note: "gratis hanya glm-4.7-flash dan glm-4.5-flash; glm-5.3-flash dan *-flashx berbayar",
+        // Dicek 2026-12-03 dengan kunci asli: glm-4.5-flash menjawab, glm-4.7-flash 429 (sibuk); keduanya tidak ada di /models.
+        models: &["glm-4.5-flash", "glm-4.7-flash"],
+        only_free: false, unlisted: true, note: "gratis hanya glm-4.5-flash dan glm-4.7-flash (sering sibuk, 429); model lain berbayar",
     },
     Free {
         name: "bigmodel", kind: Kind::OpenAi, env: &["ZHIPU_API_KEY", "BIGMODEL_API_KEY"], keyless: false,
         label: "Zhipu BigModel (Tiongkok)", base: "https://open.bigmodel.cn/api/paas/v4", list: None, check: None, public_list: false,
         key_url: "https://bigmodel.cn/usercenter/proj-mgmt/apikeys", key_hint: "",
-        models: &["glm-4.7-flash", "glm-4.5-flash", "glm-4-flash-250414"],
-        only_free: false, note: "GLM Flash gratis; batas paralel menurut level akun",
+        // glm-4-flash-250414 dibuang: "模型不存在" (model tidak ada), dicek 2026-12-03.
+        models: &["glm-4.5-flash", "glm-4.7-flash"],
+        only_free: false, unlisted: true, note: "gratis hanya glm-4.5-flash dan glm-4.7-flash (sering sibuk); model lain berbayar",
     },
     Free {
         name: "gemini", kind: Kind::Gemini, env: &["GEMINI_API_KEY", "GOOGLE_API_KEY"], keyless: false,
         label: "Google AI Studio (Gemini)", base: "https://generativelanguage.googleapis.com/v1beta", list: None, check: None, public_list: false,
         key_url: "https://aistudio.google.com/apikey", key_hint: "AIza",
         models: &["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"],
-        only_free: false, note: "batas harian kecil (Flash sekitar 20 per hari); data tier gratis dipakai melatih model Google",
+        only_free: false, unlisted: false, note: "batas harian kecil (Flash sekitar 20 per hari); data tier gratis dipakai melatih model Google",
     },
     Free {
         name: "kilo", kind: Kind::OpenAi, env: &["KILO_API_KEY"], keyless: true,
@@ -124,14 +129,14 @@ pub const FREE: [Free; 11] = [
         check: Some("https://api.kilo.ai/api/profile"), public_list: true,
         key_url: "https://app.kilo.ai (opsional; tanpa kunci pun jalan)", key_hint: "",
         models: &["nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-lightning:free", "kilo-auto/free"],
-        only_free: true, note: "model :free tanpa akun, 200 permintaan per jam per IP; sebagian melatih dari prompt",
+        only_free: true, unlisted: false, note: "model :free tanpa akun, 200 permintaan per jam per IP; sebagian melatih dari prompt",
     },
     Free {
         name: "deepseek", kind: Kind::OpenAi, env: &["DEEPSEEK_API_KEY"], keyless: false,
         label: "DeepSeek (berbayar)", base: "https://api.deepseek.com", list: None, check: None, public_list: false,
         key_url: "https://platform.deepseek.com/api_keys", key_hint: "sk-",
         models: &["deepseek-flash", "deepseek-v4-pro"],
-        only_free: false, note: "BERBAYAR, tanpa tier gratis: isi saldo dulu; deepseek-flash murah, separuh harga di luar jam sibuk",
+        only_free: false, unlisted: false, note: "BERBAYAR, tanpa tier gratis: isi saldo dulu; deepseek-flash murah, separuh harga di luar jam sibuk",
     },
 ];
 
@@ -418,12 +423,12 @@ fn models(f: &Free, base: &str, account: &str, key: &str, cancel: &Cancel) -> Re
 pub fn order(f: &Free, fetched: &[String]) -> Vec<Item> {
     let ok = |m: &str| !f.only_free || m.ends_with(":free") || m.ends_with("/free");
     let mut v: Vec<Item> = vec![];
-    let have = |m: &str| fetched.is_empty() || fetched.iter().any(|x| x == m);
+    let have = |m: &str| fetched.is_empty() || f.unlisted || fetched.iter().any(|x| x == m);
     for m in f.models.iter().filter(|m| have(m)) {
-        v.push(Item { label: m.to_string(), note: "★ disarankan".into() });
+        v.push(Item { label: m.to_string(), note: if f.unlisted { "★ gratis" } else { "★ disarankan" }.into() });
     }
     for m in fetched.iter().filter(|m| ok(m) && !f.models.contains(&m.as_str())) {
-        v.push(Item { label: m.clone(), note: String::new() });
+        v.push(Item { label: m.clone(), note: if f.unlisted { "berbayar".into() } else { String::new() } });
     }
     v
 }
@@ -1207,6 +1212,17 @@ mod tests {
         assert_eq!(v, vec![f.models[0].to_string(), "x/y:free".into()]);
         let g = find("groq").unwrap();
         assert_eq!(order(g, &[]).len(), g.models.len());
+    }
+
+    #[test]
+    fn glm_gratis_tampil_walau_tidak_di_daftar_server() {
+        // /models Z.ai dan BigModel (2026-12-03) hanya memuat model berbayar.
+        let got: Vec<String> = ["glm-4.7", "glm-5.3-flash", "glm-5.4"].iter().map(|s| s.to_string()).collect();
+        for name in ["zai", "bigmodel"] {
+            let v = order(find(name).unwrap(), &got);
+            let l: Vec<(&str, &str)> = v.iter().map(|i| (i.label.as_str(), i.note.as_str())).collect();
+            assert_eq!(&l[..3], &[("glm-4.5-flash", "★ gratis"), ("glm-4.7-flash", "★ gratis"), ("glm-4.7", "berbayar")], "{name}");
+        }
     }
 
     #[test]

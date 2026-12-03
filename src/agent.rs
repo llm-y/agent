@@ -52,6 +52,8 @@ pub enum Ev {
     Ask { question: String, always: Option<&'static str>, guarded: bool, reply: Sender<Answer> },
     Status { tokens: u64, ctx: u64, model: String, think: bool, base: String },
     Info(String),
+    /// Laporan bug siap kirim (`lapor.rs`): teks, tautan t.me, dan apakah diminta pengguna (`/lapor`) atau tawaran otomatis.
+    Report { text: String, url: String, asked: bool },
     Error(String),
     Done,
     /// Dari bot Telegram (`tele.rs`), hanya mode interaktif.
@@ -72,6 +74,10 @@ pub enum Cmd {
     Flow(Option<String>),
     /// Kembalikan file yang diubah giliran terakhir.
     Undo,
+    /// `/lapor [catatan]`: laporan bug giliran terakhir.
+    Lapor(String),
+    /// `/searxng`: pasang SearXNG langsung dari chat (mengetik perintahnya = persetujuan).
+    Searxng,
 }
 
 pub struct Agent {
@@ -148,6 +154,15 @@ pub struct Agent {
     /// Tool internet gagal di giliran ini; saran pencarian web sudah ditampilkan di proses ini.
     web_fail: bool,
     search_hinted: bool,
+    /// Pengalihan alamat tebakan (`guessed_url`): teks giliran ini (pesan pengguna + hasil tool), sudah mencari, jumlah pengalihan.
+    turn_seen: String,
+    turn_user: String,
+    searched: bool,
+    url_redirects: u32,
+    /// Untuk laporan bug: permintaan dan akhir giliran terakhir, dan apakah tawaran otomatis sudah tampil.
+    last_request: String,
+    last_end: String,
+    lapor_offered: bool,
     /// Gerbang sumber (`sumber.rs`) dan DOI yang muncul di hasil tool giliran ini.
     source: crate::sumber::Mode,
     turn_dois: std::collections::HashSet<String>,
@@ -234,13 +249,17 @@ pub(crate) fn system_prompt(cwd: &std::path::Path, rules: &str, checks: &[Check]
     // Bagian di atas sama untuk semua proyek, jadi bisa di-cache penyedia (prefix caching);
     // yang berbeda per proyek ada di bawah.
     // Tanpa pencarian web, model kecil menebak versi terbaru dari ingatannya; minta ia berterus terang.
-    if crate::web::search_tool().is_none() {
-        s += &format!(
-            "\nNo web search tool is available (only wikipedia, stackoverflow, github, openalex, and curl for a known URL). If a task \
-             needs current information from the web, such as the latest version of a library, say so instead of guessing, and tell \
-             the user they can enable free web search with: {}",
+    match crate::web::search_tool() {
+        None => s += &format!(
+            "\nNo web search tool is available (only berita for news headlines, wikipedia, stackoverflow, github, openalex, and curl for a \
+             known URL). If a task needs current information from the web, such as the latest version of a library, say so instead of \
+             guessing, and tell the user they can enable free web search with: {}",
             crate::web::HOW_TO_SEARCH
-        );
+        ),
+        Some(t) => s += &format!(
+            "\nTo find anything on the web, including news and current events, call {t} first, then open pages from its results with curl. \
+             Do not guess URLs."
+        ),
     }
     if crate::sumber::Mode::from_env() == crate::sumber::Mode::Strict {
         s += "\nTo put references into a .bib file, call bibtex with their DOIs: llmy writes the official entries from Crossref/DataCite. Never type BibTeX entries yourself.";
@@ -277,7 +296,8 @@ impl Agent {
                 .map(|s| (std::time::Instant::now(), std::time::Duration::from_secs(s))),
             wrapped: false, seen: Default::default(), repo: None, views: Default::default(), stubbed: Default::default(),
             reread: crate::provider::env("LLMY_REREAD").is_none_or(|v| v != "off"),
-            web_fail: false, search_hinted: false,
+            web_fail: false, search_hinted: false, last_request: String::new(), last_end: String::new(), lapor_offered: false,
+            turn_seen: String::new(), turn_user: String::new(), searched: false, url_redirects: 0,
             source: crate::sumber::Mode::from_env(), turn_dois: Default::default(), pre_dois: vec![],
         };
         // JSON skema + pembungkus per provider (perkiraan).
@@ -379,18 +399,33 @@ impl Agent {
                     self.turn_log.clear();
                     self.web_fail = false;
                     self.stat = crate::metrics::Turn { start: Some(std::time::Instant::now()), ..Default::default() };
+                    self.last_request = user_part(&s).chars().take(600).collect();
                     let s = self.context(s);
+                    let mut failed = false;
                     let end = if self.flow == Flow::Bdi {
                         self.bdi(s);
+                        self.last_end = "bdi".into();
                         "bdi".to_string()
                     } else {
-                        match self.run(s) {
+                        let e = self.run(s);
+                        (self.last_end, failed) = match &e {
+                            End::Stuck(m) => (format!("Stuck: {m}"), true),
+                            End::Error(m) => (format!("Error: {m}"), true),
+                            End::Done => ("Done".into(), false),
+                            End::Stop => ("Stop".into(), false),
+                        };
+                        match e {
                             End::Done => "Done".into(),
                             End::Stop => "Stop".into(),
                             End::Stuck(_) => "Stuck".into(),
                             End::Error(_) => "Error".into(),
                         }
                     };
+                    // Giliran macet atau galat: tawarkan laporan bug satu klik, sekali per proses.
+                    if failed && !self.lapor_offered && crate::lapor::auto() {
+                        self.lapor_offered = true;
+                        self.report(String::new(), false);
+                    }
                     let flow = if self.flow == Flow::Bdi { "bdi" } else { "loop" };
                     self.stat.loose_edits = tools::LOOSE.swap(0, std::sync::atomic::Ordering::Relaxed);
                     crate::metrics::write(&self.stat, &self.provider.label(), flow, &end, self.used);
@@ -412,6 +447,8 @@ impl Agent {
                     }
                 }
                 Cmd::Undo => self.undo(),
+                Cmd::Lapor(note) => self.report(note, true),
+                Cmd::Searxng => self.install_searxng(),
                 Cmd::Flow(f) => self.set_flow(f),
                 Cmd::Clear => {
                     self.msgs.truncate(1);
@@ -691,6 +728,7 @@ impl Agent {
             self.turn_dois.clear();
             self.turn_dois.extend(std::mem::take(&mut self.pre_dois));
         }
+        (self.turn_seen, self.turn_user, self.searched, self.url_redirects) = (text.clone(), user_part(&text).to_string(), false, 0);
         // Tanpa batas langkah: giliran berakhir bila model berhenti memanggil tool, pengguna
         // menekan Esc, izin ditolak, atau panggilan yang sama diulang.
         loop {
@@ -864,7 +902,23 @@ impl Agent {
                     Output::err("dilewati karena giliran dihentikan")
                 } else {
                     let before = self.vmem.pending();
-                    let (o, s) = self.call(c, &mut history);
+                    // curl ke alamat tebakan sebelum ada pencarian: llmy mencari dulu (seperti bash baca -> read).
+                    let (o, s) = match self.guessed_url(c) {
+                        Some((c2, note)) => {
+                            (self.url_redirects, self.searched) = (self.url_redirects + 1, true);
+                            let (mut o, s) = self.call(&c2, &mut history);
+                            o.text = format!("{note}\n\n{}", o.text);
+                            (o, s)
+                        }
+                        None => self.call(c, &mut history),
+                    };
+                    if crate::web::is_search(c["function"]["name"].as_str().unwrap_or("")) {
+                        self.searched = true;
+                    }
+                    if o.ok && self.turn_seen.len() < 400_000 {
+                        self.turn_seen.push('\n');
+                        self.turn_seen.push_str(&o.text);
+                    }
                     // bibtex: entri resmi ditulis ke file oleh llmy sendiri, lewat `write` (izin, undo, verifikasi sama).
                     let (o, s) = if o.ok && c["function"]["name"] == "bibtex" { self.bib_write(c, o, s, &mut history) } else { (o, s) };
                     if o.ok {
@@ -1312,6 +1366,7 @@ impl Agent {
                         Action::Bash { .. } => "jalankan ulang dengan --allow bash atau --auto",
                         Action::Write { .. } if !p.guarded => "jalankan ulang dengan --allow edit atau --auto",
                         Action::Web { .. } => "jalankan ulang dengan --allow web atau --auto",
+                        Action::Telegram { .. } if !p.guarded => "jalankan ulang dengan --allow telegram atau --auto",
                         _ => "path di luar folder kerja, di .git, atau file rahasia; pakai mode interaktif",
                     };
                     self.send(Ev::Error(format!("{} tidak diizinkan, tidak ada yang dikerjakan untuk langkah ini: {need}.", p.title)));
@@ -1556,6 +1611,93 @@ impl Agent {
         let n = crate::iface::check(path, &old, new)?;
         self.stat.iface_warn += 1;
         Some(n)
+    }
+
+    /// curl/spider/firecrawl/brightdata ke alamat yang tidak berasal dari pesan pengguna atau hasil tool giliran ini, sebelum
+    /// ada pencarian: Some((panggilan pencarian pengganti, catatan untuk model)). Maks. 2 kali per giliran. Tanpa tool
+    /// pencarian, hanya permintaan berita yang dialihkan (ke `berita`).
+    fn guessed_url(&self, c: &Value) -> Option<(Value, String)> {
+        let name = c["function"]["name"].as_str()?;
+        if !matches!(name, "curl" | "spider" | "firecrawl" | "brightdata") || self.searched || self.url_redirects >= 2
+            || crate::provider::env("LLMY_URL_GUESS").as_deref() == Some("off")
+        {
+            return None;
+        }
+        let args = match &c["function"]["arguments"] {
+            Value::String(t) => serde_json::from_str::<Value>(t).ok().or_else(|| tools::repair_args(t)).unwrap_or_default(),
+            v => v.clone(),
+        };
+        let url = args["url"].as_str()?.trim();
+        let bare = |u: &str| u.trim().trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").trim_end_matches('/').to_lowercase();
+        let (u, seen) = (bare(url), self.turn_seen.to_lowercase());
+        let host = u.split(['/', '?', '#']).next().unwrap_or("").to_string();
+        let request = self.turn_user.to_lowercase();
+        if u.is_empty() || seen.contains(&u) || (!host.is_empty() && request.contains(&host)) {
+            return None;
+        }
+        let find = args["find"].as_str().map(str::trim).filter(|f| f.split_whitespace().count() >= 2).map(String::from);
+        // Halaman hasil mesin pencari (google.com/search?q=...): kuerinya dipakai.
+        let q = url.split_once('?').and_then(|(_, qs)| qs.split('&').find_map(|kv| kv.strip_prefix("q=")))
+            .map(|v| crate::web::percent_decode(&v.replace('+', " "))).filter(|v| !v.trim().is_empty());
+        let query: String = find.or(q).unwrap_or_else(|| self.turn_user.clone()).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+        let news = crate::web::news_wanted(&query) || crate::web::news_wanted(&request);
+        let (tool, a) = match crate::web::search_tool() {
+            Some("searxng") if news => ("searxng", json!({"query": query, "categories": "news"})),
+            Some(t) => (t, json!({"query": query})),
+            None if news => ("berita", json!({"query": query})),
+            None => return None,
+        };
+        let note = format!(
+            "[llmy searched with {tool} first: {url} did not come from the user or from earlier results, and guessed URLs often fail. \
+             Pick a URL from these results and open it with curl.]"
+        );
+        Some((json!({"id": c["id"], "function": {"name": tool, "arguments": a}}), note))
+    }
+
+    /// `/searxng`: pemasangan seperti `llmy searxng install`, kemajuan sebagai baris info. Skema tool tetap selama proses
+    /// (aturan riwayat Claude), jadi tool searxng baru ditawarkan saat llmy dibuka lagi.
+    fn install_searxng(&mut self) {
+        if crate::web::search_tool() == Some("searxng") {
+            return self.send(Ev::Info("SearXNG sudah aktif; tool searxng tersedia.".into()));
+        }
+        self.send(Ev::Info("Memasang SearXNG (uv, Python 3.12, SearXNG; sekitar 180 MB, tanpa admin). Esc membatalkan.".into()));
+        let tx = self.tx.clone();
+        let mut p = |x: crate::searx::Prog| {
+            if let crate::searx::Prog::Step(i) = x {
+                let _ = tx.send(Ev::Info(format!("[{}/{}] {}", i + 1, crate::searx::STEPS.len(), crate::searx::STEPS[i])));
+            }
+        };
+        match crate::searx::install(&mut p, &self.cancel).and_then(|u| crate::searx::save_url(&u).map(|_| u)) {
+            Ok(u) => self.send(Ev::Info(format!(
+                "SearXNG jalan di {u}. Tool searxng dipakai mulai llmy dibuka lagi: keluar (/exit), lalu `llmy -c` melanjutkan percakapan ini."
+            ))),
+            Err(e) => self.send(Ev::Error(format!("SearXNG gagal dipasang: {e}"))),
+        }
+    }
+
+    /// Laporan bug giliran terakhir (`lapor.rs`): model, akhir, permintaan, urutan tool dan galatnya.
+    fn report(&mut self, note: String, asked: bool) {
+        // Tool giliran terakhir: sesudah pesan pengguna terakhir yang bukan hasil tool.
+        let start = self.msgs.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
+        let mut names: std::collections::HashMap<String, String> = Default::default();
+        let mut tools = vec![];
+        for m in &self.msgs[start..] {
+            for c in m["tool_calls"].as_array().into_iter().flatten() {
+                names.insert(c["id"].as_str().unwrap_or("").to_string(), c["function"]["name"].as_str().unwrap_or("?").to_string());
+            }
+            if m["role"] == "tool" {
+                let name = names.get(m["tool_call_id"].as_str().unwrap_or("")).cloned().or_else(|| m["tool_name"].as_str().map(String::from)).unwrap_or_else(|| "tool".into());
+                let c = m["content"].as_str().unwrap_or("");
+                tools.push(match c.strip_prefix("Error: ") {
+                    Some(e) => format!("{name} ✗ {}", e.lines().next().unwrap_or("")),
+                    None => format!("{name} ok"),
+                });
+            }
+        }
+        let info = crate::lapor::Info { note, model: self.provider.label(), end: self.last_end.clone(), request: self.last_request.clone(), tools };
+        let text = crate::lapor::text(&info, &self.cwd);
+        let url = crate::lapor::link(&text);
+        self.send(Ev::Report { text, url, asked });
     }
 
     /// `pracari`: kueri dari model (satu panggilan pendek, tanpa tool, tanpa riwayat), lalu rekaman OpenAlex untuk catatan
@@ -2212,7 +2354,7 @@ fn detail(p: &Prepared) -> Detail {
     match &p.action {
         Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } => vec![],
         Action::Task { task, .. } => task.lines().map(|l| (' ', 0, l.to_string())).collect(),
-        Action::Web { lines, .. } => lines.iter().map(|l| (' ', 0, l.clone())).collect(),
+        Action::Web { lines, .. } | Action::Telegram { lines, .. } => lines.iter().map(|l| (' ', 0, l.clone())).collect(),
         // Perintah selalu tampil utuh: pengguna menyetujui apa yang ia lihat.
         Action::Bash { script: Some((lang, code)), .. } =>
             std::iter::once(('$', 0, format!("{lang} -"))).chain(code.lines().map(|l| (' ', 0, l.to_string()))).collect(),

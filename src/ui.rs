@@ -28,11 +28,12 @@ const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'
 /// berjalan tidak ikut menyetujui.
 const ASK_GUARD: Duration = Duration::from_millis(500);
 
-const COMMANDS: [(&str, &str); 14] = [
+const COMMANDS: [(&str, &str); 16] = [
     ("/help", "bantuan"),
     ("/model", "pilih model dari menu, atau /model <nama>"),
     ("/api", "atur atau pilih API provider"),
     ("/setup", "menu: pasang provider dan kunci tool internet"),
+    ("/searxng", "pasang pencarian web SearXNG sekarang (gratis, tanpa kunci, tanpa admin)"),
     ("/think", "aktif/nonaktifkan thinking"),
     ("/auto", "mode auto: setujui semua tanpa tanya (juga Shift+Tab)"),
     ("/mode", "alur kerja: loop (satu model) atau bdi (perencana + pekerja)"),
@@ -42,6 +43,7 @@ const COMMANDS: [(&str, &str); 14] = [
     ("/memory", "lihat memori proyek dan semua proyek"),
     ("/clear", "mulai percakapan baru"),
     ("/copy", "salin jawaban terakhir (OSC 52)"),
+    ("/lapor", "laporan bug giliran terakhir, siap kirim ke @buglaporbot: /lapor [catatan]"),
     ("/exit", "keluar"),
 ];
 
@@ -883,6 +885,29 @@ impl Ui {
                 self.tool = None;
                 self.lines(DIM, "  ", &s);
             }
+            Ev::Report { text, url, asked } => {
+                self.end_text();
+                self.tool = None;
+                let bot = crate::lapor::bot();
+                if asked {
+                    self.lines(DIM, "  ", &format!("Laporan untuk @{bot}:\n{text}"));
+                }
+                // Tautan OSC 8 (label pendek bisa diklik); URL utuh terlalu panjang untuk dibungkus baris.
+                self.erase();
+                self.out += &format!("  \x1b]8;;{url}\x1b\\{BOLD}→ Kirim laporan ke @{bot}{RST}\x1b]8;;\x1b\\\r\n");
+                let mut how = if asked {
+                    // Terminal tanpa OSC 8: URL juga disalin ke clipboard.
+                    self.out += &format!("\x1b]52;c;{}\x07", base64(url.as_bytes()));
+                    "Klik tautan di atas (Ctrl+klik), atau tempel dari clipboard ke browser.".to_string()
+                } else {
+                    "Ada masalah? Klik tautan di atas untuk melapor; isinya terisi di Telegram dan Anda yang menekan kirim. /lapor <catatan> menambah keterangan.".to_string()
+                };
+                if let Some(t) = &self.tele {
+                    t.send(crate::tele::Out::Link { text: format!("Laporan bug llmy siap dikirim:\n\n{text}"), label: format!("Kirim ke @{bot}"), url: url.clone() });
+                    how += " Juga dikirim ke Telegram Anda sebagai tombol.";
+                }
+                self.lines(DIM, "  ", &how);
+            }
             Ev::Error(s) => {
                 self.end_text();
                 if let Some(t) = &mut self.tele
@@ -968,6 +993,8 @@ impl Ui {
             "/clear" => self.start(Cmd::Clear),
             "/compact" => self.start(Cmd::Compact),
             "/undo" => self.start(Cmd::Undo),
+            "/lapor" => self.start(Cmd::Lapor(arg.trim().into())),
+            "/searxng" => self.start(Cmd::Searxng),
             "/think" => self.start(Cmd::Think),
             "/remember" if arg.trim().is_empty() => self.lines(DIM, "  ", "Pakai: /remember <fakta> (proyek ini) atau /remember all <fakta> (semua proyek)"),
             "/remember" => self.start(Cmd::Remember(arg.trim().into())),

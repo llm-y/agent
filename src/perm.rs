@@ -12,6 +12,8 @@ pub struct Perm {
     pub allow_bash: bool,
     pub allow_memory: bool,
     pub allow_web: bool,
+    /// Kirim ke Telegram pemilik (tool `telegram`); tidak ikut `allow_web`.
+    pub allow_telegram: bool,
     /// Mode auto: semua disetujui kecuali path yang dijaga. Dibagi dengan UI agar
     /// Shift+Tab berlaku seketika, juga di tengah giliran.
     pub all: Arc<AtomicBool>,
@@ -38,6 +40,7 @@ impl Perm {
             // Tiap tool sub-agent ditanya sendiri.
             Action::Task { .. } => true,
             Action::Web { .. } => self.allow_web,
+            Action::Telegram { .. } => self.allow_telegram && !p.guarded,
             // Memori untuk semua proyek tidak ikut izin edit folder ini.
             Action::Write { .. } if p.memory && self.allow_memory => true,
             Action::Write { .. } => self.allow_edit && !p.guarded,
@@ -52,6 +55,7 @@ impl Perm {
             _ if p.guarded => None,
             Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Task { .. } => None,
             Action::Web { .. } => Some("Ya, selalu untuk akses internet selama sesi"),
+            Action::Telegram { .. } => Some("Ya, selalu untuk kirim ke Telegram saya selama sesi"),
             Action::Write { .. } => Some("Ya, selalu untuk edit di folder ini selama sesi"),
             Action::Bash { .. } => Some("Ya, selalu untuk perintah persis ini selama sesi"),
         }
@@ -63,6 +67,7 @@ impl Perm {
             _ if p.guarded => {}
             Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Task { .. } => {}
             Action::Web { .. } => self.allow_web = true,
+            Action::Telegram { .. } => self.allow_telegram = true,
             Action::Write { .. } => self.allow_edit = true,
             Action::Bash { cmd, .. } => {
                 self.bash_exact.insert(cmd.clone());

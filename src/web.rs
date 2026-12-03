@@ -44,11 +44,22 @@ pub fn search_tool() -> Option<&'static str> {
 
 /// Nama tool internet (yang selalu ada maupun yang berkunci).
 pub fn is_web(name: &str) -> bool {
-    ["curl", "github", "openalex", "doi", "datacite", "bibtex", "spider", "wikipedia", "stackoverflow"].contains(&name) || key_for(name).is_some()
+    ["curl", "github", "openalex", "doi", "datacite", "bibtex", "spider", "wikipedia", "stackoverflow", "berita"].contains(&name) || key_for(name).is_some()
+}
+
+/// Tool yang mencari (bukan membuka alamat): sesudah salah satunya dipakai, curl ke alamat mana pun tidak dialihkan lagi.
+pub fn is_search(name: &str) -> bool {
+    ["searxng", "tavily", "exa", "linkup", "berita", "wikipedia", "stackoverflow", "openalex", "github"].contains(&name)
+}
+
+/// Permintaan tentang berita atau hal terkini (kategori `news` SearXNG, tool `berita`).
+pub fn news_wanted(text: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"(?i)\b(berita|kabar|terkini|trending|tren|viral|headlines?|news|breaking)\b").unwrap()).is_match(text)
 }
 
 /// Cara mengaktifkan pencarian web, untuk pengguna (UI) dan model (system prompt, tool).
-pub const HOW_TO_SEARCH: &str = "llmy searxng install (atau /setup -> Kunci tool internet -> SearXNG)";
+pub const HOW_TO_SEARCH: &str = "ketik /searxng di llmy, atau jalankan llmy searxng install";
 
 /// Halaman hasil mesin pencari: diblokir untuk program (DuckDuckGo 202 "anomaly", Google CAPTCHA), jadi tidak diambil.
 fn search_page(u: &Url) -> bool {
@@ -102,7 +113,7 @@ fn i(d: &str) -> Value {
 /// selama percakapan.
 pub fn schema() -> Vec<Value> {
     let mut v = vec![
-        tool("curl", "HTTP request to a URL. Returns the response body; HTML is converted to plain text unless raw is true. Follows redirects. A long page comes back in parts: give find to get the passages you need.",
+        tool("curl", "HTTP request to a URL. Returns the response body; HTML is converted to plain text unless raw is true. Follows redirects. A long page comes back in parts: give find to get the passages you need. Only for a URL you know (from the user or from search results); to find pages, search first instead of guessing URLs.",
              json!({"url": s("Full URL with http:// or https://"), "method": s("GET (default), POST, PUT, PATCH, DELETE"),
                     "headers": s("Optional request headers, one 'Name: value' per line"), "body": s("Optional request body"),
                     "raw": {"type":"boolean","description":"Return HTML as is"}, "find": s("What you need from the page, e.g. a question or keywords. Returns only the most relevant passages instead of the whole page"), "part": i("Show part N of a long page (the result says how many parts)")}), &["url"]),
@@ -159,8 +170,13 @@ pub fn schema() -> Vec<Value> {
             json!({"url": s("URL"), "find": s("What you need from the page, e.g. a question or keywords. Returns only the most relevant passages instead of the whole page"), "part": i("Show part N of a long page (the result says how many parts)")}), &["url"]));
     }
     if has("searxng") {
-        v.push(tool("searxng", "General web search through the user's own SearXNG instance. Returns titles, URLs, and snippets; read a page with curl.",
+        v.push(tool("searxng", "General web search through the user's own SearXNG instance. Use it first for anything on the web, including news and current events (categories news). Returns titles, URLs, and snippets; read a page with curl.",
             json!({"query": s("Search query"), "categories": s("Optional: general, news, it, science"), "limit": i("Results, default 8, max 20")}), &["query"]));
+    }
+    // Tanpa pencarian web: berita utama dan berita menurut kata kunci dari RSS Google News (tanpa kunci).
+    if search_tool().is_none() {
+        v.push(tool("berita", "Latest news from Google News, no key needed. Without query: top stories; with query: news matching the keywords. Returns title, source, time, and link. Use it for news, trends, and current events instead of guessing news site URLs.",
+            json!({"query": s("Optional keywords"), "lang": {"type":"string","enum":["id","en"],"description":"Indonesian (default) or English news"}, "limit": i("Default 10, max 20")}), &[]));
     }
     v
 }
@@ -374,6 +390,13 @@ fn prepare_inner(name: &str, a: &Value) -> Result<Call, String> {
                 }
                 _ => return Err("isi `query` untuk mencari, atau `id` pertanyaan untuk membacanya".into()),
             }
+        }
+        "berita" => {
+            let q = str_of(a, "query").unwrap_or_default();
+            let lang = if str_of(a, "lang").is_some_and(|l| l.to_lowercase().starts_with("en")) { "en" } else { "id" };
+            let limit = int_of(a, "limit").unwrap_or(10).clamp(1, 20);
+            let title = if q.is_empty() { format!("berita utama ({lang})") } else { format!("berita {q} ({lang})") };
+            (title, json!({"query": q, "lang": lang, "limit": limit}))
         }
         "searxng" => {
             let q = need(a, "query")?;
@@ -976,6 +999,7 @@ pub fn run(tool: &str, a: &Value, max: usize, cancel: &Cancel) -> Output {
         "wikipedia" => wikipedia(a, max, cancel),
         "stackoverflow" => stackoverflow(a, max, cancel),
         "searxng" => searxng(a, max, cancel),
+        "berita" => berita(a, max, cancel),
         _ => Err(format!("tool {tool} tidak ada")),
     };
     r.unwrap_or_else(|e| if cancel.is_set() { Output::err("dibatalkan pengguna") } else { Output::err(e) })
@@ -1158,7 +1182,7 @@ fn wiki_url(s: &str) -> Option<(String, String)> {
     (!lang.is_empty() && !title.is_empty()).then(|| (lang.to_string(), title))
 }
 
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1380,6 +1404,46 @@ pub fn datacite_text(d: &Value) -> String {
 
 fn doi_path(d: &str) -> String {
     d.chars().map(|c| match c { ' ' => "%20".into(), '#' => "%23".into(), '?' => "%3F".into(), c => c.to_string() }).collect()
+}
+
+/// Berita dari RSS Google News (feed publik untuk pembaca RSS, tanpa kunci). Tautan artikel adalah alamat Google News yang
+/// mengalihkan lewat JavaScript, jadi judul dan sumbernya yang utama; isi artikel dicari dari situs sumber.
+/// Khusus uji: `LLMY_BERITA_UJI` (alamat lokal) menggantikan `https://news.google.com`.
+fn berita(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
+    let base = crate::provider::env("LLMY_BERITA_UJI").filter(|b| crate::http::is_local(b)).unwrap_or_else(|| "https://news.google.com".into());
+    let q = j(&a["query"]);
+    let region = if a["lang"] == "en" { "hl=en-US&gl=US&ceid=US:en" } else { "hl=id&gl=ID&ceid=ID:id" };
+    let url = if q.is_empty() { format!("{base}/rss?{region}") } else { format!("{base}/rss/search?q={}&{region}", enc(&q)) };
+    let xml = get_text(&url, &[], cancel)?;
+    static ITEM: OnceLock<Regex> = OnceLock::new();
+    let tag = |item: &str, t: &str| -> String {
+        let open = format!("<{t}");
+        let Some(i) = item.find(&open) else { return String::new() };
+        let Some(gt) = item[i..].find('>') else { return String::new() };
+        let rest = &item[i + gt + 1..];
+        let v = rest.find(&format!("</{t}>")).map_or("", |e| &rest[..e]);
+        let v = v.trim().trim_start_matches("<![CDATA[").trim_end_matches("]]>");
+        entities(v).trim().to_string()
+    };
+    let limit = int_of(a, "limit").unwrap_or(10).clamp(1, 20) as usize;
+    let mut out = String::new();
+    let mut n = 0;
+    for m in re(&ITEM, r"(?s)<item>(.*?)</item>").captures_iter(&xml).take(limit) {
+        let item = &m[1];
+        let (title, source, date, link) = (tag(item, "title"), tag(item, "source"), tag(item, "pubDate"), tag(item, "link"));
+        if title.is_empty() {
+            continue;
+        }
+        n += 1;
+        let src = if source.is_empty() { String::new() } else { format!(" — {source}") };
+        out += &format!("{n}. {title}{src} ({date})\n   {link}\n");
+    }
+    if n == 0 {
+        return Ok(Output { text: format!("Tidak ada berita untuk \"{q}\"."), summary: "tidak ada berita".into(), ok: true });
+    }
+    let head = if q.is_empty() { "Berita utama Google News".to_string() } else { format!("Google News: {q}") };
+    let text = format!("{head}\n{out}\nLinks go through Google News. To read an article, search its title or open the source site with curl.");
+    Ok(Output { text: cut(&text, max).0, summary: format!("{n} berita"), ok: true })
 }
 
 /// Alamat Crossref (`.../works`), DataCite (`.../dois`), dan OpenAlex (`.../works`). Khusus uji: `LLMY_REGISTRI_UJI`

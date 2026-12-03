@@ -73,6 +73,14 @@ pub fn write(t: &Turn, model: &str, flow: &str, end: &str, tokens: u64) {
     }
 }
 
+/// Ringkasan baris metrik terakhir (untuk `llmy lapor`): model, akhir, langkah, tool gagal, versi.
+pub fn last_line() -> Option<String> {
+    let text = std::fs::read_to_string(file()?).ok()?;
+    let v: serde_json::Value = serde_json::from_str(text.lines().last()?).ok()?;
+    Some(format!("{} {} langkah={} tool_gagal={} uji_gagal={} v{}", v["model"].as_str().unwrap_or("?"), v["end"].as_str().unwrap_or("?"),
+        v["steps"], v["tool_fail"], v["gate_fail"], v["v"].as_str().unwrap_or("?")))
+}
+
 /// `llmy stats`: ringkasan per model.
 pub fn cli() -> i32 {
     let Some(f) = file() else {
