@@ -115,8 +115,8 @@ tersimpan lewat `llmy setup`; wos dengan WOS_API_KEY. GITHUB_TOKEN opsional untu
 Gerbang sumber: DOI di jawaban akhir diperiksa ke Crossref/DataCite (dan Scopus/WoS bila disebut) tanpa
 memanggil model; yang gagal dikembalikan sekali lalu ditandai. LLMY_SUMBER=tandai hanya menandai, off mematikan;
 LLMY_SUMBER=ketat juga mencocokkan tahun dan penulis pertama, mewajibkan DOI di entri .bib baru, dan memberi
-tool bibtex (entri resmi Crossref/DataCite ditulis llmy). LLMY_PRACARI=on: bila permintaan meminta rujukan,
-llmy mencari ke OpenAlex dulu dan memberikan rekamannya ke model sebelum menulis.
+tool bibtex (entri resmi Crossref/DataCite ditulis llmy). Bila permintaan meminta rujukan dan web diizinkan,
+llmy mencari ke OpenAlex (atau Crossref) dulu dan memberikan rekamannya ke model sebelum menulis; LLMY_PRACARI=off mematikan.
 edit berlaku hanya di dalam folder kerja. bash berjalan dengan hak akses Anda.";
 
 struct Opts {

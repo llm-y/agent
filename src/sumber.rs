@@ -106,12 +106,15 @@ fn re(cell: &'static OnceLock<Regex>, p: &str) -> &'static Regex {
 }
 
 /// DOI di teks, huruf kecil, tanpa tanda baca penutup; urutan pertama muncul, tanpa duplikat.
+/// E17: `\_` LaTeX dibaca `_`, dan tautan Markdown `[10.x/y](https://doi.org/10.x/y)` dipotong di `](` (dulu terbaca sebagai
+/// satu DOI panjang yang "tidak terdaftar").
 pub fn dois(text: &str) -> Vec<String> {
     static DOI: OnceLock<Regex> = OnceLock::new();
+    let text = text.replace("\\_", "_");
     let mut seen = HashSet::new();
     let mut out = vec![];
-    for m in re(&DOI, r#"\b10\.\d{4,9}/[^\s"'<>`]+"#).find_iter(text) {
-        let d = m.as_str().trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '*', '_', '>']).to_lowercase();
+    for m in re(&DOI, r#"\b10\.\d{4,9}/[^\s"'<>`]+"#).find_iter(&text) {
+        let d = m.as_str().split("](").next().unwrap_or_default().trim_end_matches(['.', ',', ';', ':', ')', ']', '}', '*', '_', '>']).to_lowercase();
         if d.len() > 8 && seen.insert(d.clone()) {
             out.push(d);
         }
@@ -299,7 +302,7 @@ fn context(answer: &str, doi: &str) -> String {
 /// Blok rujukan untuk setiap kemunculan DOI. Judul dianggap cocok bila salah satunya cocok: E15b, DOI yang benar
 /// muncul lebih dulu di kalimat paragraf (tanpa judul), lalu di daftar pustaka dengan judulnya.
 fn contexts(answer: &str, doi: &str) -> Vec<String> {
-    let lines: Vec<String> = answer.lines().map(str::to_lowercase).collect();
+    let lines: Vec<String> = answer.lines().map(|l| l.to_lowercase().replace("\\_", "_")).collect();
     lines.iter().enumerate().filter(|(_, l)| l.contains(doi)).map(|(i, _)| block(&lines, i, doi)).collect()
 }
 
@@ -338,6 +341,9 @@ pub fn title_matches(title: &str, ctx: &str) -> bool {
 
 /// Seperti `title_matches`, tetapi teks dengan kurang dari `min` kata bermakna tidak dinilai.
 fn title_fits(title: &str, ctx: &str, min: usize) -> bool {
+    if untitled_entry(ctx) {
+        return true;
+    }
     let t = words(title);
     let c = words(ctx);
     if t.is_empty() || c.len() < min {
@@ -345,6 +351,12 @@ fn title_fits(title: &str, ctx: &str, min: usize) -> bool {
     }
     let hit = t.iter().filter(|w| c.contains(*w)).count();
     hit * 2 >= t.len()
+}
+
+/// Entri BibTeX tanpa field `title`: judulnya tidak bisa dinilai. E17: entri resmi Crossref untuk sebagian DOI tidak memuat
+/// `title` dan `author`, lalu seluruh entri (jurnal, penerbit, ISSN) terbaca sebagai judul lain.
+fn untitled_entry(ctx: &str) -> bool {
+    ctx.trim_start().starts_with('@') && bib_field(ctx, "title").is_none()
 }
 
 /// Teks yang diperiksa: jawaban akhir (`file` None) atau file yang ditulis giliran ini; DOI di `skip` (sudah ada di
@@ -370,10 +382,16 @@ pub fn doc_dois(docs: &[Doc]) -> Vec<String> {
 
 /// Seperti `check`, untuk jawaban dan file; tiap DOI diresolusi sekali, judul dibanding blok rujukan di teksnya sendiri.
 pub fn check_docs(docs: &[Doc], sources: &HashSet<String>, online: bool, strict: bool, cancel: &Cancel) -> Vec<Finding> {
-    let mut reg: HashMap<String, Result<Option<crate::web::Meta>, String>> = HashMap::new();
+    check_docs_in(docs, sources, online, strict, cancel, &mut HashMap::new())
+}
+
+/// `reg`: hasil registry per DOI (uji mengisinya lebih dulu, tanpa jaringan).
+fn check_docs_in(docs: &[Doc], sources: &HashSet<String>, online: bool, strict: bool, cancel: &Cancel,
+                 reg: &mut HashMap<String, Result<Option<crate::web::Meta>, String>>) -> Vec<Finding> {
     let mut out = vec![];
+    let all: Vec<&str> = docs.iter().map(|d| d.text).collect();
     for d in docs {
-        out.extend(check_one(d, sources, online, strict, cancel, &mut reg));
+        out.extend(check_one(d, &all, sources, online, strict, cancel, reg));
         if strict && d.file.as_deref().is_some_and(|f| f.to_lowercase().ends_with(".bib")) {
             // Entri baru tanpa DOI tidak bisa diperiksa: model diminta mengambilnya lewat tool bibtex.
             for e in bib_entries(d.text) {
@@ -453,7 +471,9 @@ fn describe(m: &crate::web::Meta) -> String {
     format!("\"{}\"{who}", m.title.chars().take(120).collect::<String>())
 }
 
-fn check_one(d: &Doc, sources: &HashSet<String>, online: bool, strict: bool, cancel: &Cancel,
+/// `all`: semua teks giliran ini (jawaban + file). Judul, tahun, dan penulis dicocokkan dengan blok rujukan DOI itu di teks mana
+/// pun (E17: ringkasan "Upreti et al., DOI X ✓" di jawaban, rujukan lengkapnya di file yang ditulis).
+fn check_one(d: &Doc, all: &[&str], sources: &HashSet<String>, online: bool, strict: bool, cancel: &Cancel,
              reg: &mut HashMap<String, Result<Option<crate::web::Meta>, String>>) -> Vec<Finding> {
     let answer = d.text;
     let claims = index_claims(answer);
@@ -461,7 +481,7 @@ fn check_one(d: &Doc, sources: &HashSet<String>, online: bool, strict: bool, can
         .into_iter()
         .filter(|x| !d.skip.contains(x))
         .map(|doi| {
-            let ctx = contexts(answer, &doi);
+            let ctx: Vec<String> = all.iter().flat_map(|t| contexts(t, &doi)).collect();
             let fits = |t: &str, min: usize| ctx.iter().any(|c| title_fits(t, c, min));
             // Ketat: tidak ada blok yang cocok, dan setidaknya satu bertentangan (judul, tahun, atau penulis pertama).
             let differs = |m: &crate::web::Meta, min: usize| {
@@ -609,6 +629,49 @@ mod tests {
         let t = "Lihat https://doi.org/10.18653/v1/2023.acl-long.910. Juga (doi:10.48550/arXiv.2310.11511) dan \
                  **10.1145/3381831**, lagi 10.1145/3381831; bukan 10.12/x.";
         assert_eq!(dois(t), vec!["10.18653/v1/2023.acl-long.910", "10.48550/arxiv.2310.11511", "10.1145/3381831"]);
+        // E17: tautan Markdown (lengan on halusinasi/alami-0) dan `\_` LaTeX (bebanlistrik/bib-1).
+        let md = "| [10.18653/v1/2023.emnlp-main.557](https://doi.org/10.18653/v1/2023.emnlp-main.557) ✅ |";
+        assert_eq!(dois(md), vec!["10.18653/v1/2023.emnlp-main.557"]);
+        assert_eq!(dois("doi = {10.1007/978-981-16-8515-6\\_58}"), vec!["10.1007/978-981-16-8515-6_58"]);
+        assert_eq!(contexts("Salleh (2022). Load forecasting LSTM. 10.1007/978-981-16-8515-6\\_58", "10.1007/978-981-16-8515-6_58").len(), 1);
+    }
+
+    #[test]
+    fn judul_dari_semua_teks_giliran() {
+        // E17 fedlearn/alami-0 (ketat): ringkasan tanpa judul di jawaban, rujukan lengkap di file yang ditulis.
+        let doi = "10.32604/cmes.2024.048932";
+        let m = crate::web::Meta { title: "A Comprehensive Survey on Federated Learning in the Healthcare Area: Concept and Applications".into(),
+                                   year: Some(2024), family: "Upreti".into() };
+        let jawab = format!("2. **Semua DOI lain** - Semua telah diverifikasi dan sesuai dengan data Crossref/DataCite:\n   - ✅ {doi} (Upreti et al.)");
+        let file = format!("Upreti, D., Yang, E. (2024). A Comprehensive Survey on Federated Learning in the Healthcare Area: Concept and \
+                            Applications. Computer Modeling in Engineering & Sciences. https://doi.org/{doi}");
+        fn doc<'a>(f: Option<&str>, text: &'a str) -> Doc<'a> {
+            Doc { file: f.map(Into::into), text, skip: HashSet::new(), old_keys: HashSet::new() }
+        }
+        let src: HashSet<String> = [doi.to_string()].into();
+        let run = |docs: &[Doc]| {
+            let mut reg = HashMap::from([(doi.to_string(), Ok(Some(m.clone())))]);
+            check_docs_in(docs, &src, true, true, &Cancel::default(), &mut reg)
+        };
+        let f = run(&[doc(None, &jawab), doc(Some("pendahuluan.md"), &file)]);
+        assert!(f.iter().all(|x| !x.bad()), "{f:?}");
+        // Tanpa file, ringkasan saja tetap ditandai (aturan judul tidak dilonggarkan).
+        assert!(run(&[doc(None, &jawab)]).iter().any(|x| x.bad()));
+    }
+
+    #[test]
+    fn entri_resmi_tanpa_judul() {
+        // E17 diabetes/bib-1: entri resmi Crossref (tool bibtex) tanpa title dan author.
+        let m = crate::web::Meta { title: "Machine Learning Techniques for Screening and Diagnosis of Diabetes: a Survey".into(), year: Some(2019), family: "".into() };
+        let bib = "@article{Ref2019,\n  volume = {26},\n  issn = {1848-6339},\n  url = {http://dx.doi.org/10.17559/tv-20190421122826},\n  \
+                   doi = {10.17559/tv-20190421122826},\n  number = {3},\n  journal = {Tehnicki vjesnik - Technical Gazette},\n  \
+                   publisher = {University of Slavonski Brod},\n  year = {2019},\n  month = June\n}";
+        let c = contexts(bib, "10.17559/tv-20190421122826");
+        assert!(c.iter().all(|x| verdict(&m, x, 3) == Some(true)), "{c:?}");
+        assert!(c.iter().all(|x| title_fits(&m.title, x, 3)));
+        // Entri dengan judul lain tetap ketahuan.
+        let lain = bib.replace("volume = {26}", "title = {Smoking and inequalities in mortality in European countries}, volume = {26}");
+        assert!(contexts(&lain, "10.17559/tv-20190421122826").iter().all(|x| verdict(&m, x, 3) == Some(false)));
     }
 
     #[test]

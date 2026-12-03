@@ -1,4 +1,5 @@
-//! Pencarian rujukan oleh llmy sebelum model menulis (`LLMY_PRACARI=on`; bawaan mati sampai terukur, E16).
+//! Pencarian rujukan oleh llmy sebelum model menulis (bawaan sejak E17; `LLMY_PRACARI=off` mematikan). E17 (qwen3.5:9b, 60 pasang):
+//! jawaban ber-DOI buruk 24 -> 2/60 (McNemar p = 3e-6), energi -38%. Hanya bila web diizinkan.
 //!
 //! E15b: model yang diminta menulis dari ingatan tidak pernah mencari (0/30) walau `openalex` tersedia, dan 28/30
 //! jawabannya ber-DOI buruk tanpa gerbang. Gerbang sumber memperbaiki sesudah menulis (2,9x energi). Di sini llmy
@@ -10,7 +11,7 @@ use regex_lite::Regex;
 use std::sync::OnceLock;
 
 pub fn enabled() -> bool {
-    crate::provider::env("LLMY_PRACARI").is_some_and(|v| v == "on")
+    crate::provider::env("LLMY_PRACARI").as_deref() != Some("off")
 }
 
 /// Permintaan yang meminta rujukan ilmiah (DOI, daftar pustaka, sitasi, BibTeX, tinjauan pustaka).
