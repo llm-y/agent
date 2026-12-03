@@ -151,6 +151,8 @@ pub struct Agent {
     /// Gerbang sumber (`sumber.rs`) dan DOI yang muncul di hasil tool giliran ini.
     source: crate::sumber::Mode,
     turn_dois: std::collections::HashSet<String>,
+    /// DOI rekaman OpenAlex dari pencarian sebelum menulis (`pracari`), dihitung bersumber di giliran berikutnya.
+    pre_dois: Vec<String>,
 }
 
 enum GateEnd {
@@ -240,6 +242,9 @@ pub(crate) fn system_prompt(cwd: &std::path::Path, rules: &str, checks: &[Check]
             crate::web::HOW_TO_SEARCH
         );
     }
+    if crate::sumber::Mode::from_env() == crate::sumber::Mode::Strict {
+        s += "\nTo put references into a .bib file, call bibtex with their DOIs: llmy writes the official entries from Crossref/DataCite. Never type BibTeX entries yourself.";
+    }
     if !checks.is_empty() {
         let c: Vec<String> = checks.iter().map(|c| c.describe()).collect();
         s += &format!("\nAfter each step that changes files, llmy runs these checks itself and appends the result to your edit's tool result: {}. Fix every error they report. A file content that already failed a check is rejected if written again.", c.join("; "));
@@ -273,7 +278,7 @@ impl Agent {
             wrapped: false, seen: Default::default(), repo: None, views: Default::default(), stubbed: Default::default(),
             reread: crate::provider::env("LLMY_REREAD").is_none_or(|v| v != "off"),
             web_fail: false, search_hinted: false,
-            source: crate::sumber::Mode::from_env(), turn_dois: Default::default(),
+            source: crate::sumber::Mode::from_env(), turn_dois: Default::default(), pre_dois: vec![],
         };
         // JSON skema + pembungkus per provider (perkiraan).
         a.schema_bytes = a.tools.to_string().len() * 11 / 10;
@@ -684,6 +689,7 @@ impl Agent {
         let mut source_left = 1;
         if !self.sub {
             self.turn_dois.clear();
+            self.turn_dois.extend(std::mem::take(&mut self.pre_dois));
         }
         // Tanpa batas langkah: giliran berakhir bila model berhenti memanggil tool, pengguna
         // menekan Esc, izin ditolak, atau panggilan yang sama diulang.
@@ -807,7 +813,7 @@ impl Agent {
                     }
                 }
                 if !self.sub && !self.cancel.is_set() && self.source != crate::sumber::Mode::Off
-                    && let Some(fb) = self.source_gate(&r.content, source_left > 0 && self.source == crate::sumber::Mode::On)
+                    && let Some(fb) = self.source_gate(&r.content, source_left > 0 && self.source.feeds())
                 {
                     source_left -= 1;
                     self.push(json!({"role":"user","content":fb}));
@@ -859,6 +865,8 @@ impl Agent {
                 } else {
                     let before = self.vmem.pending();
                     let (o, s) = self.call(c, &mut history);
+                    // bibtex: entri resmi ditulis ke file oleh llmy sendiri, lewat `write` (izin, undo, verifikasi sama).
+                    let (o, s) = if o.ok && c["function"]["name"] == "bibtex" { self.bib_write(c, o, s, &mut history) } else { (o, s) };
                     if o.ok {
                         self.turn_dois.extend(crate::sumber::sources(&o.text));
                     }
@@ -1029,6 +1037,11 @@ impl Agent {
             let files: Vec<String> = self.touched.iter().take(20).map(|p| p.strip_prefix(&self.cwd).unwrap_or(p).display().to_string().replace('\\', "/")).collect();
             let check = if self.checks.is_empty() { String::new() } else if self.vmem.clean() { "; last check passed".into() } else { "; last check FAILED".into() };
             pre.push(format!("[llmy state: files changed earlier in this session: {}{check}]", files.join(", ")));
+        }
+        if crate::pracari::enabled() && crate::pracari::wanted(&text) && (self.perm.is_all() || self.perm.allow_web)
+            && let Some(n) = self.presearch(&text)
+        {
+            pre.push(n);
         }
         if pre.is_empty() {
             return text;
@@ -1545,12 +1558,111 @@ impl Agent {
         Some(n)
     }
 
+    /// `pracari`: kueri dari model (satu panggilan pendek, tanpa tool, tanpa riwayat), lalu rekaman OpenAlex untuk catatan
+    /// di depan pesan pengguna. Gagal di mana pun: giliran berjalan seperti biasa.
+    fn presearch(&mut self, text: &str) -> Option<String> {
+        let mut p = self.provider.clone();
+        (p.think, p.temperature) = (false, Some(0.1));
+        p.set_tools(crate::detect::Tools::Native);
+        let ask: String = user_part(text).chars().take(2000).collect();
+        let msgs = vec![json!({"role":"system","content":crate::pracari::QUERY_SYS}), json!({"role":"user","content":ask})];
+        self.send(Ev::Work("Menyusun kueri rujukan"));
+        let q = match p.chat(&msgs, &Value::Null, Mode::Summary, &self.cancel, &mut |_| {}) {
+            Ok(r) => {
+                self.stat.calls += 1;
+                self.stat.tokens_total += r.tokens;
+                crate::pracari::clean_query(&r.content)
+            }
+            Err(e) => {
+                self.send(Ev::Info(format!("Pencarian rujukan dilewati: {}", e.chars().take(120).collect::<String>())));
+                return None;
+            }
+        };
+        let Some(q) = q else {
+            self.send(Ev::Info("Pencarian rujukan dilewati: kueri kosong.".into()));
+            return None;
+        };
+        self.send(Ev::Tool { title: "cari rujukan".into(), detail: vec![('·', 0, format!("OpenAlex: {q}"))] });
+        match crate::web::openalex_refs(&q, 15, &self.cancel) {
+            Ok((0, _)) => {
+                self.send(Ev::ToolDone { ok: false, summary: "tidak ada hasil".into() });
+                None
+            }
+            Ok((n, list)) => {
+                self.pre_dois = crate::sumber::sources(&list);
+                self.stat.pracari = n as u32;
+                self.send(Ev::ToolDone { ok: true, summary: format!("{n} rujukan dari OpenAlex") });
+                Some(crate::pracari::note(&q, n, &list))
+            }
+            Err(e) => {
+                self.send(Ev::ToolDone { ok: false, summary: e.chars().take(120).collect() });
+                None
+            }
+        }
+    }
+
+    /// Hasil tool `bibtex` (entri resmi) ditulis ke file `.bib` oleh llmy lewat `write` biasa: kunci dirapikan
+    /// (Penulis+Tahun, unik), entri yang DOI-nya sudah ada di file dilewati. Model hanya menerima daftar kunci.
+    fn bib_write(&mut self, c: &Value, o: Output, s: Step, history: &mut Vec<String>) -> (Output, Step) {
+        let raw = crate::sumber::bib_entries(&o.text);
+        let args = match &c["function"]["arguments"] {
+            Value::String(t) => serde_json::from_str::<Value>(t).ok().or_else(|| tools::repair_args(t)).unwrap_or_default(),
+            v => v.clone(),
+        };
+        let path = args["path"].as_str().unwrap_or("").trim().trim_start_matches('@').to_string();
+        if raw.is_empty() || path.is_empty() {
+            return (o, s);
+        }
+        let notes: Vec<&str> = o.text.lines().filter(|l| l.starts_with("DOI ") || l.starts_with("Gagal ")).collect();
+        let notes = if notes.is_empty() { String::new() } else { format!("\n{}", notes.join("\n")) };
+        let existing = std::fs::read_to_string(self.cwd.join(&path)).unwrap_or_default();
+        let old = crate::sumber::bib_entries(&existing);
+        let mut keys: std::collections::HashSet<String> = old.iter().map(|e| e.key.clone()).collect();
+        let (mut add, mut lines) = (vec![], vec![]);
+        for e in raw {
+            let title = crate::sumber::bib_field(&e.text, "title").unwrap_or_default();
+            let doi = e.doi.clone().unwrap_or_default();
+            if let Some(k) = old.iter().find(|x| x.doi.is_some() && x.doi == e.doi) {
+                lines.push(format!("- {}: {title} ({doi}), already in {path}", k.key));
+                continue;
+            }
+            let key = crate::sumber::bib_key(&e.text, &keys);
+            keys.insert(key.clone());
+            add.push(crate::sumber::pretty_bib(&e.text, &key).unwrap_or(e.text));
+            lines.push(format!("- {key}: {title} ({doi})"));
+        }
+        if add.is_empty() {
+            let text = format!("Nothing new to add; these entries are already in {path}:\n{}{notes}", lines.join("\n"));
+            return (Output { text, summary: "sudah ada".into(), ok: true }, s);
+        }
+        let content = if existing.trim().is_empty() {
+            format!("{}\n", add.join("\n\n"))
+        } else {
+            format!("{}\n\n{}\n", existing.trim_end(), add.join("\n\n"))
+        };
+        let args = json!({"path": path, "content": content});
+        // `write` utuh atas file yang belum dibaca ditolak penjaga antarmuka; isinya sudah dibaca llmy di atas.
+        if let Ok(p) = tools::prepare("write", &args, &self.cwd)
+            && let Action::Write { path, .. } = &p.action
+        {
+            self.seen.insert(path.clone());
+        }
+        let (w, s2) = self.call(&json!({"function": {"name": "write", "arguments": args}}), history);
+        let text = if w.ok {
+            format!("llmy wrote {} official BibTeX entries (from Crossref/DataCite) to {path}. Cite them with these keys:\n{}{notes}", add.len(), lines.join("\n"))
+        } else {
+            format!("The official entries were fetched, but writing {path} failed: {}{notes}", w.text)
+        };
+        let summary = if w.ok { format!("{} entri -> {path}", add.len()) } else { "gagal menulis".into() };
+        (Output { text, summary, ok: w.ok }, s2)
+    }
+
     /// Gerbang sumber: DOI di jawaban akhir dan DOI baru di file yang ditulis giliran ini harus muncul di hasil tool
     /// giliran ini atau terdaftar dengan judul yang cocok. Some(umpan balik) bila model perlu memperbaiki; selain itu
     /// yang masih bermasalah ditandai untuk pengguna.
     fn source_gate(&mut self, answer: &str, feedback: bool) -> Option<String> {
         // File: isi sekarang (teks <= 1 MB), DOI yang sudah ada sebelum giliran tidak diperiksa.
-        let files: Vec<(String, String, std::collections::HashSet<String>)> = self
+        let files: Vec<(String, String, std::collections::HashSet<String>, std::collections::HashSet<String>)> = self
             .turn_log
             .iter()
             .filter_map(|(p, before)| {
@@ -1559,19 +1671,26 @@ impl Agent {
                 }
                 let now = std::fs::read_to_string(p).ok()?;
                 let name = p.strip_prefix(&self.cwd).unwrap_or(p).display().to_string().replace('\\', "/");
-                Some((name, now, before.as_deref().map(crate::sumber::dois).unwrap_or_default().into_iter().collect()))
+                Some((name, now, before.as_deref().map(crate::sumber::dois).unwrap_or_default().into_iter().collect(),
+                      before.as_deref().map(crate::sumber::bib_keys).unwrap_or_default()))
             })
             .collect();
-        let mut docs = vec![crate::sumber::Doc { file: None, text: answer, skip: Default::default() }];
-        docs.extend(files.iter().map(|(n, t, skip)| crate::sumber::Doc { file: Some(n.clone()), text: t, skip: skip.clone() }));
+        let mut docs = vec![crate::sumber::Doc { file: None, text: answer, skip: Default::default(), old_keys: Default::default() }];
+        docs.extend(files.iter().map(|(n, t, skip, keys)| crate::sumber::Doc { file: Some(n.clone()), text: t, skip: skip.clone(), old_keys: keys.clone() }));
+        let strict = self.source == crate::sumber::Mode::Strict;
         let found = crate::sumber::doc_dois(&docs);
-        if found.is_empty() {
+        let bib = strict && docs.iter().any(|d| d.file.as_deref().is_some_and(|f| f.to_lowercase().ends_with(".bib")));
+        if found.is_empty() && !bib {
             return None;
         }
         // Registry hanya dihubungi bila tool internet boleh dipakai tanpa bertanya.
         let online = self.perm.is_all() || self.perm.allow_web;
         self.send(Ev::Tool { title: "periksa sumber".into(), detail: found.iter().take(12).map(|d| ('·', 0, d.clone())).collect() });
-        let f = crate::sumber::check_docs(&docs, &self.turn_dois, online, &self.cancel);
+        let f = crate::sumber::check_docs(&docs, &self.turn_dois, online, strict, &self.cancel);
+        if f.is_empty() {
+            self.send(Ev::ToolDone { ok: true, summary: "tidak ada DOI".into() });
+            return None;
+        }
         let bad = f.iter().filter(|x| x.bad()).count();
         self.stat.dois = f.len() as u32;
         self.stat.dois_bad = bad as u32;

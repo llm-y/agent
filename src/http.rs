@@ -62,6 +62,11 @@ fn parse_base(base: &str) -> Result<Target, String> {
     Ok(Target { tls, addr, host: host.into(), prefix: prefix.into() })
 }
 
+/// Alamat server yang bisa dipakai (skema, host, port).
+pub fn valid_base(base: &str) -> bool {
+    parse_base(base).is_ok()
+}
+
 /// Apakah `base` hanya menuju komputer ini.
 pub fn is_local(base: &str) -> bool {
     parse_base(base).is_ok_and(|t| {

@@ -1,5 +1,5 @@
-//! `llmy setup`: TUI inline untuk memasang provider LLM gratis (protokol OpenAI). Kunci
-//! diperiksa dengan mengambil daftar model, lalu profil disimpan seperti `llmy api set`.
+//! `llmy setup`: TUI inline untuk memasang provider LLM gratis (protokol OpenAI) atau server sendiri (Ollama/OpenAI di
+//! alamat mana pun). Kunci diperiksa dengan mengambil daftar model, lalu profil disimpan seperti `llmy api set`.
 
 use crate::api::{self, Config, Profile};
 use crate::cancel::Cancel;
@@ -245,7 +245,12 @@ pub struct Item {
 
 /// Pilih satu dari daftar. `filter`: ketikan menyaring daftar. None = Esc.
 fn pick(scr: &mut Screen, title: &str, help: &str, items: &[Item], filter: bool) -> Result<Option<usize>, String> {
-    let (mut sel, mut top, mut q) = (0usize, 0usize, String::new());
+    pick_at(scr, title, help, items, filter, 0)
+}
+
+/// `pick` dengan kursor awal di `start` (kembali dari submenu ke item yang tadi dipilih).
+fn pick_at(scr: &mut Screen, title: &str, help: &str, items: &[Item], filter: bool, start: usize) -> Result<Option<usize>, String> {
+    let (mut sel, mut top, mut q) = (start.min(items.len().saturating_sub(1)), 0usize, String::new());
     loop {
         let shown: Vec<usize> = (0..items.len())
             .filter(|&i| q.is_empty() || items[i].label.to_lowercase().contains(&q.to_lowercase()))
@@ -439,7 +444,7 @@ pub fn valid_account(s: &str) -> bool {
 
 /// Satu provider. None = kembali ke daftar provider.
 fn provider(scr: &mut Screen, f: &Free, how: Use) -> Result<Option<Done>, String> {
-    let mut cfg = Config::load_strict()?;
+    let cfg = Config::load_strict()?;
     let old = cfg.providers.get(f.name).cloned();
     let mut head: Vec<(&str, String)> = vec![
         (BOLD, f.label.to_string()),
@@ -523,7 +528,16 @@ fn provider(scr: &mut Screen, f: &Free, how: Use) -> Result<Option<Done>, String
             break m;
         }
     };
-    let spec = format!("{}/{model}", f.name);
+    // Kunci dari env tidak disalin ke api.json: llmy membacanya lagi dari env.
+    let from_env = !key.is_empty() && f.env.iter().any(|e| crate::provider::env(e).as_deref() == Some(key.as_str()));
+    let key = (!key.is_empty() && !from_env).then_some(key);
+    finish(scr, how, f.name, f.label, Profile { protocol: f.kind, url: Some(base), key, model: Some(model) })
+}
+
+/// Tanya "jadikan bawaan?" (kecuali pertama kali: langsung bawaan), simpan profil, dan pesan penutup.
+fn finish(scr: &mut Screen, how: Use, name: &str, label: &str, p: Profile) -> Result<Option<Done>, String> {
+    let model = p.model.clone().unwrap_or_default();
+    let spec = format!("{name}/{model}");
     let d = if how == Use::First {
         0
     } else {
@@ -535,16 +549,13 @@ fn provider(scr: &mut Screen, f: &Free, how: Use) -> Result<Option<Done>, String
         };
         d
     };
-    cfg = Config::load_strict()?;
-    // Kunci dari env tidak disalin ke api.json: llmy membacanya lagi dari env.
-    let from_env = !key.is_empty() && f.env.iter().any(|e| crate::provider::env(e).as_deref() == Some(key.as_str()));
-    let key = (!key.is_empty() && !from_env).then_some(key);
-    cfg.providers.insert(f.name.into(), Profile { protocol: f.kind, url: Some(base.clone()), key, model: Some(model.clone()) });
+    let mut cfg = Config::load_strict()?;
+    cfg.providers.insert(name.into(), p);
     if d == 0 {
-        cfg.default = Some(f.name.into());
+        cfg.default = Some(name.into());
     }
     cfg.save()?;
-    scr.draw(&[(GREEN, format!("✓ {} tersimpan: model {model}", f.label))]);
+    scr.draw(&[(GREEN, format!("✓ {label} tersimpan: model {model}"))]);
     scr.keep();
     let file = api::file().map(|p| p.display().to_string()).unwrap_or_default();
     let msg = match how {
@@ -554,7 +565,98 @@ fn provider(scr: &mut Screen, f: &Free, how: Use) -> Result<Option<Done>, String
             format!("  Jalankan: {run}\n  Disimpan di {file} (hanya terbaca pemiliknya).")
         }
     };
-    Ok(Some(Done { msg, profile: Some((f.name.to_string(), model)) }))
+    Ok(Some(Done { msg, profile: Some((name.to_string(), model)) }))
+}
+
+/// Alamat server sendiri: Ollama (`/api/tags`) dulu, lalu protokol OpenAI (`/v1/models`, juga `/models`).
+/// Ok((protokol, alamat profil, model)). Kunci ditolak langsung dilaporkan, tanpa mencoba protokol lain.
+fn probe(url: &str, key: &str, cancel: &Cancel) -> Result<(Kind, String, Vec<String>), http::Fail> {
+    let mut last = None;
+    let v1 = url.ends_with("/v1");
+    if !v1 {
+        match get(&format!("{url}/api/tags"), key, Kind::Ollama, cancel) {
+            Ok(v) if v["models"].is_array() => return Ok((Kind::Ollama, url.to_string(), ids(&v))),
+            Ok(_) => {}
+            Err(e) if matches!(e.status, 401 | 403) => return Err(e),
+            Err(e) => last = Some(e),
+        }
+    }
+    let bases = if v1 { vec![url.to_string()] } else { vec![format!("{url}/v1"), url.to_string()] };
+    for b in bases {
+        match get(&format!("{b}/models"), key, Kind::OpenAi, cancel) {
+            Ok(v) if v["data"].is_array() => return Ok((Kind::OpenAi, b, ids(&v))),
+            Ok(_) => {}
+            Err(e) if matches!(e.status, 401 | 403) => return Err(e),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| http::Fail::from("bukan server Ollama atau API kompatibel OpenAI".to_string())))
+}
+
+/// Server sendiri: Ollama di komputer lain atau domain, Ollama Cloud, atau API kompatibel OpenAI (vLLM, LM Studio,
+/// llama.cpp). Protokol dikenali dari daftar modelnya; kunci hanya ditanya untuk https (lewat http tidak dikirim).
+fn server(scr: &mut Screen, how: Use) -> Result<Option<Done>, String> {
+    let mut head: Vec<(&str, String)> = vec![
+        (BOLD, "Server sendiri (URL)".to_string()),
+        ("", "  Ollama di komputer lain atau domain, Ollama Cloud, atau API kompatibel OpenAI (vLLM, LM Studio, llama.cpp).".into()),
+        (DIM, "  Contoh: 192.168.1.10:11434 · https://ollama.domainanda.com · https://ollama.com · http://host:8000/v1".into()),
+        (DIM, "  Kunci API hanya ditanya dan dikirim lewat https.".into()),
+    ];
+    let cancel = Cancel::default();
+    let (kind, base, key, list) = loop {
+        let Some(u) = input(scr, &head, "Alamat: ", false)? else { return Ok(None) };
+        head.retain(|(s, _)| *s != RED);
+        let u = u.trim().trim_end_matches('/');
+        if u.is_empty() {
+            continue;
+        }
+        let url = if u.contains("://") { u.to_string() } else { format!("http://{u}") };
+        if !(url.starts_with("http://") || url.starts_with("https://")) || !http::valid_base(&url) {
+            head.push((RED, format!("  Alamat tidak valid: {url}")));
+            continue;
+        }
+        let key = if http::is_tls(&url) {
+            let Some(k) = input(scr, &head, "Kunci API (Enter = tanpa kunci): ", true)? else { return Ok(None) };
+            k
+        } else {
+            String::new()
+        };
+        let mut h = head.clone();
+        h.push((DIM, format!("  Menghubungi {url}…")));
+        scr.draw(&h);
+        match probe(&url, &key, &cancel) {
+            Ok((k, b, m)) => break (k, b, key, m),
+            Err(e) if matches!(e.status, 401 | 403) => head.push((RED, format!("  Kunci ditolak ({}) oleh {url}.", e.status))),
+            Err(e) => head.push((RED, format!("  Tidak tersambung ke {url}: {}", e.msg.chars().take(120).collect::<String>()))),
+        }
+    };
+    let proto = if kind == Kind::Ollama { "Ollama" } else { "API kompatibel OpenAI" };
+    let title = format!("{proto} di {base} · {} model", list.len());
+    let mut items: Vec<Item> = list.iter().map(|m| Item { label: m.clone(), note: String::new() }).collect();
+    items.push(Item { label: "Ketik nama model lain…".into(), note: String::new() });
+    let model = loop {
+        let Some(i) = pick(scr, &title, "ketik untuk menyaring · ↑↓ pilih · Enter lanjut · Esc kembali", &items, true)? else {
+            return Ok(None);
+        };
+        if i + 1 < items.len() {
+            break items[i].label.clone();
+        }
+        if let Some(m) = input(scr, &[(BOLD, title.clone())], "Nama model: ", false)?.filter(|m| !m.is_empty()) {
+            break m;
+        }
+    };
+    let mut h: Vec<(&str, String)> = vec![(BOLD, title.clone()), (DIM, format!("  Model {model}; dipakai dengan `llmy -m <profil>/{model}`."))];
+    let name = loop {
+        let Some(n) = input(scr, &h, "Nama profil (Enter = server): ", false)? else { return Ok(None) };
+        let n = if n.is_empty() { "server".to_string() } else { n };
+        if api::valid_name(&n) && !api::is_builtin(&n) && find(&n).is_none() {
+            break n;
+        }
+        h.retain(|(s, _)| *s != RED);
+        h.push((RED, format!("  \"{n}\" tidak bisa dipakai: huruf, angka, - _ . saja, dan bukan nama provider bawaan.")));
+    };
+    let label = format!("Profil {name} ({base})");
+    finish(scr, how, &name, &label, Profile { protocol: kind, url: Some(base), key: (!key.is_empty()).then_some(key), model: Some(model) })
 }
 
 // ---- kunci tool internet ----
@@ -918,7 +1020,7 @@ pub fn cli() -> i32 {
 }
 
 fn run(scr: &mut Screen, how: Use) -> Result<Option<Done>, String> {
-    let mut web_saved = false;
+    let (mut web_saved, mut last) = (false, 0);
     loop {
         let cfg = Config::load_strict()?;
         let mut items: Vec<Item> = FREE
@@ -929,25 +1031,33 @@ fn run(scr: &mut Screen, how: Use) -> Result<Option<Done>, String> {
                 Item { label: format!("{:<26}", f.label), note: format!("{saved}{}", f.note) }
             })
             .collect();
+        items.push(Item { label: format!("{:<26}", "Server sendiri (URL)…"), note: "Ollama di komputer lain/domain, Ollama Cloud, vLLM, LM Studio, ...".into() });
         let n = WEB.iter().filter(|w| cfg.web.contains_key(w.var)).count();
         let saved = if n > 0 { format!("[{n} tersimpan] ") } else { String::new() };
         items.push(Item { label: format!("{:<26}", "Kunci tool internet…"), note: format!("{saved}pencarian web: SearXNG, Tavily, Exa, Linkup, Firecrawl, ...") });
         let tg = if cfg.web.contains_key(crate::tele::CHAT) { "[terpasang] " } else { "" };
         items.push(Item { label: format!("{:<26}", "Bot Telegram…"), note: format!("{tg}laporan selesai, izin dengan tombol, kirim pesan dan file ke llmy") });
         let title = match how {
-            Use::First => "Belum ada model yang siap. Pilih provider LLM (ada yang gratis):",
-            _ => "Pasang provider LLM gratis",
+            Use::First => "Belum ada model yang siap. Pilih API gratis, atau server Ollama/OpenAI di alamat lain:",
+            _ => "Pasang provider LLM gratis atau server sendiri",
         };
-        let Some(i) = pick(scr, title, "↑↓ atau 1-9 pilih · Enter lanjut · Esc keluar", &items, false)? else {
+        let Some(i) = pick_at(scr, title, "↑↓ atau 1-9 pilih · Enter lanjut · Esc keluar", &items, false, last)? else {
             let file = api::file().map(|p| p.display().to_string()).unwrap_or_default();
             let when = if how == Use::Chat { "saat llmy dijalankan lagi" } else { "mulai llmy berikutnya" };
             return Ok(web_saved.then(|| Done { msg: format!("  Kunci tool internet/Telegram disimpan di {file}; berlaku {when}."), profile: None }));
         };
+        last = i;
         if i == FREE.len() {
-            web_saved |= web(scr, how)?;
+            if let Some(d) = server(scr, how)? {
+                return Ok(Some(d));
+            }
             continue;
         }
         if i == FREE.len() + 1 {
+            web_saved |= web(scr, how)?;
+            continue;
+        }
+        if i == FREE.len() + 2 {
             if let Some((saved, m)) = telegram(scr, how)? {
                 web_saved |= saved;
                 scr.draw(&[(if saved { GREEN } else { RED }, m)]);

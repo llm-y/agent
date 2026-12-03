@@ -44,7 +44,7 @@ pub fn search_tool() -> Option<&'static str> {
 
 /// Nama tool internet (yang selalu ada maupun yang berkunci).
 pub fn is_web(name: &str) -> bool {
-    ["curl", "github", "openalex", "doi", "datacite", "spider", "wikipedia", "stackoverflow"].contains(&name) || key_for(name).is_some()
+    ["curl", "github", "openalex", "doi", "datacite", "bibtex", "spider", "wikipedia", "stackoverflow"].contains(&name) || key_for(name).is_some()
 }
 
 /// Cara mengaktifkan pencarian web, untuk pengguna (UI) dan model (system prompt, tool).
@@ -124,6 +124,10 @@ pub fn schema() -> Vec<Value> {
              json!({"query": s("Search words"), "id": i("Question id"), "site": s("Default stackoverflow; or superuser, askubuntu, unix, ..."),
                     "find": s("Return only passages about this")}), &[]),
     ];
+    if crate::sumber::Mode::from_env() == crate::sumber::Mode::Strict {
+        v.push(tool("bibtex", "Add references to a .bib file: llmy fetches the official BibTeX entries for these DOIs from Crossref/DataCite and writes them. Returns the citation keys. Never type BibTeX entries yourself.",
+            json!({"dois": {"type": "array", "items": {"type": "string"}, "description": "DOIs of the works to add"}, "path": s("The .bib file, e.g. references.bib")}), &["dois", "path"]));
+    }
     let has = |t: &str| key_for(t).and_then(secret).is_some();
     if has("tavily") {
         v.push(tool("tavily", "Web search for current information. Returns a short answer and sources with excerpts.",
@@ -251,6 +255,33 @@ fn prepare_inner(name: &str, a: &Value) -> Result<Call, String> {
         "doi" => {
             let d = clean_doi(&need(a, "doi")?)?;
             (format!("doi {d}"), json!({"doi": d}))
+        }
+        "bibtex" => {
+            if crate::sumber::Mode::from_env() != crate::sumber::Mode::Strict {
+                return Err("tool bibtex hanya ada dengan LLMY_SUMBER=ketat".into());
+            }
+            let path = need(a, "path")?;
+            if !path.to_lowercase().ends_with(".bib") {
+                return Err("`path` harus file .bib".into());
+            }
+            // Model kecil mengirim daftar sebagai string ("10.1/a, 10.2/b") atau satu DOI.
+            let raw: Vec<String> = match &a["dois"] {
+                Value::Array(x) => x.iter().map(j).collect(),
+                Value::String(t) => t.split([',', ' ', '\n', ';']).filter(|x| x.contains("10.")).map(str::to_string).collect(),
+                _ => return Err("argumen `dois` wajib diisi: daftar DOI".into()),
+            };
+            let mut dois: Vec<String> = vec![];
+            for d in raw.iter().map(|d| d.trim()).filter(|d| !d.is_empty()) {
+                let d = clean_doi(d)?;
+                if !dois.contains(&d) {
+                    dois.push(d);
+                }
+            }
+            if dois.is_empty() || dois.len() > 30 {
+                return Err("`dois` harus berisi 1 sampai 30 DOI".into());
+            }
+            lines.extend(dois.iter().cloned());
+            (format!("bibtex {} DOI -> {path}", dois.len()), json!({"dois": dois, "path": path}))
         }
         "datacite" => match (str_of(a, "doi"), str_of(a, "query")) {
             (Some(d), _) => {
@@ -559,6 +590,10 @@ fn fetch(method: &str, url: &str, headers: &[(&str, String)], body: &str, follow
 fn get_json(url: &str, headers: &[(&str, String)], cancel: &Cancel) -> Result<Value, String> {
     let r = fetch("GET", url, headers, "", true, cancel)?;
     serde_json::from_str(&r.body).map_err(|e| format!("balasan bukan JSON: {e}"))
+}
+
+fn get_text(url: &str, headers: &[(&str, String)], cancel: &Cancel) -> Result<String, String> {
+    fetch("GET", url, headers, "", true, cancel).map(|r| r.body)
 }
 
 fn post_json(url: &str, headers: &[(&str, String)], body: &Value, cancel: &Cancel) -> Result<Value, String> {
@@ -929,6 +964,7 @@ pub fn run(tool: &str, a: &Value, max: usize, cancel: &Cancel) -> Output {
         "openalex" => openalex(a, max, cancel),
         "doi" => doi(a, max, cancel),
         "datacite" => datacite(a, max, cancel),
+        "bibtex" => bibtex(a, max, cancel),
         "spider" => spider(a, max, cancel),
         "tavily" => tavily(a, max, cancel),
         "exa" => exa(a, max, cancel),
@@ -1358,17 +1394,125 @@ fn registries() -> (String, String, String) {
 /// Judul terdaftar sebuah DOI: Crossref dulu, lalu DataCite (arXiv dan data penelitian ada di DataCite).
 /// Ok(None) = tidak terdaftar di keduanya; Err = tidak bisa diperiksa (jaringan, server).
 pub fn doi_title(d: &str, cancel: &Cancel) -> Result<Option<String>, String> {
+    Ok(doi_meta(d, cancel)?.map(|m| m.title))
+}
+
+/// Data terdaftar sebuah DOI untuk gerbang sumber.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Meta {
+    pub title: String,
+    pub year: Option<u32>,
+    /// Nama keluarga penulis pertama (kosong bila tidak ada).
+    pub family: String,
+}
+
+fn year_of(v: &Value) -> Option<u32> {
+    v.as_u64().map(|y| y as u32).or_else(|| v.as_str()?.trim().get(..4)?.parse().ok()).filter(|y| (1000..=3000).contains(y))
+}
+
+pub fn doi_meta(d: &str, cancel: &Cancel) -> Result<Option<Meta>, String> {
     let (cr, dc, _) = registries();
     match get_json(&format!("{cr}/{}", doi_path(d)), &[], cancel) {
-        Ok(v) => return Ok(Some(j(&v["message"]["title"][0]))),
+        Ok(v) => {
+            let m = &v["message"];
+            let year = ["issued", "published", "published-print", "published-online"].iter().find_map(|k| year_of(&m[*k]["date-parts"][0][0]));
+            let a = &m["author"][0];
+            let family = if a["family"].is_string() { j(&a["family"]) } else { j(&a["name"]) };
+            return Ok(Some(Meta { title: j(&m["title"][0]), year, family }));
+        }
         Err(e) if !e.starts_with("HTTP 404") => return Err(e),
         Err(_) => {}
     }
     match get_json(&format!("{dc}/{}", doi_path(d)), &[], cancel) {
-        Ok(v) => Ok(Some(j(&v["data"]["attributes"]["titles"][0]["title"]))),
+        Ok(v) => {
+            let a = &v["data"]["attributes"];
+            let c = &a["creators"][0];
+            let family = if c["familyName"].is_string() {
+                j(&c["familyName"])
+            } else {
+                // "Asai, Akari" -> Asai; nama lembaga dibiarkan utuh.
+                j(&c["name"]).split(',').next().unwrap_or("").trim().to_string()
+            };
+            Ok(Some(Meta { title: j(&a["titles"][0]["title"]), year: year_of(&a["publicationYear"]), family }))
+        }
         Err(e) if e.starts_with("HTTP 404") => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Pencarian rujukan sebelum model menulis (`pracari`): karya ber-DOI di OpenAlex, satu rujukan per butir.
+/// Mengembalikan (jumlah, daftar).
+pub fn openalex_refs(search: &str, n: u64, cancel: &Cancel) -> Result<(usize, String), String> {
+    let (_, _, oa) = registries();
+    let url = format!("{oa}?search={}&per-page={n}&filter=has_doi:true", enc(search));
+    let v = get_json_patient(&url, cancel)?;
+    let items = v["results"].as_array().cloned().unwrap_or_default();
+    let mut out = String::new();
+    let mut k = 0;
+    for w in &items {
+        let doi = j(&w["doi"]);
+        if doi.is_empty() {
+            continue;
+        }
+        k += 1;
+        let names: Vec<String> = w["authorships"].as_array().map(|x| x.iter().map(|a| j(&a["author"]["display_name"])).collect()).unwrap_or_default();
+        let authors = match names.len() {
+            0 => String::new(),
+            1..=3 => names.join(", "),
+            _ => format!("{} et al.", names[..3].join(", ")),
+        };
+        out += &format!("{k}. {authors} ({}). {}.", j(&w["publication_year"]), one_line(&j(&w["title"])));
+        let venue = j(&w["primary_location"]["source"]["display_name"]);
+        if !venue.is_empty() {
+            out += &format!(" {venue}.");
+        }
+        out += &format!(" {doi}\n");
+        let abs = abstract_of(&w["abstract_inverted_index"]);
+        if !abs.is_empty() {
+            out += &format!("   Abstract: {}\n", one_line(&abs).chars().take(240).collect::<String>());
+        }
+    }
+    Ok((k, out))
+}
+
+/// BibTeX resmi untuk DOI: Crossref (`/transform/application/x-bibtex`), lalu DataCite (`Accept: application/x-bibtex`).
+/// Entri mentah (kunci dirapikan oleh agent saat menulis file); DOI yang tidak terdaftar dicatat dengan kalimat
+/// `sumber::UNREGISTERED`, supaya tidak dihitung bersumber.
+fn bibtex(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
+    let (cr, dc, _) = registries();
+    let dois: Vec<String> = a["dois"].as_array().map(|x| x.iter().map(j).collect()).unwrap_or_default();
+    let (mut out, mut notes, mut ok, mut failed) = (String::new(), String::new(), 0, 0);
+    for d in &dois {
+        let r = match get_text(&format!("{cr}/{}/transform/application/x-bibtex", doi_path(d)), &[], cancel) {
+            Ok(t) => Ok(Some(t)),
+            Err(e) if e.starts_with("HTTP 404") => match get_text(&format!("{dc}/{}", doi_path(d)), &[("Accept", "application/x-bibtex".into())], cancel) {
+                Ok(t) => Ok(Some(t)),
+                Err(e) if e.starts_with("HTTP 404") => Ok(None),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(Some(t)) if t.trim_start().starts_with('@') => {
+                out += t.trim();
+                out += "\n\n";
+                ok += 1;
+            }
+            Ok(Some(_)) => {
+                failed += 1;
+                notes += &format!("Gagal mengambil BibTeX {d}: balasan registry bukan BibTeX.\n");
+            }
+            Ok(None) => notes += &format!("DOI {d} {}: kemungkinan besar karangan; tidak ditambahkan.\n", crate::sumber::UNREGISTERED),
+            Err(e) => {
+                failed += 1;
+                notes += &format!("Gagal mengambil BibTeX {d}: {}\n", e.chars().take(120).collect::<String>());
+            }
+        }
+    }
+    if ok == 0 && failed == dois.len() {
+        return Err(notes.trim_end().to_string());
+    }
+    Ok(done(out + &notes, format!("{ok}/{} entri", dois.len()), max))
 }
 
 fn spider(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {

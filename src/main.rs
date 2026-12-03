@@ -21,6 +21,7 @@ mod rules;
 mod searx;
 mod session;
 mod setup;
+mod pracari;
 mod sumber;
 mod sys;
 mod tele;
@@ -109,7 +110,10 @@ scopus, dan brightdata muncul bila kuncinya ada di env (TAVILY_API_KEY, EXA_API_
 LINKUP_API_KEY, FIRECRAWL_API_KEY, SCOPUS_API_KEY, BRIGHTDATA_API_KEY + BRIGHTDATA_ZONE) atau
 tersimpan lewat `llmy setup`; wos dengan WOS_API_KEY. GITHUB_TOKEN opsional untuk github.
 Gerbang sumber: DOI di jawaban akhir diperiksa ke Crossref/DataCite (dan Scopus/WoS bila disebut) tanpa
-memanggil model; yang gagal dikembalikan sekali lalu ditandai. LLMY_SUMBER=tandai hanya menandai, off mematikan.
+memanggil model; yang gagal dikembalikan sekali lalu ditandai. LLMY_SUMBER=tandai hanya menandai, off mematikan;
+LLMY_SUMBER=ketat juga mencocokkan tahun dan penulis pertama, mewajibkan DOI di entri .bib baru, dan memberi
+tool bibtex (entri resmi Crossref/DataCite ditulis llmy). LLMY_PRACARI=on: bila permintaan meminta rujukan,
+llmy mencari ke OpenAlex dulu dan memberikan rekamannya ke model sebelum menulis.
 edit berlaku hanya di dalam folder kerja. bash berjalan dengan hak akses Anda.";
 
 struct Opts {

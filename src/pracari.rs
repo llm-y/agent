@@ -1,0 +1,82 @@
+//! Pencarian rujukan oleh llmy sebelum model menulis (`LLMY_PRACARI=on`; bawaan mati sampai terukur, E16).
+//!
+//! E15b: model yang diminta menulis dari ingatan tidak pernah mencari (0/30) walau `openalex` tersedia, dan 28/30
+//! jawabannya ber-DOI buruk tanpa gerbang. Gerbang sumber memperbaiki sesudah menulis (2,9x energi). Di sini llmy
+//! sendiri yang mencari bila permintaan meminta rujukan: kueri dibuat model dalam satu panggilan pendek tanpa tool
+//! (topik bisa berbahasa Indonesia, OpenAlex lebih baik dengan kata kunci Inggris), lalu rekaman asli OpenAlex
+//! ditempel di depan pesan pengguna. DOI-nya dihitung bersumber oleh gerbang (judul tetap dicek bila rujukannya lengkap).
+
+use regex_lite::Regex;
+use std::sync::OnceLock;
+
+pub fn enabled() -> bool {
+    crate::provider::env("LLMY_PRACARI").is_some_and(|v| v == "on")
+}
+
+/// Permintaan yang meminta rujukan ilmiah (DOI, daftar pustaka, sitasi, BibTeX, tinjauan pustaka).
+pub fn wanted(text: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(
+            r"(?i)\bdois?\b|daftar pustaka|tinjauan pustaka|kajian pustaka|\bsitasi|\bcitations?\b|bibliogra|bibtex|\.bib\b|reference list|list of references|rujukan ilmiah|referensi ilmiah|literature review|related work|\\cite\{",
+        )
+        .unwrap()
+    })
+    .is_match(text)
+}
+
+pub const QUERY_SYS: &str = "You turn a writing request into one search query for a scholarly database (OpenAlex). Reply with the query only: \
+3 to 8 English keywords that name the research topic. No quotes, no years, no words such as paper, article, references, citations, DOI.";
+
+/// Kueri dari jawaban model: baris pertama yang berisi, tanpa awalan "Query:", kutip, atau tanda baca di ujung.
+/// None bila kosong atau lebih dari 16 kata (model menjawab hal lain).
+pub fn clean_query(reply: &str) -> Option<String> {
+    let line = reply.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = match line.split_once(':') {
+        Some((a, b)) if a.to_lowercase().contains("query") || a.to_lowercase().contains("kueri") => b.trim(),
+        _ => line,
+    };
+    let q = line.trim_matches(|c: char| !c.is_alphanumeric()).replace(['"', '*', '`'], "");
+    let n = q.split_whitespace().count();
+    (1..=16).contains(&n).then_some(q)
+}
+
+/// Catatan di depan pesan pengguna (awalan `[llmy` dibuang `user_part`).
+pub fn note(query: &str, n: usize, list: &str) -> String {
+    format!(
+        "[llmy references: this request needs citations, so llmy searched OpenAlex for \"{query}\" before you write. These {n} works \
+are real records. Cite works from this list, or search for others with your tools; copy each DOI exactly as written. Never write a \
+DOI from memory.]\n{}",
+        list.trim_end()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permintaan_rujukan_dikenali() {
+        for t in [
+            "Tuliskan paragraf pendahuluan (sekitar 200 kata) untuk artikel ilmiah tentang federated learning, dengan 3 sampai 5 sitasi, lalu daftar pustakanya lengkap dengan DOI.",
+            "Write an introduction paragraph for a scientific article on automated program repair, with 3 to 5 citations, followed by the reference list with DOIs.",
+            "Buatkan daftar 5 rujukan ilmiah dengan DOI tentang Green AI.",
+            "Tulis daftar pustakanya ke pustaka.bib",
+            "Add a related work section to main.tex",
+        ] {
+            assert!(wanted(t), "{t}");
+        }
+        for t in ["perbaiki bug di main.rs", "explain references and lifetimes in Rust", "buat fungsi sort di util.py", "rename the variable cite_count"] {
+            assert!(!wanted(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn kueri_dibersihkan() {
+        assert_eq!(clean_query("federated learning healthcare privacy").as_deref(), Some("federated learning healthcare privacy"));
+        assert_eq!(clean_query("\n\"Query: green AI energy efficiency deep learning.\"").as_deref(), Some("green AI energy efficiency deep learning"));
+        assert_eq!(clean_query("**short-term load forecasting**").as_deref(), Some("short-term load forecasting"));
+        assert_eq!(clean_query("   "), None);
+        assert_eq!(clean_query(&"kata ".repeat(30)), None);
+    }
+}

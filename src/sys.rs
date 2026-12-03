@@ -90,7 +90,10 @@ pub fn spawn_detached(c: &mut Command) -> std::io::Result<std::process::Child> {
         fn GetHandleInformation(h: Handle, flags: *mut u32) -> i32;
         fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> i32;
     }
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    // Bukan DETACHED_PROCESS: proses tanpa konsol yang menjalankan program konsol (peluncur `venv\Scripts\python.exe`
+    // menjalankan python.exe asli sebagai anak) membuat Windows membuka jendela konsol baru yang terlihat. CREATE_NO_WINDOW
+    // memberi konsol tersembunyi yang diwarisi anak-anaknya, tetap terpisah dari konsol llmy (Ctrl+C tidak sampai).
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const HANDLE_FLAG_INHERIT: u32 = 1;
     let mut off = vec![];
@@ -105,7 +108,7 @@ pub fn spawn_detached(c: &mut Command) -> std::io::Result<std::process::Child> {
             }
         }
     }
-    let r = c.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP).spawn();
+    let r = c.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP).spawn();
     for h in off {
         // SAFETY: handle yang sama, masih milik proses ini.
         unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };

@@ -7,7 +7,9 @@
 //! cocok dengan teks di sekitarnya = DOI ditempel ke referensi lain. Pemeriksaan tidak memakai LLM.
 //! Bila jawaban menyebut Scopus atau Web of Science, tiap DOI juga diperiksa ke indeks itu (butuh `SCOPUS_API_KEY` /
 //! `WOS_API_KEY`; tanpa kunci ditandai belum diperiksa).
-//! `LLMY_SUMBER`: `on` (bawaan: dikembalikan ke model sekali, lalu ditandai), `tandai` (hanya ditandai), `off`.
+//! `LLMY_SUMBER`: `on` (bawaan: dikembalikan ke model sekali, lalu ditandai), `tandai` (hanya ditandai), `off`,
+//! `ketat` (E16, usul pengguna 2026-12-03): seperti `on`, ditambah tahun dan penulis pertama dibanding registry, entri
+//! `.bib` baru wajib ber-DOI, dan tool `bibtex` (llmy menulis entri resmi dari Crossref/DataCite, bukan model).
 
 use crate::cancel::Cancel;
 use regex_lite::Regex;
@@ -19,6 +21,7 @@ pub enum Mode {
     Off,
     Mark,
     On,
+    Strict,
 }
 
 impl Mode {
@@ -26,8 +29,14 @@ impl Mode {
         match crate::provider::env("LLMY_SUMBER").as_deref() {
             Some("off") => Mode::Off,
             Some("tandai") => Mode::Mark,
+            Some("ketat") => Mode::Strict,
             _ => Mode::On,
         }
+    }
+
+    /// DOI yang gagal dikembalikan ke model (sekali) sebelum ditandai.
+    pub fn feeds(self) -> bool {
+        matches!(self, Mode::On | Mode::Strict)
     }
 }
 
@@ -41,6 +50,10 @@ pub enum Status {
     Missing,
     /// Terdaftar, tetapi dengan judul lain.
     Mismatch(String),
+    /// Mode ketat: data terdaftar (judul, penulis pertama, tahun) tidak cocok dengan rujukan yang ditulis.
+    Differs(String),
+    /// Mode ketat: entri `.bib` baru tanpa DOI (`doi` Finding berisi `@kunci`).
+    NoDoi,
     /// Tidak bisa diperiksa (tanpa izin web, atau jaringan gagal).
     Unchecked(String),
 }
@@ -65,7 +78,8 @@ pub struct Finding {
 
 impl Finding {
     pub fn bad(&self) -> bool {
-        matches!(self.status, Status::Missing | Status::Mismatch(_)) || self.index.iter().any(|(_, i)| *i == Idx::No)
+        matches!(self.status, Status::Missing | Status::Mismatch(_) | Status::Differs(_) | Status::NoDoi)
+            || self.index.iter().any(|(_, i)| *i == Idx::No)
     }
 }
 
@@ -113,6 +127,149 @@ pub const UNREGISTERED: &str = "tidak terdaftar di Crossref maupun DataCite";
 pub fn sources(text: &str) -> Vec<String> {
     let refuted: HashSet<String> = text.lines().filter(|l| l.contains(UNREGISTERED)).flat_map(dois).collect();
     dois(text).into_iter().filter(|d| !refuted.contains(d)).collect()
+}
+
+/// Satu entri BibTeX: kunci, DOI (field `doi`, atau DOI di mana pun di entri), dan teks utuhnya.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BibEntry {
+    pub key: String,
+    pub doi: Option<String>,
+    pub text: String,
+}
+
+/// Entri BibTeX di teks (`@type{kunci, ...}` dengan kurung kurawal seimbang). `@comment`/`@string`/`@preamble` dilewati.
+pub fn bib_entries(text: &str) -> Vec<BibEntry> {
+    static START: OnceLock<Regex> = OnceLock::new();
+    let mut out = vec![];
+    let mut from = 0;
+    while let Some(m) = re(&START, r"@([A-Za-z]+)\s*\{").find_at(text, from) {
+        let kind = text[m.start() + 1..m.end() - 1].trim().to_lowercase();
+        let (mut depth, mut end) = (0i32, None);
+        for (i, c) in text[m.end() - 1..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(m.end() - 1 + i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { break };
+        from = end;
+        if ["comment", "string", "preamble"].contains(&kind.as_str()) {
+            continue;
+        }
+        let body = &text[m.end()..end - 1];
+        let key = body.split(',').next().unwrap_or("").trim().to_string();
+        let entry = &text[m.start()..end];
+        let doi = bib_field(entry, "doi").and_then(|d| dois(&d).into_iter().next()).or_else(|| dois(entry).into_iter().next());
+        out.push(BibEntry { key, doi, text: entry.to_string() });
+    }
+    out
+}
+
+/// Kunci semua entri BibTeX di teks.
+pub fn bib_keys(text: &str) -> HashSet<String> {
+    bib_entries(text).into_iter().map(|e| e.key).collect()
+}
+
+/// Isi field BibTeX (`name = {..}`, `name = ".."`, atau `name = kata`), tanpa kurung luar.
+pub fn bib_field(entry: &str, name: &str) -> Option<String> {
+    // ASCII saja: panjang byte tetap sama, jadi indeks `low` berlaku untuk `entry`.
+    let low = entry.to_ascii_lowercase();
+    let mut at = 0;
+    while let Some(i) = low[at..].find(name).map(|i| i + at) {
+        at = i + name.len();
+        let before = low[..i].chars().next_back();
+        if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let rest = low[at..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else { continue };
+        let start = entry.len() - rest.len();
+        let v = entry[start..].trim_start();
+        let off = entry.len() - v.len();
+        let mut chars = v.char_indices();
+        return match chars.next()?.1 {
+            '{' => {
+                let mut depth = 0;
+                for (j, c) in v.char_indices() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(entry[off + 1..off + j].replace(['{', '}'], "").trim().to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            }
+            '"' => v[1..].find('"').map(|j| v[1..1 + j].replace(['{', '}'], "").trim().to_string()),
+            _ => Some(v.split([',', '}', '\n']).next().unwrap_or("").trim().to_string()),
+        };
+    }
+    None
+}
+
+/// Kunci rapi dari penulis pertama dan tahun (Schwartz2020), unik terhadap `taken` (a, b, ...).
+pub fn bib_key(entry: &str, taken: &HashSet<String>) -> String {
+    let first = bib_field(entry, "author").unwrap_or_default();
+    let first = first.split(" and ").next().unwrap_or("").trim().to_string();
+    let fam = match first.split_once(',') {
+        Some((f, _)) => f.to_string(),
+        None => first.split_whitespace().last().unwrap_or("").to_string(),
+    };
+    let fam: String = fold(&fam).chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let mut fam = if fam.is_empty() { "ref".to_string() } else { fam };
+    fam[..1].make_ascii_uppercase();
+    let year: String = bib_field(entry, "year").unwrap_or_default().chars().filter(char::is_ascii_digit).take(4).collect();
+    let base = format!("{fam}{year}");
+    if !taken.contains(&base) {
+        return base;
+    }
+    ('a'..='z').map(|c| format!("{base}{c}")).find(|k| !taken.contains(k)).unwrap_or(base)
+}
+
+/// Entri BibTeX satu field per baris dengan kunci baru; isi field tidak diubah.
+pub fn pretty_bib(entry: &str, key: &str) -> Option<String> {
+    let at = entry.find('@')?;
+    let open = entry[at..].find('{')? + at;
+    let kind = entry[at + 1..open].trim().to_lowercase();
+    let body = &entry[open + 1..entry.rfind('}')?];
+    let (mut parts, mut cur, mut depth, mut quote) = (vec![], String::new(), 0i32, false);
+    for c in body.chars() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            '"' if depth == 0 => quote = !quote,
+            ',' if depth == 0 && !quote => {
+                parts.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    parts.push(cur);
+    let fields: Vec<String> = parts
+        .iter()
+        .skip(1)
+        .filter_map(|p| {
+            let (k, v) = p.split_once('=')?;
+            Some(format!("  {} = {}", k.trim().to_lowercase(), v.split_whitespace().collect::<Vec<_>>().join(" ")))
+        })
+        .collect();
+    if fields.is_empty() {
+        return None;
+    }
+    Some(format!("@{kind}{{{key},\n{}\n}}", fields.join(",\n")))
 }
 
 /// Kata bermakna minimal di blok rujukan sebelum DOI bersumber dinilai judulnya.
@@ -196,12 +353,14 @@ pub struct Doc<'a> {
     pub file: Option<String>,
     pub text: &'a str,
     pub skip: HashSet<String>,
+    /// Kunci entri BibTeX yang sudah ada sebelum giliran (mode ketat: entri lama tanpa DOI tidak dipersoalkan).
+    pub old_keys: HashSet<String>,
 }
 
 #[cfg(test)]
 /// Periksa semua DOI di jawaban. `sources`: DOI yang muncul di hasil tool giliran ini. `online`: boleh ke registry.
 pub fn check(answer: &str, sources: &HashSet<String>, online: bool, cancel: &Cancel) -> Vec<Finding> {
-    check_docs(&[Doc { file: None, text: answer, skip: HashSet::new() }], sources, online, cancel)
+    check_docs(&[Doc { file: None, text: answer, skip: HashSet::new(), old_keys: HashSet::new() }], sources, online, false, cancel)
 }
 
 /// DOI yang akan diperiksa di semua teks (untuk jejak dan keputusan memeriksa).
@@ -210,17 +369,84 @@ pub fn doc_dois(docs: &[Doc]) -> Vec<String> {
 }
 
 /// Seperti `check`, untuk jawaban dan file; tiap DOI diresolusi sekali, judul dibanding blok rujukan di teksnya sendiri.
-pub fn check_docs(docs: &[Doc], sources: &HashSet<String>, online: bool, cancel: &Cancel) -> Vec<Finding> {
-    let mut reg: HashMap<String, Result<Option<String>, String>> = HashMap::new();
+pub fn check_docs(docs: &[Doc], sources: &HashSet<String>, online: bool, strict: bool, cancel: &Cancel) -> Vec<Finding> {
+    let mut reg: HashMap<String, Result<Option<crate::web::Meta>, String>> = HashMap::new();
     let mut out = vec![];
     for d in docs {
-        out.extend(check_one(d, sources, online, cancel, &mut reg));
+        out.extend(check_one(d, sources, online, strict, cancel, &mut reg));
+        if strict && d.file.as_deref().is_some_and(|f| f.to_lowercase().ends_with(".bib")) {
+            // Entri baru tanpa DOI tidak bisa diperiksa: model diminta mengambilnya lewat tool bibtex.
+            for e in bib_entries(d.text) {
+                if e.doi.is_none() && !d.old_keys.contains(&e.key) {
+                    out.push(Finding { doi: format!("@{}", e.key), file: d.file.clone(), status: Status::NoDoi, index: vec![] });
+                }
+            }
+        }
     }
     out
 }
 
-fn check_one(d: &Doc, sources: &HashSet<String>, online: bool, cancel: &Cancel,
-             reg: &mut HashMap<String, Result<Option<String>, String>>) -> Vec<Finding> {
+/// Mode ketat: satu blok rujukan dibanding data registry. Some(true) cocok, Some(false) bertentangan, None tidak bisa
+/// dinilai (blok terlalu pendek, tanpa tahun, tanpa nama penulis).
+fn verdict(m: &crate::web::Meta, ctx: &str, min: usize) -> Option<bool> {
+    static YEAR: OnceLock<Regex> = OnceLock::new();
+    let mut known = vec![];
+    if !words(&m.title).is_empty() && words(ctx).len() >= min {
+        known.push(title_fits(&m.title, ctx, min));
+    }
+    // Tahun: selisih 1 diterima (versi daring vs cetak, pracetak vs terbit).
+    if let Some(y) = m.year {
+        let ys: Vec<u32> = re(&YEAR, r"\b(19|20)\d\d\b").find_iter(ctx).filter_map(|x| x.as_str().parse().ok()).collect();
+        if !ys.is_empty() {
+            known.push(ys.iter().any(|x| x.abs_diff(y) <= 1));
+        }
+    }
+    // Penulis pertama: hanya bila blok jelas menyebut penulis (field author BibTeX, atau "et al.").
+    let fam = fold(&m.family);
+    if fam.chars().count() >= 3 {
+        let c = fold(ctx);
+        if let Some(a) = bib_field(ctx, "author") {
+            known.push(fold(&a).contains(&fam));
+        } else if c.contains("et al") {
+            known.push(c.contains(&fam));
+        }
+    }
+    if known.is_empty() { None } else { Some(known.iter().all(|k| *k)) }
+}
+
+/// Huruf kecil tanpa diakritik Latin umum (Müller = muller).
+fn fold(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => 'a',
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ę' => 'e',
+            'ì' | 'í' | 'î' | 'ï' | 'ī' => 'i',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' | 'ū' => 'u',
+            'ñ' | 'ń' => 'n',
+            'ç' | 'ć' | 'č' => 'c',
+            'ý' | 'ÿ' => 'y',
+            'š' | 'ś' => 's',
+            'ž' | 'ź' | 'ż' => 'z',
+            'ł' => 'l',
+            c => c,
+        })
+        .collect()
+}
+
+fn describe(m: &crate::web::Meta) -> String {
+    let who = match (m.family.is_empty(), m.year) {
+        (false, Some(y)) => format!(" ({}, {y})", m.family),
+        (false, None) => format!(" ({})", m.family),
+        (true, Some(y)) => format!(" ({y})"),
+        (true, None) => String::new(),
+    };
+    format!("\"{}\"{who}", m.title.chars().take(120).collect::<String>())
+}
+
+fn check_one(d: &Doc, sources: &HashSet<String>, online: bool, strict: bool, cancel: &Cancel,
+             reg: &mut HashMap<String, Result<Option<crate::web::Meta>, String>>) -> Vec<Finding> {
     let answer = d.text;
     let claims = index_claims(answer);
     dois(answer)
@@ -229,13 +455,19 @@ fn check_one(d: &Doc, sources: &HashSet<String>, online: bool, cancel: &Cancel,
         .map(|doi| {
             let ctx = contexts(answer, &doi);
             let fits = |t: &str, min: usize| ctx.iter().any(|c| title_fits(t, c, min));
-            let mut lookup = || reg.entry(doi.clone()).or_insert_with(|| crate::web::doi_title(&doi, cancel)).clone();
+            // Ketat: tidak ada blok yang cocok, dan setidaknya satu bertentangan (judul, tahun, atau penulis pertama).
+            let differs = |m: &crate::web::Meta, min: usize| {
+                let v: Vec<Option<bool>> = ctx.iter().map(|c| verdict(m, c, min)).collect();
+                !v.contains(&Some(true)) && v.contains(&Some(false))
+            };
+            let mut lookup = || reg.entry(doi.clone()).or_insert_with(|| crate::web::doi_meta(&doi, cancel)).clone();
             let status = if sources.contains(&doi) {
                 // Bersumber tetap dicek judulnya (E15b: model membaca judul asli lewat tool doi lalu menempelkan DOI itu
                 // ke judul lain). Hanya bila teksnya cukup panjang untuk memuat judul (>= SOURCED_MIN kata), supaya
                 // rujukan singkat "Li et al. (2020), IEEE SPM" tidak dianggap salah. Tidak terdaftar tetap bersumber (DOI lokal).
                 match online.then(&mut lookup) {
-                    Some(Ok(Some(t))) if !fits(&t, SOURCED_MIN) => Status::Mismatch(t),
+                    Some(Ok(Some(m))) if strict && differs(&m, SOURCED_MIN) => Status::Differs(describe(&m)),
+                    Some(Ok(Some(m))) if !strict && !fits(&m.title, SOURCED_MIN) => Status::Mismatch(m.title),
                     _ => Status::Sourced,
                 }
             } else if !online {
@@ -243,8 +475,10 @@ fn check_one(d: &Doc, sources: &HashSet<String>, online: bool, cancel: &Cancel,
             } else {
                 match lookup() {
                     Ok(None) => Status::Missing,
-                    Ok(Some(t)) if fits(&t, 3) => Status::Registered,
-                    Ok(Some(t)) => Status::Mismatch(t),
+                    Ok(Some(m)) if strict && differs(&m, 3) => Status::Differs(describe(&m)),
+                    Ok(Some(_)) if strict => Status::Registered,
+                    Ok(Some(m)) if fits(&m.title, 3) => Status::Registered,
+                    Ok(Some(m)) => Status::Mismatch(m.title),
                     Err(e) => Status::Unchecked(e.chars().take(80).collect()),
                 }
             };
@@ -290,6 +524,8 @@ pub fn summary(f: &[Finding]) -> String {
         (n(|s| matches!(s, Status::Registered)), "terdaftar"),
         (n(|s| matches!(s, Status::Missing)), "tidak terdaftar"),
         (n(|s| matches!(s, Status::Mismatch(_))), "judul beda"),
+        (n(|s| matches!(s, Status::Differs(_))), "data beda"),
+        (n(|s| matches!(s, Status::NoDoi)), "entri tanpa DOI"),
         (n(|s| matches!(s, Status::Unchecked(_))), "belum diperiksa"),
     ] {
         if k > 0 {
@@ -317,6 +553,9 @@ pub fn feedback(f: &[Finding]) -> String {
         match &x.status {
             Status::Missing => s += &format!("- {d}: not registered in Crossref or DataCite; it is probably invented.\n"),
             Status::Mismatch(t) => s += &format!("- {d}: registered with the title \"{t}\", which does not match the reference you wrote.\n"),
+            Status::Differs(m) => s += &format!("- {d}: registered as {m}; the title, first author, or year you wrote does not match.\n"),
+            Status::NoDoi => s += &format!("- BibTeX entry {d}: no DOI, so it cannot be checked. Add the work with the bibtex tool \
+                                           (find its DOI with openalex); keep it without DOI only if the work truly has none (book, website).\n"),
             _ => {}
         }
         for (n, i) in &x.index {
@@ -337,6 +576,8 @@ pub fn warning(f: &[Finding]) -> Option<String> {
         match &x.status {
             Status::Missing => lines.push(format!("  {d}: tidak terdaftar di Crossref/DataCite (kemungkinan karangan)")),
             Status::Mismatch(t) => lines.push(format!("  {d}: terdaftar dengan judul lain: \"{}\"", t.chars().take(120).collect::<String>())),
+            Status::Differs(m) => lines.push(format!("  {d}: terdaftar sebagai karya lain: {m}")),
+            Status::NoDoi => lines.push(format!("  entri {d}: tanpa DOI, tidak bisa diperiksa")),
             Status::Unchecked(why) => lines.push(format!("  {d}: belum diperiksa ({why})")),
             _ => {}
         }
@@ -421,15 +662,74 @@ mod tests {
     }
 
     #[test]
+    fn bibtex_diurai_dan_dirapikan() {
+        let cr = " @article{Schwartz_2020, title={Green AI}, volume={63}, DOI={10.1145/3381831}, journal={Communications of the ACM}, \
+                  author={Schwartz, Roy and Dodge, Jesse}, year={2020}, month=Nov, pages={54–63} }\n";
+        let e = bib_entries(cr);
+        assert_eq!(e.len(), 1);
+        assert_eq!((e[0].key.as_str(), e[0].doi.as_deref()), ("Schwartz_2020", Some("10.1145/3381831")));
+        assert_eq!(bib_field(cr, "author").as_deref(), Some("Schwartz, Roy and Dodge, Jesse"));
+        assert_eq!(bib_field(cr, "month").as_deref(), Some("Nov"));
+        let k = bib_key(cr, &["Schwartz2020".to_string()].into());
+        assert_eq!(k, "Schwartz2020a");
+        let p = pretty_bib(cr, &k).unwrap();
+        assert!(p.starts_with("@article{Schwartz2020a,\n  title = {Green AI},\n  volume = {63},\n"), "{p}");
+        assert!(p.ends_with("  pages = {54–63}\n}"), "{p}");
+        assert_eq!(bib_entries(&p)[0].doi.as_deref(), Some("10.1145/3381831"));
+        // DataCite: kunci berupa URL, field per baris.
+        let dc = "@misc{https://doi.org/10.48550/arxiv.2310.11511,\n  doi = {10.48550/ARXIV.2310.11511},\n  author = {Asai, Akari and Wu, Zeqiu},\n  \
+                  title = {Self-RAG: Learning to Retrieve},\n  year = {2023}\n}";
+        assert_eq!(bib_key(dc, &HashSet::new()), "Asai2023");
+        assert_eq!(bib_entries(dc)[0].doi.as_deref(), Some("10.48550/arxiv.2310.11511"));
+        let t = "@comment{x}\n@book{knuth1984, title={The {TeX}book}, author=\"Knuth, Donald\", year={1984}}";
+        let e = bib_entries(t);
+        assert_eq!((e.len(), e[0].key.as_str(), e[0].doi.is_none()), (1, "knuth1984", true));
+        assert_eq!(bib_field(t, "title").as_deref(), Some("The TeXbook"));
+        assert_eq!(bib_field(t, "author").as_deref(), Some("Knuth, Donald"));
+        assert_eq!(bib_field("@a{k, url={http://dx.doi.org/10.1/x}}", "doi"), None);
+        assert_eq!(bib_key("@a{k, author={Müller, Ana}, year={2019}}", &HashSet::new()), "Muller2019");
+    }
+
+    #[test]
+    fn ketat_tahun_dan_penulis_pertama() {
+        let m = crate::web::Meta { title: "Green AI".into(), year: Some(2020), family: "Schwartz".into() };
+        assert_eq!(verdict(&m, "schwartz, r. et al. (2020). green ai. communications of the acm.", 3), Some(true));
+        // Penulis lain dengan tahun sama, blok pendek (judul tidak dinilai).
+        assert_eq!(verdict(&m, "lewis et al. (2020) - seminal paper", 8), Some(false));
+        assert_eq!(verdict(&m, "schwartz et al. (2017)", 8), Some(false));
+        assert_eq!(verdict(&m, "schwartz et al. (2021)", 8), Some(true));
+        assert_eq!(verdict(&m, "doi:", 8), None);
+        // Tanpa "et al." atau field author, nama tidak dinilai.
+        assert_eq!(verdict(&m, "seminal paper (2020)", 8), Some(true));
+        let bib = "@article{k, title = {green ai}, author = {müller, a and schwartz, r}, year = {2020}}";
+        assert_eq!(verdict(&m, bib, 3), Some(true));
+        let bib = "@article{k, title = {green ai}, author = {lee, k}, year = {2020}}";
+        assert_eq!(verdict(&m, bib, 3), Some(false));
+        let m2 = crate::web::Meta { family: "Müller".into(), ..m.clone() };
+        assert_eq!(verdict(&m2, "muller et al. 2020", 8), Some(true));
+    }
+
+    #[test]
+    fn ketat_entri_bib_baru_tanpa_doi() {
+        let docs = [Doc { file: Some("p.bib".into()), text: "@book{a, title={X}}\n@book{b, title={Y}}", skip: HashSet::new(),
+                          old_keys: ["a".to_string()].into() }];
+        let f = check_docs(&docs, &HashSet::new(), false, true, &Cancel::default());
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].doi.as_str(), &f[0].status, f[0].bad()), ("@b", &Status::NoDoi, true));
+        assert!(feedback(&f).contains("BibTeX entry @b (in p.bib): no DOI") && warning(&f).unwrap().contains("entri @b (di p.bib): tanpa DOI"));
+        assert!(check_docs(&docs, &HashSet::new(), false, false, &Cancel::default()).is_empty());
+    }
+
+    #[test]
     fn doi_di_file_yang_ditulis() {
         let src: HashSet<String> = ["10.1145/3381831".to_string()].into();
         let docs = [
-            Doc { file: None, text: "Sudah saya tulis di intro.md.", skip: HashSet::new() },
+            Doc { file: None, text: "Sudah saya tulis di intro.md.", skip: HashSet::new(), old_keys: HashSet::new() },
             Doc { file: Some("intro.md".into()), text: "Green AI 10.1145/3381831\nLama 10.1000/lama.1\nBaru 10.9999/karangan.1",
-                  skip: ["10.1000/lama.1".to_string()].into() },
+                  skip: ["10.1000/lama.1".to_string()].into(), old_keys: HashSet::new() },
         ];
         assert_eq!(doc_dois(&docs), vec!["10.1145/3381831", "10.9999/karangan.1"]);
-        let f = check_docs(&docs, &src, false, &Cancel::default());
+        let f = check_docs(&docs, &src, false, false, &Cancel::default());
         assert_eq!(f.len(), 2);
         assert_eq!(f[0].status, Status::Sourced);
         assert_eq!(f[1].file.as_deref(), Some("intro.md"));
