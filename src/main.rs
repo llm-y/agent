@@ -118,6 +118,8 @@ memanggil model; yang gagal dikembalikan sekali lalu ditandai. LLMY_SUMBER=tanda
 LLMY_SUMBER=ketat juga mencocokkan tahun dan penulis pertama, mewajibkan DOI di entri .bib baru, dan memberi
 tool bibtex (entri resmi Crossref/DataCite ditulis llmy). Bila permintaan meminta rujukan dan web diizinkan,
 llmy mencari ke OpenAlex (atau Crossref) dulu dan memberikan rekamannya ke model sebelum menulis; LLMY_PRACARI=off mematikan.
+Permintaan berita/hal terkini: tahun lampau dibuang dari kueri pencarian, hasil pencarian umum yang tipis dilengkapi Google
+News, dan butir jawaban yang tidak ada di hasil tool dikembalikan sekali lalu ditandai. LLMY_DASAR=tandai|off.
 edit berlaku hanya di dalam folder kerja. bash berjalan dengan hak akses Anda.";
 
 struct Opts {
