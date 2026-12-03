@@ -440,6 +440,7 @@ pub fn redact(text: &str) -> String {
     let mut out = text.to_string();
     let mut names: Vec<String> = crate::web::KEYS.iter().map(|(_, k)| k.to_string()).collect();
     names.push(TOKEN.into());
+    names.extend(crate::setup::WEB.iter().filter(|w| w.secret).map(|w| w.var.to_string()));
     names.extend(std::env::vars().map(|(k, _)| k).filter(|k| ["_KEY", "_TOKEN", "_SECRET"].iter().any(|s| k.ends_with(s))));
     let mut vals: Vec<String> = names.iter().filter_map(|n| crate::web::secret(n)).collect();
     vals.extend(crate::api::Config::load().providers.into_values().filter_map(|p| p.key));

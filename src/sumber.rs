@@ -402,22 +402,28 @@ fn verdict(m: &crate::web::Meta, ctx: &str, min: usize) -> Option<bool> {
         }
     }
     // Penulis pertama: hanya bila blok jelas menyebut penulis (field author BibTeX, atau "et al.").
+    // Registry tidak selalu memisahkan nama keluarga (Zenodo/DataCite: "Divyanshu Sharma", "M. Centra"): cocok bila salah satu
+    // kata nama (>= 3 huruf) ada. Lebih dari 4 kata = nama lembaga, tidak dinilai. E16: 14 dari 15 tanda palsu mode ketat
+    // berasal dari nama lengkap, penulis lembaga, dan tanda hubung U+2010.
     let fam = fold(&m.family);
-    if fam.chars().count() >= 3 {
-        let c = fold(ctx);
+    let parts: Vec<&str> = fam.split(|c: char| !c.is_alphanumeric() && c != '-').map(|w| w.trim_matches('-')).filter(|w| w.chars().count() >= 3).collect();
+    if !parts.is_empty() && fam.split_whitespace().count() <= 4 {
+        let hit = |s: &str| parts.iter().any(|p| s.contains(p));
         if let Some(a) = bib_field(ctx, "author") {
-            known.push(fold(&a).contains(&fam));
-        } else if c.contains("et al") {
-            known.push(c.contains(&fam));
+            known.push(hit(&fold(&a)));
+        } else if fold(ctx).contains("et al") {
+            known.push(hit(&fold(ctx)));
         }
     }
     if known.is_empty() { None } else { Some(known.iter().all(|k| *k)) }
 }
 
-/// Huruf kecil tanpa diakritik Latin umum (Müller = muller).
+/// Huruf kecil tanpa diakritik Latin umum (Müller = muller), tanda hubung Unicode jadi '-', aksen LaTeX dibuang
+/// (`g{\"o}kg{\"o}z` = gokgoz, `faz{\i}l` = fazil; E16).
 fn fold(s: &str) -> String {
     s.to_lowercase()
         .chars()
+        .filter(|c| !matches!(c, '{' | '}' | '\\' | '"' | '`' | '^' | '~' | '\''))
         .map(|c| match c {
             'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => 'a',
             'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ę' => 'e',
@@ -430,6 +436,8 @@ fn fold(s: &str) -> String {
             'š' | 'ś' => 's',
             'ž' | 'ź' | 'ż' => 'z',
             'ł' => 'l',
+            'ı' => 'i',
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
             c => c,
         })
         .collect()
@@ -707,6 +715,26 @@ mod tests {
         assert_eq!(verdict(&m, bib, 3), Some(false));
         let m2 = crate::web::Meta { family: "Müller".into(), ..m.clone() };
         assert_eq!(verdict(&m2, "muller et al. 2020", 8), Some(true));
+        // E16, tanda palsu mode ketat: nama lengkap dari DataCite/Zenodo, penulis lembaga, tanda hubung U+2010, huruf ı.
+        let full = crate::web::Meta { title: "Early Detection of Chronic Disease using Machine Learning with Orange".into(), year: Some(2025), family: "Divyanshu Sharma".into() };
+        let bib = "@phdthesis{d, author = {{sharma, divyanshu} and {tinker, uday}}, title = {{early detection of chronic disease using machine learning with orange}}, year = {2025}}";
+        assert_eq!(verdict(&full, bib, 3), Some(true));
+        let org = crate::web::Meta { family: "".into(), ..full.clone() };
+        assert_eq!(verdict(&org, "@techreport{t, author = {tripp, charles}, title = {early detection of chronic disease using machine learning with orange}, year = {2025}}", 3), Some(true));
+        let hy = crate::web::Meta { title: "A review of green artificial intelligence".into(), year: Some(2024), family: "Bolón-Canedo".into() };
+        assert_eq!(verdict(&hy, "a review of green artificial intelligence (2024). verónica bolón\u{2010}canedo et al. neurocomputing", 3), Some(true));
+        let dot = crate::web::Meta { title: "Electricity Price Forecasting".into(), year: Some(2018), family: "Fazıl Gökgöz".into() };
+        assert_eq!(verdict(&dot, "@misc{g, title={electricity price forecasting}, author={gökgoz, fazil and filiz, fahrettin}, year={2018}}", 3), Some(true));
+        let tex = crate::web::Meta { family: "Fazıl Gökgöz".into(), ..dot.clone() };
+        assert_eq!(verdict(&tex, "@misc{g, title={electricity price forecasting}, author={faz{\\i}l g{\\\"o}kg{\\\"o}z; filiz, fahrettin}, year={2018}}", 3), Some(true));
+        let yil = crate::web::Meta { family: "Yıldız".into(), ..dot.clone() };
+        assert_eq!(verdict(&yil, "@misc{g, title={electricity price forecasting}, author={yildiz, ahmet}, year={2018}}", 3), Some(true));
+        // Lembaga tanpa nameType di DataCite (lebih dari 4 kata): nama tidak dinilai.
+        let lem = crate::web::Meta { family: "USDOE Laboratory Directed Research and Development Program".into(), ..dot.clone() };
+        assert_eq!(verdict(&lem, "@techreport{t, title={electricity price forecasting}, author={tripp, charles}, year={2018}}", 3), Some(true));
+        // Penulis yang dikarang tetap ditandai (E16 rag/alami-1: judul disalin, daftar penulis dari karya lain).
+        let guo = crate::web::Meta { title: "Complex Pathways to Cooperation".into(), year: Some(2023), family: "Guo".into() };
+        assert_eq!(verdict(&guo, "@article{g, author = {yue gao and shafiq joty}, title = {complex pathways to cooperation}, year = {2023}}", 3), Some(false));
     }
 
     #[test]

@@ -1061,9 +1061,9 @@ fn github(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
 }
 
 /// GET JSON dengan jeda bila server membatasi permintaan (HTTP 429): E15b, `openalex` kena 429 di 18 dari 60 jalan.
-fn get_json_patient(url: &str, cancel: &Cancel) -> Result<Value, String> {
+fn get_json_patient(url: &str, headers: &[(&str, String)], cancel: &Cancel) -> Result<Value, String> {
     for wait in [2, 5] {
-        match get_json(url, &[], cancel) {
+        match get_json(url, headers, cancel) {
             Err(e) if e.starts_with("HTTP 429") => {
                 for _ in 0..wait * 10 {
                     if cancel.is_set() {
@@ -1075,7 +1075,25 @@ fn get_json_patient(url: &str, cancel: &Cancel) -> Result<Value, String> {
             r => return r,
         }
     }
-    get_json(url, &[], cancel)
+    get_json(url, headers, cancel)
+}
+
+/// OpenAlex sejak 2026: tanpa kunci, anggaran harian dibagi per alamat IP (pencarian 10 kredit dari 1.000) dan habis dalam
+/// setengah jam pemakaian (E16: 429 di 60 dari 74 pencarian, "resets at midnight UTC"). Kunci gratis (`OPENALEX_API_KEY`) punya
+/// anggaran sendiri. Sesudah sekali ditolak walau ditunggu, OpenAlex tidak dicoba lagi di proses ini; pencarian pindah ke Crossref.
+static OA_SPENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn openalex_get(url: &str, cancel: &Cancel) -> Result<Value, String> {
+    use std::sync::atomic::Ordering;
+    if OA_SPENT.load(Ordering::Relaxed) {
+        return Err("HTTP 429: anggaran OpenAlex habis (dicoba sebelumnya di sesi ini)".into());
+    }
+    let h: Vec<(&str, String)> = secret("OPENALEX_API_KEY").map(|k| vec![("Authorization", format!("Bearer {k}"))]).unwrap_or_default();
+    let r = get_json_patient(url, &h, cancel);
+    if matches!(&r, Err(e) if e.starts_with("HTTP 429")) {
+        OA_SPENT.store(true, Ordering::Relaxed);
+    }
+    r
 }
 
 fn openalex(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
@@ -1091,14 +1109,17 @@ fn openalex(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
     if !f.is_empty() {
         url += &format!("&filter={}", f.join(","));
     }
-    let v = get_json_patient(&url, cancel).map_err(|e| {
-        if e.starts_with("HTTP 429") {
-            "OpenAlex membatasi permintaan (HTTP 429) dan masih menolak setelah ditunggu 7 dtk. Untuk memeriksa DOI pakai doi \
-             atau datacite; untuk mencari pakai datacite (query) atau coba openalex lagi nanti.".to_string()
-        } else {
-            e
+    let v = match openalex_get(&url, cancel) {
+        Ok(v) => v,
+        Err(e) if e.starts_with("HTTP 429") => {
+            // Kuota habis: cari di Crossref (tanpa kunci), supaya model tetap punya rekaman asli dan tidak menulis dari ingatan.
+            let (n, list) = crossref_refs(&j(&a["search"]), a["limit"].as_u64().unwrap_or(10).min(20), a["from_year"].as_u64(), a["to_year"].as_u64(), cancel)
+                .map_err(|e2| format!("OpenAlex menolak (kuota habis) dan Crossref gagal: {e2}. Untuk memeriksa DOI pakai doi atau datacite."))?;
+            let text = format!("OpenAlex quota is used up; these {n} results come from Crossref instead.\n{}{}", list, OA_KEY_HINT);
+            return Ok(done(text, format!("{n} hasil (Crossref; OpenAlex kuota habis)"), max));
         }
-    })?;
+        Err(e) => return Err(e),
+    };
     let items = v["results"].as_array().cloned().unwrap_or_default();
     let mut out = format!("{} hasil total\n", v["meta"]["count"]);
     for w in &items {
@@ -1481,7 +1502,8 @@ pub fn doi_meta(d: &str, cancel: &Cancel) -> Result<Option<Meta>, String> {
             let m = &v["message"];
             let year = ["issued", "published", "published-print", "published-online"].iter().find_map(|k| year_of(&m[*k]["date-parts"][0][0]));
             let a = &m["author"][0];
-            let family = if a["family"].is_string() { j(&a["family"]) } else { j(&a["name"]) };
+            // Penulis lembaga (`name` tanpa `family`, mis. "USDOE Laboratory ... Program"): nama tidak dinilai.
+            let family = j(&a["family"]);
             return Ok(Some(Meta { title: j(&m["title"][0]), year, family }));
         }
         Err(e) if !e.starts_with("HTTP 404") => return Err(e),
@@ -1491,7 +1513,10 @@ pub fn doi_meta(d: &str, cancel: &Cancel) -> Result<Option<Meta>, String> {
         Ok(v) => {
             let a = &v["data"]["attributes"];
             let c = &a["creators"][0];
-            let family = if c["familyName"].is_string() {
+            let family = if c["nameType"].as_str() == Some("Organizational") {
+                String::new()
+            } else if c["familyName"].is_string() {
+                // Zenodo sering mengisi familyName dengan nama lengkap ("Divyanshu Sharma"): dicocokkan per kata (`sumber::verdict`).
                 j(&c["familyName"])
             } else {
                 // "Asai, Akari" -> Asai; nama lembaga dibiarkan utuh.
@@ -1509,7 +1534,7 @@ pub fn doi_meta(d: &str, cancel: &Cancel) -> Result<Option<Meta>, String> {
 pub fn openalex_refs(search: &str, n: u64, cancel: &Cancel) -> Result<(usize, String), String> {
     let (_, _, oa) = registries();
     let url = format!("{oa}?search={}&per-page={n}&filter=has_doi:true", enc(search));
-    let v = get_json_patient(&url, cancel)?;
+    let v = openalex_get(&url, cancel)?;
     let items = v["results"].as_array().cloned().unwrap_or_default();
     let mut out = String::new();
     let mut k = 0;
@@ -1537,6 +1562,75 @@ pub fn openalex_refs(search: &str, n: u64, cancel: &Cancel) -> Result<(usize, St
         }
     }
     Ok((k, out))
+}
+
+/// Saran untuk pengguna saat kuota OpenAlex habis (bagian akhir hasil tool).
+pub const OA_KEY_HINT: &str = "\n(OpenAlex: a free OPENALEX_API_KEY from openalex.org gives llmy its own quota; set it with llmy setup.)\n";
+
+/// Pencarian karya di Crossref (tanpa kunci): cadangan bila kuota OpenAlex habis. Format sama dengan `openalex_refs`.
+pub fn crossref_refs(search: &str, n: u64, from: Option<u64>, to: Option<u64>, cancel: &Cancel) -> Result<(usize, String), String> {
+    let (cr, _, _) = registries();
+    let mut f = vec!["type:journal-article".to_string(), "type:proceedings-article".into(), "type:posted-content".into(), "type:book-chapter".into()];
+    if let Some(y) = from {
+        f.push(format!("from-pub-date:{y}"));
+    }
+    if let Some(y) = to {
+        f.push(format!("until-pub-date:{y}-12-31"));
+    }
+    let url = format!(
+        "{cr}?query.bibliographic={}&rows={n}&filter={}&select=DOI,title,author,issued,container-title,abstract",
+        enc(search),
+        enc(&f.join(","))
+    );
+    let v = get_json_patient(&url, &[], cancel)?;
+    let items = v["message"]["items"].as_array().cloned().unwrap_or_default();
+    let (mut out, mut k) = (String::new(), 0);
+    for w in &items {
+        let doi = j(&w["DOI"]);
+        let title = one_line(&j(&w["title"][0]));
+        if doi.is_empty() || title.is_empty() {
+            continue;
+        }
+        k += 1;
+        let names: Vec<String> = w["author"]
+            .as_array()
+            .map(|x| x.iter().map(|a| if a["family"].is_string() { format!("{} {}", j(&a["given"]), j(&a["family"])).trim().to_string() } else { j(&a["name"]) }).collect())
+            .unwrap_or_default();
+        let authors = match names.len() {
+            0 => String::new(),
+            1..=3 => names.join(", "),
+            _ => format!("{} et al.", names[..3].join(", ")),
+        };
+        let year = year_of(&w["issued"]["date-parts"][0][0]).map(|y| y.to_string()).unwrap_or_default();
+        out += &format!("{k}. {authors} ({year}). {title}.");
+        let venue = one_line(&j(&w["container-title"][0]));
+        if !venue.is_empty() {
+            out += &format!(" {venue}.");
+        }
+        out += &format!(" https://doi.org/{}\n", doi.to_lowercase());
+        let abs = strip_tags(&j(&w["abstract"]));
+        if !abs.trim().is_empty() {
+            out += &format!("   Abstract: {}\n", one_line(&abs).chars().take(240).collect::<String>());
+        }
+    }
+    Ok((k, out))
+}
+
+/// Abstrak Crossref berupa JATS (`<jats:p>`): tag dibuang.
+fn strip_tags(s: &str) -> String {
+    let (mut out, mut tag) = (String::new(), false);
+    for c in s.chars() {
+        match c {
+            '<' => tag = true,
+            '>' if tag => {
+                tag = false;
+                out.push(' ');
+            }
+            c if !tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// BibTeX resmi untuk DOI: Crossref (`/transform/application/x-bibtex`), lalu DataCite (`Accept: application/x-bibtex`).

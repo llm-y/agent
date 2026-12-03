@@ -1707,7 +1707,7 @@ impl Agent {
         (p.think, p.temperature) = (false, Some(0.1));
         p.set_tools(crate::detect::Tools::Native);
         let ask: String = user_part(text).chars().take(2000).collect();
-        let msgs = vec![json!({"role":"system","content":crate::pracari::QUERY_SYS}), json!({"role":"user","content":ask})];
+        let msgs = vec![json!({"role":"system","content":crate::pracari::QUERY_SYS}), json!({"role":"user","content":crate::pracari::query_ask(&ask)})];
         self.send(Ev::Work("Menyusun kueri rujukan"));
         let q = match p.chat(&msgs, &Value::Null, Mode::Summary, &self.cancel, &mut |_| {}) {
             Ok(r) => {
@@ -1725,16 +1725,21 @@ impl Agent {
             return None;
         };
         self.send(Ev::Tool { title: "cari rujukan".into(), detail: vec![('·', 0, format!("OpenAlex: {q}"))] });
-        match crate::web::openalex_refs(&q, 15, &self.cancel) {
+        // Kuota OpenAlex tanpa kunci habis (E16: 60 dari 74 pencarian) -> Crossref.
+        let (found, from) = match crate::web::openalex_refs(&q, 15, &self.cancel) {
+            Err(e) if e.starts_with("HTTP 429") => (crate::web::crossref_refs(&q, 15, None, None, &self.cancel), "Crossref"),
+            r => (r, "OpenAlex"),
+        };
+        match found {
             Ok((0, _)) => {
-                self.send(Ev::ToolDone { ok: false, summary: "tidak ada hasil".into() });
+                self.send(Ev::ToolDone { ok: false, summary: format!("tidak ada hasil ({from})") });
                 None
             }
             Ok((n, list)) => {
                 self.pre_dois = crate::sumber::sources(&list);
                 self.stat.pracari = n as u32;
-                self.send(Ev::ToolDone { ok: true, summary: format!("{n} rujukan dari OpenAlex") });
-                Some(crate::pracari::note(&q, n, &list))
+                self.send(Ev::ToolDone { ok: true, summary: format!("{n} rujukan dari {from}") });
+                Some(crate::pracari::note(from, &q, n, &list))
             }
             Err(e) => {
                 self.send(Ev::ToolDone { ok: false, summary: e.chars().take(120).collect() });

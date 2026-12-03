@@ -680,7 +680,7 @@ pub struct WebKey {
 
 // Paket gratis diperiksa di dokumentasi resmi 2026-12-01 (Tavily dan Firecrawl 1.000 kredit/bulan,
 // Exa dan Linkup kredit bulanan); angkanya sering berubah, jadi tidak ditulis di layar.
-pub const WEB: [WebKey; 9] = [
+pub const WEB: [WebKey; 10] = [
     WebKey { var: "SEARXNG_URL", label: "SearXNG (tanpa kunci)", note: "pencarian web umum; llmy bisa memasangnya (tanpa admin)", url: "https://docs.searxng.org", then: None, secret: false },
     WebKey { var: "TAVILY_API_KEY", label: "Tavily", note: "pencarian web + jawaban singkat · ada paket gratis bulanan", url: "https://app.tavily.com", then: None, secret: true },
     WebKey { var: "EXA_API_KEY", label: "Exa", note: "pencarian web menurut makna · ada kredit gratis", url: "https://dashboard.exa.ai", then: None, secret: true },
@@ -690,6 +690,8 @@ pub const WEB: [WebKey; 9] = [
     WebKey { var: "SCOPUS_API_KEY", label: "Scopus (Elsevier)", note: "cari artikel jurnal terindeks Scopus", url: "https://dev.elsevier.com", then: None, secret: true },
     WebKey { var: "BRIGHTDATA_API_KEY", label: "Bright Data", note: "ambil halaman yang memblokir bot (Web Unlocker) · berbayar", url: "https://brightdata.com", then: Some(("BRIGHTDATA_ZONE", "Nama zone Web Unlocker")), secret: true },
     WebKey { var: "GITHUB_TOKEN", label: "GitHub token", note: "opsional: menaikkan batas permintaan tool github", url: "https://github.com/settings/tokens", then: None, secret: true },
+    // Tanpa kunci, anggaran harian OpenAlex dibagi per IP dan cepat habis (E16); kunci gratis punya anggaran sendiri.
+    WebKey { var: "OPENALEX_API_KEY", label: "OpenAlex", note: "opsional, gratis: kuota sendiri untuk mencari rujukan ilmiah", url: "https://help.openalex.org/api/authentication/", then: None, secret: true },
 ];
 
 /// Daftar kunci tool internet. true = ada yang disimpan.

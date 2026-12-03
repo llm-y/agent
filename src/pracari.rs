@@ -28,6 +28,16 @@ pub fn wanted(text: &str) -> bool {
 pub const QUERY_SYS: &str = "You turn a writing request into one search query for a scholarly database (OpenAlex). Reply with the query only: \
 3 to 8 English keywords that name the research topic. No quotes, no years, no words such as paper, article, references, citations, DOI.";
 
+/// Pesan pengguna untuk panggilan kueri. Permintaan dibingkai sebagai data: tanpa bingkai, qwen3.5:9b mengerjakan permintaannya
+/// (menulis paragraf) alih-alih memberi kueri di 46 dari 120 jalan E16, deterministik pada suhu 0,1; dengan bingkai 30/30 soal E16.
+pub fn query_ask(request: &str) -> String {
+    format!("Do not carry out the request below. Only give the search query for it.\n\nRequest:\n\"\"\"\n{request}\n\"\"\"\n\nSearch query (3 to 8 English keywords):")
+}
+
+/// Kata yang bukan topik (model kadang menambahkannya walau dilarang) dibuang dari kueri.
+const NOISE: [&str; 14] = ["paper", "papers", "article", "articles", "scientific", "introduction", "paragraph", "references", "reference", "citations",
+    "citation", "doi", "dois", "bibliographic"];
+
 /// Kueri dari jawaban model: baris pertama yang berisi, tanpa awalan "Query:", kutip, atau tanda baca di ujung.
 /// None bila kosong atau lebih dari 16 kata (model menjawab hal lain).
 pub fn clean_query(reply: &str) -> Option<String> {
@@ -38,13 +48,18 @@ pub fn clean_query(reply: &str) -> Option<String> {
     };
     let q = line.trim_matches(|c: char| !c.is_alphanumeric()).replace(['"', '*', '`'], "");
     let n = q.split_whitespace().count();
-    (1..=16).contains(&n).then_some(q)
+    if !(1..=16).contains(&n) {
+        return None;
+    }
+    // Paling banyak 10 kata topik: kueri panjang mempersempit hasil OpenAlex.
+    let w: Vec<&str> = q.split_whitespace().filter(|w| !NOISE.contains(&w.to_lowercase().trim_matches(|c: char| !c.is_alphanumeric()))).take(10).collect();
+    (!w.is_empty()).then(|| w.join(" "))
 }
 
 /// Catatan di depan pesan pengguna (awalan `[llmy` dibuang `user_part`).
-pub fn note(query: &str, n: usize, list: &str) -> String {
+pub fn note(from: &str, query: &str, n: usize, list: &str) -> String {
     format!(
-        "[llmy references: this request needs citations, so llmy searched OpenAlex for \"{query}\" before you write. These {n} works \
+        "[llmy references: this request needs citations, so llmy searched {from} for \"{query}\" before you write. These {n} works \
 are real records. Cite works from this list, or search for others with your tools; copy each DOI exactly as written. Never write a \
 DOI from memory.]\n{}",
         list.trim_end()
@@ -72,11 +87,22 @@ mod tests {
     }
 
     #[test]
+    fn permintaan_dibingkai_sebagai_data() {
+        let a = query_ask("Tulis paragraf tentang RAG");
+        assert!(a.starts_with("Do not carry out the request below"), "{a}");
+        assert!(a.contains("\"\"\"\nTulis paragraf tentang RAG\n\"\"\""), "{a}");
+    }
+
+    #[test]
     fn kueri_dibersihkan() {
         assert_eq!(clean_query("federated learning healthcare privacy").as_deref(), Some("federated learning healthcare privacy"));
         assert_eq!(clean_query("\n\"Query: green AI energy efficiency deep learning.\"").as_deref(), Some("green AI energy efficiency deep learning"));
         assert_eq!(clean_query("**short-term load forecasting**").as_deref(), Some("short-term load forecasting"));
         assert_eq!(clean_query("   "), None);
         assert_eq!(clean_query(&"kata ".repeat(30)), None);
+        // Kata bukan topik dibuang, maks. 10 kata (keluaran asli qwen3.5:9b, E16).
+        assert_eq!(clean_query("retrieval augmented generation scientific article introduction citations references").as_deref(), Some("retrieval augmented generation"));
+        assert_eq!(clean_query("a b c d e f g h i j k l").as_deref(), Some("a b c d e f g h i j"));
+        assert_eq!(clean_query("DOI references"), None);
     }
 }

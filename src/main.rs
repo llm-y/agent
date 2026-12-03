@@ -111,7 +111,7 @@ Tool internet tanpa kunci (curl, github, openalex, doi, datacite, spider, wikipe
 searxng muncul bila alamat SearXNG Anda ada (SEARXNG_URL atau llmy setup); tavily, exa, linkup, firecrawl,
 scopus, dan brightdata muncul bila kuncinya ada di env (TAVILY_API_KEY, EXA_API_KEY,
 LINKUP_API_KEY, FIRECRAWL_API_KEY, SCOPUS_API_KEY, BRIGHTDATA_API_KEY + BRIGHTDATA_ZONE) atau
-tersimpan lewat `llmy setup`; wos dengan WOS_API_KEY. GITHUB_TOKEN opsional untuk github.
+tersimpan lewat `llmy setup`; wos dengan WOS_API_KEY. GITHUB_TOKEN opsional untuk github; OPENALEX_API_KEY opsional (gratis) untuk openalex.
 Gerbang sumber: DOI di jawaban akhir diperiksa ke Crossref/DataCite (dan Scopus/WoS bila disebut) tanpa
 memanggil model; yang gagal dikembalikan sekali lalu ditandai. LLMY_SUMBER=tandai hanya menandai, off mematikan;
 LLMY_SUMBER=ketat juga mencocokkan tahun dan penulis pertama, mewajibkan DOI di entri .bib baru, dan memberi
