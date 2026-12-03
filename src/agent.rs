@@ -168,6 +168,11 @@ pub struct Agent {
     turn_dois: std::collections::HashSet<String>,
     /// DOI rekaman OpenAlex dari pencarian sebelum menulis (`pracari`), dihitung bersumber di giliran berikutnya.
     pre_dois: Vec<String>,
+    /// Gerbang dasar (`dasar.rs`): jumlah hasil pencarian umum giliran ini (None bila belum ada), dan apakah hasil yang
+    /// tipis sudah dilengkapi `berita`.
+    dasar: crate::dasar::Mode,
+    turn_hits: Option<usize>,
+    thin_done: bool,
 }
 
 enum GateEnd {
@@ -299,6 +304,7 @@ impl Agent {
             web_fail: false, search_hinted: false, last_request: String::new(), last_end: String::new(), lapor_offered: false,
             turn_seen: String::new(), turn_user: String::new(), searched: false, url_redirects: 0,
             source: crate::sumber::Mode::from_env(), turn_dois: Default::default(), pre_dois: vec![],
+            dasar: crate::dasar::Mode::from_env(), turn_hits: None, thin_done: false,
         };
         // JSON skema + pembungkus per provider (perkiraan).
         a.schema_bytes = a.tools.to_string().len() * 11 / 10;
@@ -724,11 +730,13 @@ impl Agent {
         // Uji yang gagal dikembalikan ke model paling banyak dua kali per giliran; DOI yang gagal sekali.
         let mut gate_left = 2;
         let mut source_left = 1;
+        let mut ground_left = 1;
         if !self.sub {
             self.turn_dois.clear();
             self.turn_dois.extend(std::mem::take(&mut self.pre_dois));
         }
         (self.turn_seen, self.turn_user, self.searched, self.url_redirects) = (text.clone(), user_part(&text).to_string(), false, 0);
+        (self.turn_hits, self.thin_done) = (None, false);
         // Tanpa batas langkah: giliran berakhir bila model berhenti memanggil tool, pengguna
         // menekan Esc, izin ditolak, atau panggilan yang sama diulang.
         loop {
@@ -857,6 +865,13 @@ impl Agent {
                     self.push(json!({"role":"user","content":fb}));
                     continue;
                 }
+                if !self.sub && !self.cancel.is_set() && self.dasar != crate::dasar::Mode::Off
+                    && let Some(fb) = self.ground_gate(&r.content, ground_left > 0 && self.dasar == crate::dasar::Mode::On)
+                {
+                    ground_left -= 1;
+                    self.push(json!({"role":"user","content":fb}));
+                    continue;
+                }
                 if r.content.trim().is_empty() {
                     self.send(Ev::Info("Model tidak memberi jawaban.".into()));
                 }
@@ -908,9 +923,21 @@ impl Agent {
                             (self.url_redirects, self.searched) = (self.url_redirects + 1, true);
                             let (mut o, s) = self.call(&c2, &mut history);
                             o.text = format!("{note}\n\n{}", o.text);
+                            let (o, s) = self.thin_search(&c2, o, s, &mut history);
                             (o, s)
                         }
-                        None => self.call(c, &mut history),
+                        None => match self.fresh_query(c) {
+                            // Tahun basi dibuang dari kueri pencarian hal terkini.
+                            Some((c2, note)) => {
+                                let (mut o, s) = self.call(&c2, &mut history);
+                                o.text = format!("{note}\n\n{}", o.text);
+                                self.thin_search(&c2, o, s, &mut history)
+                            }
+                            None => {
+                                let (o, s) = self.call(c, &mut history);
+                                self.thin_search(c, o, s, &mut history)
+                            }
+                        },
                     };
                     if crate::web::is_search(c["function"]["name"].as_str().unwrap_or("")) {
                         self.searched = true;
@@ -1652,6 +1679,83 @@ impl Agent {
              Pick a URL from these results and open it with curl.]"
         );
         Some((json!({"id": c["id"], "function": {"name": tool, "arguments": a}}), note))
+    }
+
+    /// Kueri pencarian umum (searxng, tavily, exa, linkup, berita) untuk permintaan hal terkini yang memuat tahun lampau yang
+    /// tidak disebut pengguna: Some((panggilan dengan kueri tanpa tahun itu, catatan untuk model)).
+    fn fresh_query(&self, c: &Value) -> Option<(Value, String)> {
+        let name = c["function"]["name"].as_str()?;
+        if !matches!(name, "searxng" | "tavily" | "exa" | "linkup" | "berita") || self.dasar == crate::dasar::Mode::Off
+            || !crate::dasar::current(&self.turn_user)
+        {
+            return None;
+        }
+        let mut args = match &c["function"]["arguments"] {
+            Value::String(t) => serde_json::from_str::<Value>(t).ok().or_else(|| tools::repair_args(t))?,
+            v => v.clone(),
+        };
+        let (date, year) = crate::dasar::today();
+        let (q, gone) = crate::dasar::drop_stale_years(args["query"].as_str()?, &self.turn_user, year)?;
+        args["query"] = json!(q);
+        let note = format!("[llmy removed {} from the query: today is {date}, and the user asked for current information.]", gone.join(", "));
+        Some((json!({"id": c["id"], "function": {"name": name, "arguments": args}}), note))
+    }
+
+    /// Hasil pencarian umum yang tipis (< 3) untuk permintaan berita: llmy juga mencari di `berita` (Google News) dan
+    /// menempelkan hasilnya, sekali per giliran. Model kecil mengisi kekosongan dengan karangan (2026-12-03).
+    fn thin_search(&mut self, c: &Value, mut o: Output, s: Step, history: &mut Vec<String>) -> (Output, Step) {
+        let name = c["function"]["name"].as_str().unwrap_or("");
+        if !o.ok || !matches!(name, "searxng" | "tavily" | "exa" | "linkup") {
+            return (o, s);
+        }
+        let n: usize = o.summary.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        self.turn_hits = Some(self.turn_hits.unwrap_or(0) + n);
+        if n >= 3 || self.thin_done || self.dasar == crate::dasar::Mode::Off || !crate::web::news_wanted(&self.turn_user)
+            || matches!(s, Step::Stop) || self.cancel.is_set()
+        {
+            return (o, s);
+        }
+        self.thin_done = true;
+        let args = match &c["function"]["arguments"] {
+            Value::String(t) => serde_json::from_str::<Value>(t).ok().or_else(|| tools::repair_args(t)).unwrap_or_default(),
+            v => v.clone(),
+        };
+        let q = args["query"].as_str().unwrap_or("").to_string();
+        let (o2, s2) = self.call(&json!({"function": {"name": "berita", "arguments": {"query": q}}}), history);
+        // Kueri yang terlalu panjang sering kosong di Google News: berita utama sebagai gantinya.
+        let (o2, s2) = if o2.ok && o2.summary == "tidak ada berita" && !matches!(s2, Step::Stop) {
+            self.call(&json!({"function": {"name": "berita", "arguments": {}}}), history)
+        } else {
+            (o2, s2)
+        };
+        if o2.ok {
+            let m: usize = o2.summary.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0);
+            self.turn_hits = Some(self.turn_hits.unwrap_or(0) + m);
+            o.text += &format!("\n\n[llmy: {name} returned only {n} results, so llmy also searched Google News (tool berita):]\n{}", o2.text);
+        }
+        (o, if matches!(s2, Step::Stop) { s2 } else { s })
+    }
+
+    /// Gerbang dasar: untuk permintaan hal terkini yang memakai pencarian, butir jawaban harus ada di hasil tool giliran
+    /// ini. Some(umpan balik) bila model perlu memperbaiki; selain itu butir karangan ditandai untuk pengguna.
+    fn ground_gate(&mut self, answer: &str, feedback: bool) -> Option<String> {
+        if !self.searched || !crate::dasar::current(&self.turn_user) {
+            return None;
+        }
+        let f = crate::dasar::check(answer, &self.turn_seen, &self.turn_user);
+        self.stat.ground_bad = f.bad.len() as u32;
+        if !f.failed() {
+            return None;
+        }
+        self.send(Ev::Tool { title: "periksa dasar".into(), detail: vec![] });
+        self.send(Ev::ToolDone { ok: false, summary: format!("{} dari {} butir tidak ada di hasil pencarian", f.bad.len(), f.total) });
+        if feedback {
+            self.stat.ground_fail += 1;
+            let search = crate::web::search_tool().unwrap_or("berita");
+            return Some(crate::dasar::feedback(&f, self.turn_hits, search));
+        }
+        self.send(Ev::Info(crate::dasar::warning(&f)));
+        None
     }
 
     /// `/searxng`: pemasangan seperti `llmy searxng install`, kemajuan sebagai baris info. Skema tool tetap selama proses

@@ -3,6 +3,7 @@ mod anthropic;
 mod api;
 mod bdi;
 mod cancel;
+mod dasar;
 mod detect;
 mod editor;
 mod gemini;
