@@ -1790,6 +1790,7 @@ impl Agent {
         let (tool, a) = match crate::web::search_tool() {
             Some("searxng") if news => ("searxng", json!({"query": query, "categories": "news"})),
             Some(t) => (t, json!({"query": query})),
+            None if news && crate::dasar::fresh_wanted(&self.turn_user) => ("berita", json!({"query": crate::dasar::recent(&query)})),
             None if news => ("berita", json!({"query": query})),
             None => return None,
         };
@@ -1814,9 +1815,21 @@ impl Agent {
             v => v.clone(),
         };
         let (date, year) = crate::dasar::today();
-        let (q, gone) = crate::dasar::drop_stale_years(args["query"].as_str()?, &self.turn_user, year)?;
+        let q0 = args["query"].as_str()?.to_string();
+        let (mut q, gone) = crate::dasar::drop_stale_years(&q0, &self.turn_user, year).unwrap_or((q0.clone(), vec![]));
+        let mut did = vec![];
+        if !gone.is_empty() {
+            did.push(format!("removed {} from the query", gone.join(", ")));
+        }
+        if name == "berita" && crate::dasar::fresh_wanted(&self.turn_user) && crate::dasar::recent(&q) != q {
+            q = crate::dasar::recent(&q);
+            did.push("limited the Google News search to the last 7 days (when:7d)".to_string());
+        }
+        if did.is_empty() {
+            return None;
+        }
         args["query"] = json!(q);
-        let note = format!("[llmy removed {} from the query: today is {date}, and the user asked for current information.]", gone.join(", "));
+        let note = format!("[llmy {}: today is {date}, and the user asked for current information.]", did.join(" and "));
         Some((json!({"id": c["id"], "function": {"name": name, "arguments": args}}), note))
     }
 
@@ -1840,6 +1853,7 @@ impl Agent {
             v => v.clone(),
         };
         let q = args["query"].as_str().unwrap_or("").to_string();
+        let q = if crate::dasar::fresh_wanted(&self.turn_user) { crate::dasar::recent(&q) } else { q };
         let (o2, s2) = self.call(&json!({"function": {"name": "berita", "arguments": {"query": q}}}), history);
         // Kueri yang terlalu panjang sering kosong di Google News: berita utama sebagai gantinya.
         let (o2, s2) = if o2.ok && o2.summary == "tidak ada berita" && !matches!(s2, Step::Stop) {

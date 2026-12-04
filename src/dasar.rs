@@ -231,6 +231,23 @@ fn civil(z: i64) -> (i32, u32, u32) {
 
 /// Tahun sebelum `year` di kueri pencarian yang tidak disebut pengguna (model kecil menulis tahun dari data latihnya,
 /// mis. "tren berita terkini 2024" di akhir 2026). Some(kueri baru, tahun yang dibuang).
+/// Permintaan yang jelas meminta yang paling baru (kata terkini/terbaru/hari ini/... dan tanpa tahun lampau): syarat pembatasan
+/// Google News ke 7 hari. "Berita politik Maret 2025" adalah permintaan berita, tetapi bukan yang terbaru.
+pub fn fresh_wanted(text: &str) -> bool {
+    static R: OnceLock<Regex> = OnceLock::new();
+    static Y: OnceLock<Regex> = OnceLock::new();
+    let year = today().1;
+    R.get_or_init(|| Regex::new(r"(?i)\b(terkini|terbaru|hari ini|minggu ini|sekarang|saat ini|latest|today|this week|breaking|trending|tren|trend)\b").unwrap()).is_match(text)
+        && !Y.get_or_init(|| Regex::new(r"\b(19|20)\d\d\b").unwrap()).find_iter(text).any(|m| m.as_str().parse::<i32>().is_ok_and(|y| y < year))
+}
+
+/// Kueri Google News untuk hal terkini dibatasi 7 hari terakhir (`when:7d`). Pencarian Google News diurutkan menurut
+/// relevansi, bukan tanggal: W04 (glm-4.7-flash) menyajikan berita berumur berbulan-bulan sebagai "hari ini" di 7/24 jawaban.
+pub fn recent(query: &str) -> String {
+    let q = query.trim();
+    if q.is_empty() || q.contains("when:") { q.to_string() } else { format!("{q} when:7d") }
+}
+
 pub fn drop_stale_years(query: &str, request: &str, year: i32) -> Option<(String, Vec<String>)> {
     static R: OnceLock<Regex> = OnceLock::new();
     let r = R.get_or_init(|| Regex::new(r"\b(19|20)\d\d\b").unwrap());
@@ -342,6 +359,15 @@ mod tests {
             let f = check(v["answer"].as_str().unwrap(), v["found"].as_str().unwrap(), v["request"].as_str().unwrap());
             println!("{} total={} bad={} gagal={} {:?}", v["id"].as_str().unwrap(), f.total, f.bad.len(), f.failed(), f.bad);
         }
+    }
+
+    #[test]
+    fn berita_terkini_tujuh_hari() {
+        assert!(fresh_wanted("bantu saya mencari di internet trend berita terkini") && fresh_wanted("apa berita hari ini?"));
+        assert!(!fresh_wanted("berita politik bulan Maret 2025") && !fresh_wanted("berita terkini 2019") && !fresh_wanted("berita tentang banjir"));
+        assert_eq!(recent("berita terkini"), "berita terkini when:7d");
+        assert_eq!(recent("x when:1d"), "x when:1d");
+        assert_eq!(recent("  "), "");
     }
 
     #[test]
