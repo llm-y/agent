@@ -310,6 +310,8 @@ struct Ui {
     /// Alamat server model yang sedang dipakai (untuk daftar Ollama di menu `/model`).
     base: String,
     tele: Option<Tele>,
+    /// Agent menunggu menu `setup::need` (kunci/bot/SearXNG yang dibutuhkan permintaan ini).
+    need: Option<(crate::setup::Need, String, std::sync::mpsc::Sender<bool>)>,
 }
 
 /// Tombol untuk menu (`/setup`, `/model`) dari antrean event UI; event agent yang datang ditahan di `later`.
@@ -403,7 +405,7 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
         partial: String::new(), in_text: false, in_code: false, answer: String::new(), last_answer: String::new(),
         thought: 0, tool: None, status: (0, 1, String::new(), false),
         cwd, cancel: cancel.clone(), cmd, auto, quit: false, setup: false, task: String::new(),
-        title: title_on().then(String::new), model_menu: false, base: String::new(), tele,
+        title: title_on().then(String::new), model_menu: false, base: String::new(), tele, need: None,
     };
     if ui.title.is_some() && !cfg!(windows) {
         // Simpan judul asli (XTWINOPS push) agar bisa dipulihkan saat keluar.
@@ -440,6 +442,9 @@ impl Ui {
             }
             if std::mem::take(&mut self.model_menu) {
                 self.run_model_menu(&rx)?;
+            }
+            if let Some(n) = self.need.take() {
+                self.run_need(&rx, n)?;
             }
             if self.exit_hint.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
                 self.exit_hint = None;
@@ -917,6 +922,7 @@ impl Ui {
                 }
                 self.lines(RED, "✗ ", &s);
             }
+            Ev::Need { need, why, reply } => self.need = Some((need, why, reply)),
             Ev::Tele(i) => self.tele_event(i),
             Ev::Done => {
                 self.end_text();
@@ -1039,6 +1045,42 @@ impl Ui {
             Ok(None) => {}
             Err(e) => self.lines(RED, "✗ ", &e),
         }
+        for e in later {
+            self.event(e);
+        }
+        Ok(())
+    }
+
+    /// Menu kebutuhan dari agent (`Agent::offer`). Pengguna yang sedang di Telegram diberi tahu saja: kunci tidak
+    /// diketik lewat chat.
+    fn run_need(&mut self, rx: &Receiver<Ev>, (n, why, reply): (crate::setup::Need, String, std::sync::mpsc::Sender<bool>)) -> io::Result<()> {
+        self.end_text();
+        if let Some(t) = &self.tele
+            && t.active
+        {
+            t.send(crate::tele::Out::Text(format!("llmy butuh {}: {why}. Isi di terminal dengan /setup; permintaan ini dilanjutkan tanpa itu.", n.label())));
+            self.lines(DIM, "  ", &format!("{} dibutuhkan ({why}); isi lewat /setup.", n.label()));
+            let _ = reply.send(false);
+            return Ok(());
+        }
+        self.erase();
+        self.flush()?;
+        let mut later = vec![];
+        let r = crate::setup::need(menu_keys(rx, &mut later), n, &why);
+        (self.w, self.h) = size(terminal::size().unwrap_or((0, 0)));
+        let saved = match r {
+            Ok((saved, msg)) => {
+                if let Some(m) = msg {
+                    self.lines(DIM, "  ", &m);
+                }
+                saved
+            }
+            Err(e) => {
+                self.lines(RED, "✗ ", &e);
+                false
+            }
+        };
+        let _ = reply.send(saved);
         for e in later {
             self.event(e);
         }

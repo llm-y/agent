@@ -956,6 +956,89 @@ fn install_progress(scr: &mut Screen) -> Result<Result<String, String>, String> 
 
 // ---- alur ----
 
+// ---- setup saat dibutuhkan ----
+
+/// Yang dibutuhkan permintaan yang sedang berjalan (2026-12-04, usul pengguna: setup tidak harus lengkap di awal;
+/// menu muncul saat prompt membutuhkannya). Ditawarkan oleh `Agent::offer`, dibuka UI seperti `/setup`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Need {
+    /// Kunci tool internet menurut nama env-nya (`SCOPUS_API_KEY`, `OPENALEX_API_KEY`, ...).
+    Key(&'static str),
+    Telegram,
+    Searxng,
+}
+
+/// Daftar yang tidak ditawarkan lagi ("Jangan tanya lagi"), di bagian `web` api.json.
+const MUTED: &str = "LLMY_JANGAN_TANYA";
+
+impl Need {
+    pub fn id(self) -> &'static str {
+        match self {
+            Need::Key(v) => v,
+            Need::Telegram => "TELEGRAM",
+            Need::Searxng => "SEARXNG",
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Need::Key(v) => WEB.iter().find(|w| w.var == v).map_or(v.to_string(), |w| w.label.to_string()),
+            Need::Telegram => "Bot Telegram".into(),
+            Need::Searxng => "Pencarian web (SearXNG)".into(),
+        }
+    }
+
+    pub fn muted(self) -> bool {
+        Config::load().web.get(MUTED).is_some_and(|l| l.split(',').any(|x| x == self.id()))
+    }
+}
+
+/// Hasil tawaran: tersimpan (berlaku sekarang), dan pesan untuk layar.
+pub fn need(keys: Keys, n: Need, why: &str) -> Result<(bool, Option<String>), String> {
+    let mut scr = Screen { out: std::io::stderr(), drawn: 0, keys };
+    let r = need_menu(&mut scr, n, why);
+    scr.draw(&[]);
+    r
+}
+
+fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<String>), String> {
+    let how = match n {
+        Need::Key(v) => WEB.iter().find(|w| w.var == v).map_or(String::new(), |w| format!("buat kunci di {}", w.url)),
+        Need::Telegram => "token dari @BotFather, lalu kode 6 angka".into(),
+        Need::Searxng => "pasang otomatis (±300 MB, tanpa admin) atau isi alamat".into(),
+    };
+    let it = |l: &str, n: String| Item { label: format!("{l:<18}"), note: n };
+    let items = [it("Isi sekarang", how), it("Nanti", "lanjut tanpa ini".into()), it("Jangan tanya lagi", "tetap bisa diisi lewat /setup".into())];
+    let title = format!("{} dibutuhkan: {why}", n.label());
+    match pick(scr, &title, "↑↓ atau 1-3 pilih · Enter lanjut · Esc nanti", &items, false)? {
+        Some(0) => {
+            let r = match n {
+                Need::Key(v) => match WEB.iter().find(|w| w.var == v) {
+                    Some(w) => enter_key(scr, w)?,
+                    None => None,
+                },
+                Need::Telegram => telegram(scr, Use::Cli)?,
+                Need::Searxng => searxng(scr)?,
+            };
+            Ok(match r {
+                Some((saved, msg)) => (saved, Some(msg)),
+                None => (false, None),
+            })
+        }
+        Some(2) => {
+            let mut cfg = Config::load_strict()?;
+            let mut l: Vec<String> = cfg.web.get(MUTED).map(|x| x.split(',').map(str::to_string).collect()).unwrap_or_default();
+            if !l.iter().any(|x| x == n.id()) {
+                l.push(n.id().into());
+            }
+            cfg.web.insert(MUTED.into(), l.join(","));
+            cfg.save()?;
+            Ok((false, Some(format!("{} tidak ditawarkan lagi; isi kapan saja lewat /setup.", n.label()))))
+        }
+        _ => Ok((false, None)),
+    }
+}
+
 /// Dari mana menu dibuka.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Use {

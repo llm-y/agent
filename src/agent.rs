@@ -55,6 +55,8 @@ pub enum Ev {
     /// Laporan bug siap kirim (`lapor.rs`): teks, tautan t.me, dan apakah diminta pengguna (`/lapor`) atau tawaran otomatis.
     Report { text: String, url: String, asked: bool },
     Error(String),
+    /// Permintaan ini butuh kunci/bot/SearXNG yang belum ada: UI membuka menu `setup::need`; true = tersimpan.
+    Need { need: crate::setup::Need, why: String, reply: Sender<bool> },
     Done,
     /// Dari bot Telegram (`tele.rs`), hanya mode interaktif.
     Tele(crate::tele::In),
@@ -89,6 +91,10 @@ pub struct Agent {
     pub(crate) tx: Sender<Ev>,
     pub(crate) msgs: Vec<Value>,
     pub(crate) tools: Value,
+    /// Entri BibTeX yang diambil llmy dari registry di proses ini (`bib.rs`): hanya ini yang boleh masuk file .bib.
+    pub(crate) bib_ok: Vec<crate::bib::Fields>,
+    /// Kebutuhan yang sudah ditawarkan di proses ini (`offer`): tidak ditanya dua kali.
+    offered: std::collections::HashSet<crate::setup::Need>,
     /// Byte daftar tool, ikut terkirim di setiap permintaan.
     schema_bytes: usize,
     /// Token nyata dari balasan terakhir, dan jumlah pesan yang sudah tercakup.
@@ -266,8 +272,8 @@ pub(crate) fn system_prompt(cwd: &std::path::Path, rules: &str, checks: &[Check]
              Do not guess URLs."
         ),
     }
-    if crate::sumber::Mode::from_env() == crate::sumber::Mode::Strict {
-        s += "\nTo put references into a .bib file, call bibtex with their DOIs: llmy writes the official entries from Crossref/DataCite. Never type BibTeX entries yourself.";
+    if crate::bib::on() || crate::sumber::Mode::from_env() == crate::sumber::Mode::Strict {
+        s += "\nTo put references into a .bib file, call bibtex with their DOIs, OpenAlex ids (W...), or Scopus EIDs: llmy writes the entries from the registries. BibTeX entries you type yourself are rejected.";
     }
     if !checks.is_empty() {
         let c: Vec<String> = checks.iter().map(|c| c.describe()).collect();
@@ -283,7 +289,7 @@ pub(crate) fn system_prompt(cwd: &std::path::Path, rules: &str, checks: &[Check]
 impl Agent {
     pub fn new(provider: Provider, perm: Perm, interactive: bool, cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>) -> Self {
         let mut a = Agent {
-            provider, perm, interactive, cwd, cancel, tx, msgs: vec![], tools: tools::schema(), schema_bytes: 0,
+            provider, perm, interactive, cwd, cancel, tx, msgs: vec![], tools: tools::schema(), bib_ok: vec![], offered: Default::default(), schema_bytes: 0,
             used: 0, counted: 0, ratio: 3.0, session: None,
             checks: vec![], verify_ok: false, vmem: verify::Memory::default(),
             flow: Flow::Loop, planner: None, fallback: vec![], snap: None, sub: false,
@@ -737,6 +743,9 @@ impl Agent {
         }
         (self.turn_seen, self.turn_user, self.searched, self.url_redirects) = (text.clone(), user_part(&text).to_string(), false, 0);
         (self.turn_hits, self.thin_done) = (None, false);
+        if !self.sub {
+            self.offer_at_start(user_part(&text));
+        }
         // Tanpa batas langkah: giliran berakhir bila model berhenti memanggil tool, pengguna
         // menekan Esc, izin ditolak, atau panggilan yang sama diulang.
         loop {
@@ -938,6 +947,11 @@ impl Agent {
                                 self.thin_search(c, o, s, &mut history)
                             }
                         },
+                    };
+                    // Kunci yang kurang untuk tool ini: tawarkan, lalu ulangi panggilan sekali bila tersimpan.
+                    let (o, s) = match self.missing_key(c, &o) {
+                        Some((n, why)) if self.offer(n, &why) => self.call(c, &mut history),
+                        _ => (o, s),
                     };
                     if crate::web::is_search(c["function"]["name"].as_str().unwrap_or("")) {
                         self.searched = true;
@@ -1354,6 +1368,12 @@ impl Agent {
             self.send(Ev::ToolDone { ok: false, summary: "isi ini sudah gagal diverifikasi".into() });
             return (Output::err(e), Step::Continue);
         }
+        if let Some(e) = self.bib_block(&p) {
+            self.send(Ev::Tool { title: p.title.clone(), detail: vec![] });
+            self.send(Ev::ToolDone { ok: false, summary: "ditolak: entri .bib bukan dari registry".into() });
+            self.stat.bib_block += 1;
+            return (Output::err(e), Step::Continue);
+        }
         if let Some(e) = self.iface_block(&p) {
             self.send(Ev::Tool { title: p.title.clone(), detail: vec![] });
             self.send(Ev::ToolDone { ok: false, summary: "ditolak penjaga antarmuka".into() });
@@ -1553,6 +1573,19 @@ impl Agent {
                 rejected.push(format!("{rel}: {}", crate::iface::cjs_error(&c.path, b)));
                 continue;
             }
+            if crate::bib::on() && crate::bib::is_bib(&c.path) && c.known {
+                let bad = crate::bib::violations(c.before.as_deref().unwrap_or(""), c.after.as_deref().unwrap_or(""), &self.bib_ok);
+                let back = !bad.is_empty()
+                    && match &c.before {
+                        Some(b) => std::fs::write(&c.path, b).is_ok(),
+                        None => std::fs::remove_file(&c.path).is_ok(),
+                    };
+                if back {
+                    self.stat.bib_block += 1;
+                    rejected.push(crate::bib::rejection(&rel, &bad));
+                    continue;
+                }
+            }
             if script && diffs.len() < SCRIPT_DIFF {
                 diffs += &if c.known { script_diff(&rel, c.before.as_deref(), c.after.as_deref()) } else { format!("--- {rel} (too large to diff)\n") };
             }
@@ -1588,12 +1621,98 @@ impl Agent {
         }
         if !rejected.is_empty() {
             o.ok = false;
-            o.summary += &format!(" · {} dikembalikan (CommonJS)", rejected.len());
+            o.summary += &format!(" · {} dikembalikan", rejected.len());
             o.text += &format!("\n[llmy reverted these files]\n{}", rejected.join("\n"));
         }
         if !lost.is_empty() {
             self.send(Ev::Info(format!("Isi lama {} tidak tersimpan (terlalu besar); /undo tidak bisa mengembalikannya.", lost.join(", "))));
         }
+    }
+
+    /// Tawarkan menu pengisian (`setup::need`) bila pengguna ada di terminal. true = tersimpan dan berlaku sekarang:
+    /// kunci dibaca ulang, dan skema tool dibangun ulang bila berubah (tool baru seperti `telegram`, `scopus`).
+    pub(crate) fn offer(&mut self, n: crate::setup::Need, why: &str) -> bool {
+        if !self.interactive || self.sub || self.offered.contains(&n) || n.muted() {
+            return false;
+        }
+        self.offered.insert(n);
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.send(Ev::Need { need: n, why: why.into(), reply });
+        let saved = loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(v) => break v,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !self.cancel.is_set() => {}
+                Err(_) => break false,
+            }
+        };
+        if saved {
+            crate::web::reload_secrets();
+            let t = tools::schema();
+            if t != self.tools {
+                self.tools = t;
+                // Riwayat Claude terikat pada daftar tool: thinking lama dibuang (aturan riwayat).
+                strip_thinking(&mut self.msgs);
+            }
+        }
+        saved
+    }
+
+    /// Kebutuhan yang terbaca dari permintaan pengguna, sebelum model mulai: Telegram, Scopus, WoS, pencarian web.
+    fn offer_at_start(&mut self, user: &str) {
+        use crate::setup::Need;
+        if !self.interactive {
+            return;
+        }
+        static RE: std::sync::OnceLock<[regex_lite::Regex; 4]> = std::sync::OnceLock::new();
+        let [tg, sc, wos, web] = RE.get_or_init(|| [
+            regex_lite::Regex::new(r"(?i)\btele(gram)?\b").unwrap(),
+            regex_lite::Regex::new(r"(?i)\bscopus\b").unwrap(),
+            regex_lite::Regex::new(r"(?i)\bweb of science\b|\bwos\b").unwrap(),
+            regex_lite::Regex::new(r"(?i)\b(cari(kan)?|telusuri|googling|browsing|search)\b.{0,30}\b(internet|web|online|google)\b|\b(internet|web) search\b").unwrap(),
+        ]);
+        let none = |k: &str| crate::web::secret(k).is_none();
+        if tg.is_match(user) && crate::tele::configured().is_none() {
+            self.offer(Need::Telegram, "permintaan menyebut Telegram, bot belum dipasang");
+        }
+        if sc.is_match(user) && none("SCOPUS_API_KEY") {
+            self.offer(Need::Key("SCOPUS_API_KEY"), "permintaan menyebut Scopus, kunci belum ada");
+        }
+        if wos.is_match(user) && none("WOS_API_KEY") {
+            self.offer(Need::Key("WOS_API_KEY"), "permintaan menyebut Web of Science, kunci belum ada");
+        }
+        if crate::web::search_tool().is_none() && (web.is_match(user) || crate::dasar::current(user)) {
+            self.offer(Need::Searxng, "permintaan butuh pencarian web");
+        }
+    }
+
+    /// Hasil tool yang gagal atau terbatas karena kunci belum ada: OpenAlex kehabisan kuota tanpa kunci, Scopus tanpa kunci.
+    fn missing_key(&self, c: &Value, o: &Output) -> Option<(crate::setup::Need, String)> {
+        use crate::setup::Need;
+        let name = c["function"]["name"].as_str()?;
+        if !matches!(name, "openalex" | "bibtex") {
+            return None;
+        }
+        if o.text.contains("OPENALEX_API_KEY") && crate::web::secret("OPENALEX_API_KEY").is_none() {
+            return Some((Need::Key("OPENALEX_API_KEY"), "kuota OpenAlex tanpa kunci habis (kunci gratis)".into()));
+        }
+        if o.text.contains(crate::web::SCOPUS_NO_KEY) {
+            return Some((Need::Key("SCOPUS_API_KEY"), "rujukan Scopus (EID) butuh kunci".into()));
+        }
+        None
+    }
+
+    /// Penjaga `.bib` sebelum menulis: entri baru atau yang diubah harus berasal dari registry (`bib.rs`).
+    fn bib_block(&self, p: &Prepared) -> Option<String> {
+        let Action::Write { path, old, new, .. } = &p.action else { return None };
+        if !crate::bib::on() || p.memory || !crate::bib::is_bib(path) {
+            return None;
+        }
+        let bad = crate::bib::violations(old.as_deref().unwrap_or(""), new, &self.bib_ok);
+        if bad.is_empty() {
+            return None;
+        }
+        let rel = path.strip_prefix(&self.cwd).unwrap_or(path).display().to_string().replace('\\', "/");
+        Some(crate::bib::rejection(&rel, &bad))
     }
 
     /// Penolakan penjaga antarmuka sebelum menulis: `write` utuh atas file yang ada tetapi belum dibaca, atau
@@ -1830,7 +1949,13 @@ impl Agent {
         };
         self.send(Ev::Tool { title: "cari rujukan".into(), detail: vec![('·', 0, format!("OpenAlex: {q}"))] });
         // Kuota OpenAlex tanpa kunci habis (E16: 60 dari 74 pencarian) -> Crossref.
-        let (found, from) = match crate::web::openalex_refs(&q, 15, &self.cancel) {
+        let mut r = crate::web::openalex_refs(&q, 15, &self.cancel);
+        if matches!(&r, Err(e) if e.starts_with("HTTP 429")) && crate::web::secret("OPENALEX_API_KEY").is_none()
+            && self.offer(crate::setup::Need::Key("OPENALEX_API_KEY"), "kuota OpenAlex tanpa kunci habis (kunci gratis)")
+        {
+            r = crate::web::openalex_refs(&q, 15, &self.cancel);
+        }
+        let (found, from) = match r {
             Err(e) if e.starts_with("HTTP 429") => (crate::web::crossref_refs(&q, 15, None, None, &self.cancel), "Crossref"),
             r => (r, "OpenAlex"),
         };
@@ -1864,7 +1989,7 @@ impl Agent {
         if raw.is_empty() || path.is_empty() {
             return (o, s);
         }
-        let notes: Vec<&str> = o.text.lines().filter(|l| l.starts_with("DOI ") || l.starts_with("Gagal ")).collect();
+        let notes: Vec<&str> = o.text.lines().filter(|l| ["DOI ", "Gagal", "OpenAlex ", "Scopus "].iter().any(|p| l.starts_with(p))).collect();
         let notes = if notes.is_empty() { String::new() } else { format!("\n{}", notes.join("\n")) };
         let existing = std::fs::read_to_string(self.cwd.join(&path)).unwrap_or_default();
         let old = crate::sumber::bib_entries(&existing);
@@ -1873,14 +1998,23 @@ impl Agent {
         for e in raw {
             let title = crate::sumber::bib_field(&e.text, "title").unwrap_or_default();
             let doi = e.doi.clone().unwrap_or_default();
-            if let Some(k) = old.iter().find(|x| x.doi.is_some() && x.doi == e.doi) {
-                lines.push(format!("- {}: {title} ({doi}), already in {path}", k.key));
+            // Tanpa DOI (OpenAlex), karya dikenali dari alamat rekamannya.
+            let url = crate::sumber::bib_field(&e.text, "url").unwrap_or_default();
+            let id = if doi.is_empty() { url.clone() } else { doi.clone() };
+            let same = |x: &crate::sumber::BibEntry| match &e.doi {
+                Some(_) => x.doi == e.doi,
+                None => !url.is_empty() && crate::sumber::bib_field(&x.text, "url").as_deref() == Some(url.as_str()),
+            };
+            if let Some(k) = old.iter().find(|x| same(x)) {
+                lines.push(format!("- {}: {title} ({id}), already in {path}", k.key));
                 continue;
             }
             let key = crate::sumber::bib_key(&e.text, &keys);
             keys.insert(key.clone());
-            add.push(crate::sumber::pretty_bib(&e.text, &key).unwrap_or(e.text));
-            lines.push(format!("- {key}: {title} ({doi})"));
+            let entry = crate::sumber::pretty_bib(&e.text, &key).unwrap_or(e.text);
+            self.bib_ok.extend(crate::bib::parse(&entry));
+            add.push(entry);
+            lines.push(format!("- {key}: {title} ({id})"));
         }
         if add.is_empty() {
             let text = format!("Nothing new to add; these entries are already in {path}:\n{}{notes}", lines.join("\n"));
@@ -1900,7 +2034,7 @@ impl Agent {
         }
         let (w, s2) = self.call(&json!({"function": {"name": "write", "arguments": args}}), history);
         let text = if w.ok {
-            format!("llmy wrote {} official BibTeX entries (from Crossref/DataCite) to {path}. Cite them with these keys:\n{}{notes}", add.len(), lines.join("\n"))
+            format!("llmy wrote {} BibTeX entries from the registries (Crossref/DataCite/OpenAlex/Scopus) to {path}. Cite them with these keys:\n{}{notes}", add.len(), lines.join("\n"))
         } else {
             format!("The official entries were fetched, but writing {path} failed: {}{notes}", w.text)
         };

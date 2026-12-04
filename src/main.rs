@@ -1,6 +1,7 @@
 mod agent;
 mod anthropic;
 mod api;
+mod bib;
 mod bdi;
 mod cancel;
 mod dasar;
@@ -62,7 +63,9 @@ Pakai:
   llmy setup               menu: pasang provider gratis (Groq, Cerebras, OpenRouter (:free),
                            Cohere, NVIDIA NIM, Cloudflare Workers AI, Z.ai, Gemini, Kilo; juga
                            DeepSeek berbayar) dan kunci tool internet. Di dalam llmy: /setup.
-                           Dibuka sendiri bila belum ada provider dan Ollama tidak jalan
+                           Dibuka sendiri bila belum ada provider dan Ollama tidak jalan. Kunci yang
+                           dibutuhkan permintaan (Scopus, WoS, OpenAlex, bot Telegram, SearXNG) ditawarkan
+                           saat itu juga, sekali per proses; pilihan Jangan tanya lagi disimpan
   llmy searxng [perintah]  SearXNG lokal untuk pencarian web tanpa kunci: install (uv, Python, dan
                            SearXNG tanpa admin), start, stop, status, remove
 
@@ -115,8 +118,9 @@ LINKUP_API_KEY, FIRECRAWL_API_KEY, SCOPUS_API_KEY, BRIGHTDATA_API_KEY + BRIGHTDA
 tersimpan lewat `llmy setup`; wos dengan WOS_API_KEY. GITHUB_TOKEN opsional untuk github; OPENALEX_API_KEY opsional (gratis) untuk openalex.
 Gerbang sumber: DOI di jawaban akhir diperiksa ke Crossref/DataCite (dan Scopus/WoS bila disebut) tanpa
 memanggil model; yang gagal dikembalikan sekali lalu ditandai. LLMY_SUMBER=tandai hanya menandai, off mematikan;
-LLMY_SUMBER=ketat juga mencocokkan tahun dan penulis pertama, mewajibkan DOI di entri .bib baru, dan memberi
-tool bibtex (entri resmi Crossref/DataCite ditulis llmy). Bila permintaan meminta rujukan dan web diizinkan,
+LLMY_SUMBER=ketat juga mencocokkan tahun dan penulis pertama dan mewajibkan DOI di entri .bib baru.
+File .bib hanya menerima entri yang diambil llmy dari registry lewat tool bibtex (DOI: Crossref/DataCite; id OpenAlex;
+EID Scopus); entri ketikan model ditolak atau dikembalikan. LLMY_BIB=off mematikan. Bila permintaan meminta rujukan dan web diizinkan,
 llmy mencari ke OpenAlex (atau Crossref) dulu dan memberikan rekamannya ke model sebelum menulis; LLMY_PRACARI=off mematikan.
 Permintaan berita/hal terkini: tahun lampau dibuang dari kueri pencarian, hasil pencarian umum yang tipis dilengkapi Google
 News, dan butir jawaban yang tidak ada di hasil tool dikembalikan sekali lalu ditandai. LLMY_DASAR=tandai|off.

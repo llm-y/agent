@@ -30,11 +30,21 @@ pub const KEYS: [(&str, &str); 8] = [
     ("wos", "WOS_API_KEY"),
 ];
 
-/// Kunci tool internet: env dulu, lalu yang disimpan `llmy setup` di api.json. Dibaca sekali per
-/// proses, sama seperti skema tool: kunci yang ditambah di tengah sesi berlaku saat llmy dijalankan lagi.
+/// Kunci tool internet: env dulu, lalu yang disimpan `llmy setup` di api.json. api.json dibaca sekali, dan dibaca
+/// ulang lewat `reload_secrets` sesudah pengguna mengisi kunci di tengah giliran (`Agent::offer`).
 pub fn secret(k: &str) -> Option<String> {
-    static SAVED: OnceLock<std::collections::BTreeMap<String, String>> = OnceLock::new();
-    env(k).or_else(|| SAVED.get_or_init(|| crate::api::Config::load().web).get(k).cloned())
+    env(k).or_else(|| {
+        let mut g = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        g.get_or_insert_with(|| crate::api::Config::load().web).get(k).cloned()
+    })
+}
+
+static SAVED: std::sync::Mutex<Option<std::collections::BTreeMap<String, String>>> = std::sync::Mutex::new(None);
+
+/// Baca ulang kunci dari api.json; anggaran OpenAlex yang tadi habis dicoba lagi (kunci baru punya kuota sendiri).
+pub fn reload_secrets() {
+    *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    OA_SPENT.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Tool pencarian web umum yang aktif (SearXNG atau layanan berkunci).
@@ -135,10 +145,10 @@ pub fn schema() -> Vec<Value> {
              json!({"query": s("Search words"), "id": i("Question id"), "site": s("Default stackoverflow; or superuser, askubuntu, unix, ..."),
                     "find": s("Return only passages about this")}), &[]),
     ];
-    if crate::sumber::Mode::from_env() == crate::sumber::Mode::Strict {
-        v.push(tool("bibtex", "Add references to a .bib file: llmy fetches the official BibTeX entries for these DOIs from Crossref/DataCite and writes them. Returns the citation keys. Never type BibTeX entries yourself.",
-            json!({"dois": {"type": "array", "items": {"type": "string"}, "description": "DOIs of the works to add"}, "path": s("The .bib file, e.g. references.bib")}), &["dois", "path"]));
-    }
+    // Selalu ada: file .bib hanya menerima entri yang diambil llmy sendiri (`bib.rs`), jadi model butuh jalan ini.
+    let ids = |d: &str| json!({"type": "array", "items": {"type": "string"}, "description": d});
+    v.push(tool("bibtex", "Add references to a .bib file: llmy fetches the official entries from the registries and writes them; you cannot type BibTeX entries yourself. Give DOIs (Crossref/DataCite), OpenAlex ids (W..., for works without a DOI), or Scopus EIDs. Returns the citation keys.",
+        json!({"dois": ids("DOIs of the works to add"), "openalex": ids("OpenAlex work ids, e.g. W2741809807"), "scopus": ids("Scopus EIDs, e.g. 2-s2.0-85097"), "path": s("The .bib file, e.g. references.bib")}), &["path"]));
     let has = |t: &str| key_for(t).and_then(secret).is_some();
     if has("tavily") {
         v.push(tool("tavily", "Web search for current information. Returns a short answer and sources with excerpts.",
@@ -273,31 +283,35 @@ fn prepare_inner(name: &str, a: &Value) -> Result<Call, String> {
             (format!("doi {d}"), json!({"doi": d}))
         }
         "bibtex" => {
-            if crate::sumber::Mode::from_env() != crate::sumber::Mode::Strict {
-                return Err("tool bibtex hanya ada dengan LLMY_SUMBER=ketat".into());
-            }
             let path = need(a, "path")?;
             if !path.to_lowercase().ends_with(".bib") {
                 return Err("`path` harus file .bib".into());
             }
-            // Model kecil mengirim daftar sebagai string ("10.1/a, 10.2/b") atau satu DOI.
-            let raw: Vec<String> = match &a["dois"] {
-                Value::Array(x) => x.iter().map(j).collect(),
-                Value::String(t) => t.split([',', ' ', '\n', ';']).filter(|x| x.contains("10.")).map(str::to_string).collect(),
-                _ => return Err("argumen `dois` wajib diisi: daftar DOI".into()),
+            // Model kecil mengirim daftar sebagai string ("10.1/a, 10.2/b") atau satu id.
+            let list = |k: &str| -> Result<Vec<String>, String> {
+                match &a[k] {
+                    Value::Array(x) => Ok(x.iter().map(j).map(|d| d.trim().to_string()).filter(|d| !d.is_empty()).collect()),
+                    Value::String(t) => Ok(t.split([',', ' ', '\n', ';']).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect()),
+                    Value::Null => Ok(vec![]),
+                    _ => Err(format!("argumen `{k}` harus daftar")),
+                }
             };
             let mut dois: Vec<String> = vec![];
-            for d in raw.iter().map(|d| d.trim()).filter(|d| !d.is_empty()) {
+            for d in list("dois")?.iter().filter(|d| d.contains("10.")) {
                 let d = clean_doi(d)?;
                 if !dois.contains(&d) {
                     dois.push(d);
                 }
             }
-            if dois.is_empty() || dois.len() > 30 {
-                return Err("`dois` harus berisi 1 sampai 30 DOI".into());
+            let (mut works, mut eids) = (list("openalex")?, list("scopus")?);
+            works.dedup();
+            eids.dedup();
+            let n = dois.len() + works.len() + eids.len();
+            if n == 0 || n > 30 {
+                return Err("isi 1 sampai 30 karya: `dois`, `openalex` (W...), atau `scopus` (EID)".into());
             }
-            lines.extend(dois.iter().cloned());
-            (format!("bibtex {} DOI -> {path}", dois.len()), json!({"dois": dois, "path": path}))
+            lines.extend(dois.iter().chain(&works).chain(&eids).cloned());
+            (format!("bibtex {n} karya -> {path}"), json!({"dois": dois, "openalex": works, "scopus": eids, "path": path}))
         }
         "datacite" => match (str_of(a, "doi"), str_of(a, "query")) {
             (Some(d), _) => {
@@ -1636,29 +1650,61 @@ fn strip_tags(s: &str) -> String {
 /// BibTeX resmi untuk DOI: Crossref (`/transform/application/x-bibtex`), lalu DataCite (`Accept: application/x-bibtex`).
 /// Entri mentah (kunci dirapikan oleh agent saat menulis file); DOI yang tidak terdaftar dicatat dengan kalimat
 /// `sumber::UNREGISTERED`, supaya tidak dihitung bersumber.
-fn bibtex(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
+/// Entri BibTeX resmi sebuah DOI: Crossref (`transform`), lalu DataCite. Ok(None) = tidak terdaftar di keduanya.
+fn doi_bib(d: &str, cancel: &Cancel) -> Result<Option<String>, String> {
     let (cr, dc, _) = registries();
-    let dois: Vec<String> = a["dois"].as_array().map(|x| x.iter().map(j).collect()).unwrap_or_default();
-    let (mut out, mut notes, mut ok, mut failed) = (String::new(), String::new(), 0, 0);
-    for d in &dois {
-        let r = match get_text(&format!("{cr}/{}/transform/application/x-bibtex", doi_path(d)), &[], cancel) {
+    let r = match get_text(&format!("{cr}/{}/transform/application/x-bibtex", doi_path(d)), &[], cancel) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.starts_with("HTTP 404") => match get_text(&format!("{dc}/{}", doi_path(d)), &[("Accept", "application/x-bibtex".into())], cancel) {
             Ok(t) => Ok(Some(t)),
-            Err(e) if e.starts_with("HTTP 404") => match get_text(&format!("{dc}/{}", doi_path(d)), &[("Accept", "application/x-bibtex".into())], cancel) {
-                Ok(t) => Ok(Some(t)),
-                Err(e) if e.starts_with("HTTP 404") => Ok(None),
-                Err(e) => Err(e),
-            },
+            Err(e) if e.starts_with("HTTP 404") => Ok(None),
             Err(e) => Err(e),
-        };
-        match r {
-            Ok(Some(t)) if t.trim_start().starts_with('@') => {
-                out += t.trim();
-                out += "\n\n";
+        },
+        Err(e) => Err(e),
+    };
+    match r? {
+        Some(t) if t.trim_start().starts_with('@') => Ok(Some(t.trim().to_string())),
+        Some(_) => Err("balasan registry bukan BibTeX".into()),
+        None => Ok(None),
+    }
+}
+
+/// Id OpenAlex dari `W123`, `https://openalex.org/W123`, atau `openalex.org/works/W123`.
+fn openalex_id(s: &str) -> Option<String> {
+    let id = s.trim().trim_end_matches('/').rsplit('/').next()?.to_uppercase();
+    (id.len() > 1 && id.starts_with('W') && id[1..].chars().all(|c| c.is_ascii_digit())).then_some(id)
+}
+
+/// Entri untuk satu karya ber-DOI dari OpenAlex/Scopus: entri resmi Crossref/DataCite bila ada, selain itu `own`
+/// (dibuat llmy dari rekaman registry itu).
+fn prefer_doi(doi: &str, own: Option<String>, cancel: &Cancel) -> Option<String> {
+    let doi = crate::bib::bare_doi(doi);
+    if !doi.is_empty() && let Ok(Some(t)) = doi_bib(&doi, cancel) {
+        return Some(t);
+    }
+    own
+}
+
+/// Pesan bila kunci Scopus belum ada; `Agent` mengenalinya untuk menawarkan pengisian kunci.
+pub const SCOPUS_NO_KEY: &str = "SCOPUS_API_KEY belum diisi";
+
+fn bibtex(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
+    let list = |k: &str| -> Vec<String> { a[k].as_array().map(|x| x.iter().map(j).filter(|s| !s.trim().is_empty()).collect()).unwrap_or_default() };
+    let (dois, works, eids) = (list("dois"), list("openalex"), list("scopus"));
+    let total = dois.len() + works.len() + eids.len();
+    if total == 0 {
+        return Err("give dois, openalex ids, or scopus EIDs of the works to add".into());
+    }
+    let (mut out, mut notes, mut ok, mut failed) = (String::new(), String::new(), 0, 0);
+    let add = |t: String, out: &mut String| {
+        *out += &t;
+        *out += "\n\n";
+    };
+    for d in &dois {
+        match doi_bib(d, cancel) {
+            Ok(Some(t)) => {
+                add(t, &mut out);
                 ok += 1;
-            }
-            Ok(Some(_)) => {
-                failed += 1;
-                notes += &format!("Gagal mengambil BibTeX {d}: balasan registry bukan BibTeX.\n");
             }
             Ok(None) => notes += &format!("DOI {d} {}: kemungkinan besar karangan; tidak ditambahkan.\n", crate::sumber::UNREGISTERED),
             Err(e) => {
@@ -1667,10 +1713,68 @@ fn bibtex(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
             }
         }
     }
-    if ok == 0 && failed == dois.len() {
+    let (_, _, oa) = registries();
+    for w in &works {
+        let Some(id) = openalex_id(w) else {
+            failed += 1;
+            notes += &format!("Gagal: {w} bukan id OpenAlex (W diikuti angka).\n");
+            continue;
+        };
+        match openalex_get(&format!("{oa}/{id}"), cancel) {
+            Ok(v) => match prefer_doi(&j(&v["doi"]), crate::bib::from_openalex(&v), cancel) {
+                Some(t) => {
+                    add(t, &mut out);
+                    ok += 1;
+                }
+                None => {
+                    failed += 1;
+                    notes += &format!("Gagal: rekaman OpenAlex {id} tanpa judul.\n");
+                }
+            },
+            Err(e) if e.starts_with("HTTP 404") => notes += &format!("OpenAlex {id} tidak ada; tidak ditambahkan.\n"),
+            Err(e) => {
+                failed += 1;
+                let hint = if e.starts_with("HTTP 429") && secret("OPENALEX_API_KEY").is_none() { OA_KEY_HINT.trim() } else { "" };
+                notes += &format!("Gagal mengambil OpenAlex {id}: {} {hint}\n", e.chars().take(120).collect::<String>());
+            }
+        }
+    }
+    if !eids.is_empty() {
+        match key("scopus") {
+            Err(_) => {
+                failed += eids.len();
+                notes += &format!("Gagal: {SCOPUS_NO_KEY}; Scopus EID tidak bisa diambil. Pakai DOI-nya bila ada.\n");
+            }
+            Ok(k) => {
+                let h = [("X-ELS-APIKey", k), ("Accept", "application/json".into())];
+                for e in &eids {
+                    let url = format!("{}?query={}&count=1", index_base("scopus"), enc(&format!("EID({})", e.trim())));
+                    let rec = get_json(&url, &h, cancel).map(|v| v["search-results"]["entry"][0].clone());
+                    match rec {
+                        Ok(r) if r["error"].is_null() && !r.is_null() => match prefer_doi(&j(&r["prism:doi"]), crate::bib::from_scopus(&r), cancel) {
+                            Some(t) => {
+                                add(t, &mut out);
+                                ok += 1;
+                            }
+                            None => {
+                                failed += 1;
+                                notes += &format!("Gagal: rekaman Scopus {e} tanpa judul.\n");
+                            }
+                        },
+                        Ok(_) => notes += &format!("Scopus EID {e} tidak ada; tidak ditambahkan.\n"),
+                        Err(x) => {
+                            failed += 1;
+                            notes += &format!("Gagal mengambil Scopus {e}: {}\n", x.chars().take(120).collect::<String>());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ok == 0 && failed == total {
         return Err(notes.trim_end().to_string());
     }
-    Ok(done(out + &notes, format!("{ok}/{} entri", dois.len()), max))
+    Ok(done(out + &notes, format!("{ok}/{total} entri"), max))
 }
 
 fn spider(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
@@ -1828,8 +1932,8 @@ fn scopus(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
     let items: Vec<Value> = r["entry"].as_array().cloned().unwrap_or_default().into_iter().filter(|e| e["error"].is_null()).collect();
     let mut out = format!("{} hasil total\n", j(&r["opensearch:totalResults"]));
     for e in &items {
-        out += &format!("\n- {}\n  {} · {} ({})\n  DOI: {} · sitasi: {}\n", j(&e["dc:title"]), j(&e["dc:creator"]), j(&e["prism:publicationName"]),
-            j(&e["prism:coverDate"]), j(&e["prism:doi"]), j(&e["citedby-count"]));
+        out += &format!("\n- {}\n  {} · {} ({})\n  DOI: {} · sitasi: {} · EID: {}\n", j(&e["dc:title"]), j(&e["dc:creator"]), j(&e["prism:publicationName"]),
+            j(&e["prism:coverDate"]), j(&e["prism:doi"]), j(&e["citedby-count"]), j(&e["eid"]));
     }
     Ok(done(out, format!("{} hasil", items.len()), max))
 }
