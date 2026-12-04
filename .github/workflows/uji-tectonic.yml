@@ -1,0 +1,63 @@
+# Uji manual pemasang Tectonic milik llmy (`llmy tectonic`, juga tawaran saat naskah .tex perlu diperiksa) di Windows, Linux,
+# dan macOS: binary resmi diunduh sesuai OS (.tar.gz, Windows .zip), dibuka dengan tar, lalu naskah kecil dengan BibTeX
+# dikompilasi lewat binary di PATH llmy, dan kutipan tanpa entri harus muncul di .log/.blg. Tidak memicu rilis.
+name: uji-tectonic
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Daftar runner (JSON)
+        default: '["windows-latest", "ubuntu-latest", "macos-latest"]'
+
+permissions:
+  contents: read
+
+jobs:
+  llmy:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Bangun llmy
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo build --locked --release
+          if [ "$RUNNER_OS" = Windows ]; then B="$PWD/target/release/llmy.exe"; else B="$PWD/target/release/llmy"; fi
+          echo "B=$B" >> "$GITHUB_ENV"
+          T=$(cd "$RUNNER_TEMP" && (pwd -W 2>/dev/null || pwd))
+          echo "XDG_STATE_HOME=$T/state" >> "$GITHUB_ENV"
+
+      - name: llmy tectonic install
+        run: |
+          "$B" tectonic install
+          "$B" tectonic status | tee status.txt
+          grep -q "Tectonic milik llmy" status.txt
+          grep -q "0.17.0" status.txt
+
+      - name: Kompilasi naskah dengan BibTeX
+        run: |
+          mkdir -p doc out && cd doc
+          printf '%s\n' '\documentclass{article}' '\usepackage{natbib}' '\begin{document}' \
+            'Hemat energi \citep{Schwartz2020} dan \citep{doe2021fake}.' '\bibliographystyle{plainnat}' '\bibliography{pustaka}' '\end{document}' > main.tex
+          printf '%s\n' '@article{Schwartz2020, title = {Green AI}, author = {Schwartz, Roy}, journal = {Communications of the ACM}, year = {2020}}' > pustaka.bib
+          if [ "$RUNNER_OS" = Windows ]; then X=tectonic.exe; else X=tectonic; fi
+          TECT="$XDG_STATE_HOME/llmy/tectonic/bin/$X"
+          "$TECT" --untrusted --keep-logs --chatter minimal --outdir ../out main.tex
+          ls ../out
+          test -f ../out/main.pdf
+          grep -hE "Citation .*doe2021fake.* undefined|find a database entry for \"doe2021fake\"" ../out/main.log ../out/main.blg
+
+      - name: llmy tectonic remove
+        run: |
+          "$B" tectonic remove
+          test ! -e "$XDG_STATE_HOME/llmy/tectonic"
