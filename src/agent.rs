@@ -82,6 +82,8 @@ pub enum Cmd {
     Searxng,
     /// `/review [auto|model,...|off]`: None = tampilkan.
     Review(Option<String>),
+    /// `/exit`: perbarui memori proyek dari sesi ini (`memory::apply_exit`), lalu UI keluar.
+    Exit,
 }
 
 pub struct Agent {
@@ -122,6 +124,8 @@ pub struct Agent {
     /// Model sub-agent (`--sub`); None = model utama.
     pub subagent: Option<Provider>,
     /// Peninjau (`review.rs`), dicoba berurutan; `review_spec` seperti yang diminta pengguna ("auto", "groq/x,...").
+    /// Giliran pengguna yang dikerjakan di proses ini (bukan dari `-c`): syarat pembaruan memori saat keluar.
+    worked: u32,
     pub reviewers: Vec<Provider>,
     pub review_spec: String,
     /// Isi asli file yang diubah di giliran ini, dan giliran-giliran sebelumnya untuk `/undo`.
@@ -298,7 +302,7 @@ impl Agent {
             used: 0, counted: 0, ratio: 3.0, session: None,
             checks: vec![], verify_ok: false, vmem: verify::Memory::default(),
             flow: Flow::Loop, planner: None, fallback: vec![], snap: None, sub: false,
-            subagent: None, reviewers: vec![], review_spec: String::new(), turn_log: BTreeMap::new(), undo: vec![], note: None, tree: None, gates: vec![], gate_ok: None,
+            subagent: None, worked: 0, reviewers: vec![], review_spec: String::new(), turn_log: BTreeMap::new(), undo: vec![], note: None, tree: None, gates: vec![], gate_ok: None,
             touched: Default::default(), stat: Default::default(), readonly: false,
             gate_mode: match crate::provider::env("LLMY_GATE").as_deref() {
                 Some("off") => GateMode::Off,
@@ -467,6 +471,7 @@ impl Agent {
                 Cmd::Lapor(note) => self.report(note, true),
                 Cmd::Searxng => self.install_searxng(),
                 Cmd::Review(r) => self.set_review(r),
+                Cmd::Exit => self.exit_memory(),
                 Cmd::Flow(f) => self.set_flow(f),
                 Cmd::Clear => {
                     self.msgs.truncate(1);
@@ -782,6 +787,9 @@ impl Agent {
 
     /// Satu giliran: model -> tool -> model sampai model berhenti memanggil tool.
     pub(crate) fn run(&mut self, text: String) -> End {
+        if !self.sub {
+            self.worked += 1;
+        }
         let wish = if self.sub { None } else { memory::wish(user_part(&text)) };
         self.push(json!({"role":"user","content":text}));
         if !self.sub && let Some(r) = &mut self.repo {
@@ -1781,6 +1789,68 @@ impl Agent {
             return Some((Need::Key("SCOPUS_API_KEY"), "rujukan Scopus (EID) butuh kunci".into()));
         }
         None
+    }
+
+    /// `/exit`: satu panggilan pendek tanpa tool mengusulkan operasi memori (ADD/REPLACE/DROP, maks. 5) dan satu baris
+    /// sesi; kode yang menulis: fakta pendek, berdasar percakapan, tanpa kunci, yang mirip menggantikan, sesi 5 baris.
+    fn exit_memory(&mut self) {
+        if self.worked == 0 || self.sub || crate::provider::env("LLMY_MEMORY_EXIT").as_deref() == Some("off") {
+            return;
+        }
+        let Ok(path) = memory::target(&self.cwd, memory::Scope::Project) else { return };
+        let src = std::fs::read_to_string(&path).unwrap_or_default();
+        let clip = |t: &str, n: usize| -> String { let t = t.split_whitespace().collect::<Vec<_>>().join(" "); t.chars().take(n).collect() };
+        let users: Vec<String> = self.msgs.iter()
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .filter(|t| !t.starts_with("[llmy") && !t.starts_with("Source check by llmy"))
+            .map(|t| clip(user_part(t), 400))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let users = &users[users.len().saturating_sub(20)..];
+        let answers: Vec<String> = self.msgs.iter()
+            .filter(|m| m["role"] == "assistant")
+            .filter_map(|m| m["content"].as_str())
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| clip(t, 400))
+            .collect();
+        let answers = &answers[answers.len().saturating_sub(3)..];
+        let files: Vec<String> = self.touched.iter().take(30)
+            .map(|p| p.strip_prefix(&self.cwd).unwrap_or(p).display().to_string().replace('\\', "/")).collect();
+        let mem = memory::items(&src);
+        let numbered: Vec<String> = mem.iter().enumerate().map(|(i, f)| format!("{}. {f}", i + 1)).collect();
+        let ask = format!(
+            "## Current memory (numbered)\n{}\n\n## This session: the user's messages\n{}\n\n## Files changed this session\n{}\n\n## Last answers\n{}",
+            if numbered.is_empty() { "(empty)".into() } else { numbered.join("\n") },
+            users.iter().map(|u| format!("- {u}")).collect::<Vec<_>>().join("\n"),
+            if files.is_empty() { "(none)".into() } else { files.join(", ") },
+            answers.iter().map(|a| format!("- {a}")).collect::<Vec<_>>().join("\n"),
+        );
+        let session_text = format!("{}\n{}\n{}", users.join("\n"), files.join("\n"), answers.join("\n")).to_lowercase();
+        let rel = path.strip_prefix(&self.cwd).unwrap_or(&path).display().to_string();
+        self.send(Ev::Tool { title: format!("perbarui memori ({rel}) · Esc lewati"), detail: vec![] });
+        let mut p = self.subagent.clone().unwrap_or_else(|| self.provider.clone());
+        (p.think, p.temperature) = (false, Some(0.1));
+        p.set_tools(crate::detect::Tools::Native);
+        let msgs = vec![json!({"role":"system","content":memory::EXIT_SYS}), json!({"role":"user","content":ask})];
+        let r = match p.chat(&msgs, &Value::Null, Mode::Summary, &self.cancel, &mut |_| {}) {
+            Ok(r) => r,
+            Err(e) => {
+                let why = if self.cancel.is_set() { "dilewati".to_string() } else { format!("gagal: {}", e.chars().take(120).collect::<String>()) };
+                return self.send(Ev::ToolDone { ok: false, summary: why });
+            }
+        };
+        let (ops, line) = memory::parse_ops(&r.content);
+        let (out, notes) = memory::apply_exit(&src, &ops, line.as_deref(), &crate::dasar::today().0, &session_text);
+        if out == src {
+            return self.send(Ev::ToolDone { ok: true, summary: "tidak ada yang baru".into() });
+        }
+        if let Err(e) = std::fs::write(&path, &out) {
+            return self.send(Ev::ToolDone { ok: false, summary: format!("gagal menulis: {e}") });
+        }
+        let n = notes.iter().filter(|x| !x.starts_with("sesi:")).count();
+        self.send(Ev::ToolDone { ok: true, summary: format!("{n} fakta diperbarui{}", if line.is_some() { ", sesi dicatat" } else { "" }) });
+        self.send(Ev::Info(notes.join("\n")));
     }
 
     /// Peninjau: Some(umpan balik) bila model lain menemukan masalah pada jawaban akhir giliran ini.

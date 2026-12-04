@@ -313,6 +313,8 @@ struct Ui {
     tele: Option<Tele>,
     /// Agent menunggu menu `setup::need` (kunci/bot/SearXNG yang dibutuhkan permintaan ini).
     need: Option<(crate::setup::Need, String, std::sync::mpsc::Sender<bool>)>,
+    /// `/exit` sedang memperbarui memori; keluar saat agent selesai.
+    exiting: bool,
 }
 
 /// Tombol untuk menu (`/setup`, `/model`) dari antrean event UI; event agent yang datang ditahan di `later`.
@@ -406,7 +408,7 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
         partial: String::new(), in_text: false, in_code: false, answer: String::new(), last_answer: String::new(),
         thought: 0, tool: None, status: (0, 1, String::new(), false),
         cwd, cancel: cancel.clone(), cmd, auto, quit: false, setup: false, task: String::new(),
-        title: title_on().then(String::new), model_menu: false, base: String::new(), tele, need: None,
+        title: title_on().then(String::new), model_menu: false, base: String::new(), tele, need: None, exiting: false,
     };
     if ui.title.is_some() && !cfg!(windows) {
         // Simpan judul asli (XTWINOPS push) agar bisa dipulihkan saat keluar.
@@ -944,6 +946,11 @@ impl Ui {
             }
             Ev::Need { need, why, reply } => self.need = Some((need, why, reply)),
             Ev::Tele(i) => self.tele_event(i),
+            Ev::Done if self.exiting => {
+                self.end_text();
+                self.busy = false;
+                self.quit = true;
+            }
             Ev::Done => {
                 self.end_text();
                 self.tele_done();
@@ -1015,7 +1022,12 @@ impl Ui {
             return self.start(Cmd::User(t));
         }
         match name {
-            "/exit" | "/quit" => self.quit = true,
+            // Memori proyek diperbarui dari sesi ini dulu (agent), lalu keluar saat `Done`. Sibuk: langsung keluar.
+            "/exit" | "/quit" if self.busy => self.quit = true,
+            "/exit" | "/quit" => {
+                self.exiting = true;
+                self.start(Cmd::Exit);
+            }
             "/clear" => self.start(Cmd::Clear),
             "/compact" => self.start(Cmd::Compact),
             "/undo" => self.start(Cmd::Undo),

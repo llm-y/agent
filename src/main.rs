@@ -132,6 +132,8 @@ News, dan butir jawaban yang tidak ada di hasil tool dikembalikan sekali lalu di
 Perintah bash/script tidak dibunuh oleh batas waktu: lewat batasnya (bawaan 120 dtk) perintah tetap jalan di latar sebagai
 job (render, build panjang) dan model menunggunya dengan tool job; llmy -p menunggu job selesai sebelum keluar, keluar dari
 llmy menghentikannya. LLMY_JOBS=off: dibunuh seperti dulu. Saat sibuk, Ctrl+C dua kali keluar.
+/exit memperbarui memori proyek (## Memory di AGENTS.md) dari sesi itu: paling banyak 5 fakta pendek yang berdasar percakapan,
+yang mirip menggantikan yang lama, dan satu baris di ## Sesi terakhir (5 baris). Esc melewati; LLMY_MEMORY_EXIT=off mematikan.
 edit berlaku hanya di dalam folder kerja. bash berjalan dengan hak akses Anda.";
 
 struct Opts {
