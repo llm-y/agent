@@ -1079,6 +1079,7 @@ impl Agent {
                     let (o, s) = if o.ok && c["function"]["name"] == "bibtex" { self.bib_write(c, o, s, &mut history) } else { (o, s) };
                     let o = self.bib_audit(c, o);
                     let o = self.latex_missing(c, o);
+                    let o = self.git_missing(c, o);
                     if o.ok {
                         self.turn_dois.extend(crate::sumber::sources(&o.text));
                     }
@@ -2027,6 +2028,26 @@ impl Agent {
         }
         self.send(Ev::Info(format!("Peninjau tidak menjawab ({}); jawaban tidak ditinjau.", errs.join(", "))));
         None
+    }
+
+    /// `git` dari `bash` tidak ada di komputer ini: tawarkan pemasangan (snapshot llmy tetap jalan lewat gitoxide).
+    fn git_missing(&mut self, c: &Value, mut o: Output) -> Output {
+        if c["function"]["name"] != "bash" || !o.text.ends_with("[exit 127]") {
+            return o;
+        }
+        let cmd = c["function"]["arguments"]["command"].as_str().unwrap_or("");
+        let uses_git = cmd.split(|ch: char| ch.is_whitespace() || ";&|()".contains(ch)).any(|w| w == "git");
+        if !uses_git || crate::git::cli_present() {
+            return o;
+        }
+        self.offer(crate::setup::Need::Git, "perintah git tidak ada di komputer ini");
+        o.text += if crate::git::cli_present() {
+            "\n[llmy: git is now installed. Run the command again.]"
+        } else {
+            "\n[llmy: git is not installed on this computer and the user did not install it now. Do not try to install it yourself; \
+             llmy keeps its own snapshots (undo) without git. Continue without git commands, or tell the user what they need.]"
+        };
+        o
     }
 
     /// `pdflatex`/`latexmk`/`xelatex` dari model tidak ada di komputer ini: tawarkan Tectonic dan arahkan model ke sana.

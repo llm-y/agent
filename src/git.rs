@@ -23,6 +23,18 @@ pub struct Repo {
     pub now: Option<(usize, usize)>,
     /// Folder state llmy (sesi, metrik) bila berada di dalam repo: tidak ikut snapshot.
     skip: Option<String>,
+    /// Mesin gitoxide (tanpa program `git`), bukan git CLI.
+    pub gix: bool,
+    cache: crate::gitx::Cache,
+}
+
+/// Mesin git: `LLMY_GIT_ENGINE=gix|cli`; bawaan git CLI bila terpasang, selain itu gitoxide di dalam llmy.
+pub fn use_gix() -> bool {
+    match std::env::var("LLMY_GIT_ENGINE").as_deref() {
+        Ok("gix") => true,
+        Ok("cli") => false,
+        _ => git(Path::new("."), &["--version"], &[]).is_err(),
+    }
 }
 
 fn git(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
@@ -51,12 +63,100 @@ pub fn missing() -> String {
     format!("llmy membutuhkan git: snapshot, undo, dan pemeriksaan perubahan memakai git. Pasang dengan: {how}")
 }
 
+/// Program `git` ada di PATH.
+pub fn cli_present() -> bool {
+    git(Path::new("."), &["--version"], &[]).is_ok()
+}
+
+/// Perintah pemasang git untuk OS ini (ditampilkan ke pengguna) dan apakah butuh root (Linux).
+pub fn install_plan() -> Option<(String, bool)> {
+    let has = |p: &str| crate::sys::which(p).is_some();
+    if cfg!(windows) {
+        return has("winget").then(|| ("winget install --id Git.Git -e --silent --accept-package-agreements --accept-source-agreements".into(), false));
+    }
+    if cfg!(target_os = "macos") {
+        return Some((if has("brew") { "brew install git" } else { "xcode-select --install" }.into(), false));
+    }
+    let pm = [
+        ("apt-get", "apt-get update -qq && apt-get install -y -qq git"),
+        ("dnf", "dnf install -y git"),
+        ("yum", "yum install -y git"),
+        ("pacman", "pacman -S --noconfirm git"),
+        ("zypper", "zypper install -y git"),
+        ("apk", "apk add git"),
+    ];
+    pm.iter().find(|(p, _)| has(p)).map(|(_, c)| (c.to_string(), true))
+}
+
+/// Linux: perlu password sudo (bukan root dan `sudo -n` ditolak).
+pub fn needs_password() -> bool {
+    if !cfg!(target_os = "linux") || crate::sys::is_root() {
+        return false;
+    }
+    !Command::new("sudo").args(["-n", "true"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .status().is_ok_and(|s| s.success())
+}
+
+/// Pasang git dengan manajer paket OS. `password`: untuk `sudo -S` (tidak disimpan, hanya lewat stdin).
+pub fn install(password: Option<&str>) -> Result<String, String> {
+    use std::io::Write;
+    let (cmd, root) = install_plan().ok_or("tidak ada manajer paket yang dikenal; pasang git dari https://git-scm.com")?;
+    let mut c = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", &cmd]);
+        c
+    } else if root && !crate::sys::is_root() {
+        let mut c = Command::new("sudo");
+        match password {
+            Some(_) => c.args(["-S", "-p", "", "sh", "-c", &cmd]),
+            None => c.args(["-n", "sh", "-c", &cmd]),
+        };
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", &cmd]);
+        c
+    };
+    let mut ch = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{cmd}: {e}"))?;
+    if let (Some(pw), Some(mut i)) = (password, ch.stdin.take()) {
+        let _ = writeln!(i, "{pw}");
+    }
+    let o = ch.wait_with_output().map_err(|e| e.to_string())?;
+    if cmd.starts_with("xcode-select") {
+        return Ok("jendela pemasangan Command Line Tools dari Apple dibuka; ikuti sampai selesai".into());
+    }
+    if !o.status.success() {
+        let err = String::from_utf8_lossy(&o.stderr);
+        let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+        return Err(format!("{cmd} gagal: {}", if last.is_empty() { o.status.to_string() } else { last }));
+    }
+    // Windows: PATH proses ini belum memuat git yang baru; jalur bawaannya ditambahkan.
+    if cfg!(windows)
+        && !cli_present()
+        && let Some(pf) = std::env::var_os("ProgramFiles")
+    {
+        {
+            let bin = PathBuf::from(pf).join("Git").join("cmd");
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut v: Vec<PathBuf> = std::env::split_paths(&path).collect();
+            v.push(bin);
+            if let Ok(p) = std::env::join_paths(v) {
+                // SAFETY: dipanggil dari thread UI saat menu pemasangan terbuka; thread lain tidak membaca env saat itu.
+                unsafe { std::env::set_var("PATH", p) };
+            }
+        }
+    }
+    git(Path::new("."), &["--version"], &[]).map_err(|_| format!("{cmd} selesai, tetapi git belum ada di PATH; buka terminal baru"))
+}
+
 /// Folder yang tidak boleh dijadikan repo otomatis.
 fn forbidden(cwd: &Path) -> bool {
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     cwd.parent().is_none() || crate::sys::home().is_some_and(|h| canon(&h) == canon(cwd))
 }
 
+// Dibuat sekali per proses: ukuran varian tidak penting.
+#[allow(clippy::large_enum_variant)]
 pub enum Open {
     Repo(Repo),
     /// Git ada tetapi folder ini `$HOME` atau `/`: llmy jalan tanpa fitur git.
@@ -65,6 +165,13 @@ pub enum Open {
 
 /// Pastikan `cwd` berada di repo git (init bila belum), lalu siapkan ref sesi. Err: git tidak terpasang.
 pub fn open(cwd: &Path, session: &str) -> Result<Open, String> {
+    open_with(cwd, session, use_gix())
+}
+
+pub fn open_with(cwd: &Path, session: &str, gix: bool) -> Result<Open, String> {
+    if gix {
+        return open_gix(cwd, session);
+    }
     git(cwd, &["--version"], &[]).map_err(|_| missing())?;
     // Akar repo diturunkan dari `cwd` (`--show-cdup` = "../../"), bukan dari `--show-toplevel`: di Windows `cwd`
     // hasil canonicalize berawalan `\\?\` sedangkan git menulis `C:/...`, dan path harus cocok satu sama lain.
@@ -100,10 +207,62 @@ pub fn open(cwd: &Path, session: &str) -> Result<Open, String> {
     let skip = crate::sys::state_dir().and_then(|s| std::fs::canonicalize(s).ok())
         .and_then(|s| s.strip_prefix(&root).ok().map(|p| p.to_string_lossy().replace('\\', "/")))
         .filter(|s| !s.is_empty());
-    let mut r = Repo { root, git_dir, reff, base: None, last: None, best: None, now: None, skip };
+    let mut r = Repo { root, git_dir, reff, base: None, last: None, best: None, now: None, skip, gix: false, cache: Default::default() };
     // Sesi yang dilanjutkan: snapshot pertama tetap isi asli.
     if let Ok(tip) = r.git(&["rev-parse", "--verify", "-q", &r.reff], &[]) {
         r.base = r.git(&["rev-list", "--max-parents=0", &tip], &[]).ok().and_then(|s| s.lines().last().map(String::from));
+        r.last = Some(tip);
+    }
+    Ok(Open::Repo(r))
+}
+
+fn session_ref(session: &str) -> String {
+    format!("refs/llmy/{}", session.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>())
+}
+
+fn state_skip(root: &Path) -> Option<String> {
+    crate::sys::state_dir().and_then(|s| std::fs::canonicalize(s).ok())
+        .and_then(|s| s.strip_prefix(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())).ok().map(|p| p.to_string_lossy().replace('\\', "/")))
+        .filter(|s| !s.is_empty())
+}
+
+/// `open` dengan gitoxide: aturan yang sama (folder `.git` rusak dan folder yang di-ignore repo induk jadi repo sendiri,
+/// `$HOME`/`/` tidak di-init). Akar diturunkan dari `cwd` (jumlah tingkat), agar bentuk path sama dengan `cwd`.
+fn open_gix(cwd: &Path, session: &str) -> Result<Open, String> {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut up = crate::gitx::discover(cwd).and_then(|w| canon(cwd).strip_prefix(canon(&w)).ok().map(|r| r.components().count()));
+    if crate::gitx::own_git_broken(cwd) && up.is_some_and(|n| n > 0) {
+        up = None;
+    }
+    if let Some(n) = up.filter(|n| *n > 0) {
+        let top = cwd.ancestors().nth(n).map(Path::to_path_buf);
+        let rel: PathBuf = cwd.components().skip(cwd.components().count() - n).collect();
+        if top.is_some_and(|t| crate::gitx::ignored(&t, &rel)) {
+            up = None;
+        }
+    }
+    let root = match up.and_then(|n| cwd.ancestors().nth(n)) {
+        Some(r) => r.to_path_buf(),
+        None => {
+            if forbidden(cwd) {
+                return Ok(Open::Skipped(format!(
+                    "{} bukan repo git dan tidak dijadikan repo otomatis; snapshot dan undo berbasis git mati. Jalankan llmy di folder proyek.",
+                    cwd.display()
+                )));
+            }
+            crate::gitx::init(cwd)?;
+            cwd.to_path_buf()
+        }
+    };
+    if forbidden(&root) {
+        return Ok(Open::Skipped(format!("akar repo git adalah {}; snapshot dan undo berbasis git mati. Jalankan llmy di folder proyek.", root.display())));
+    }
+    let git_dir = crate::gitx::git_dir(&root)?;
+    let reff = session_ref(session);
+    let skip = state_skip(&root);
+    let mut r = Repo { root, git_dir, reff, base: None, last: None, best: None, now: None, skip, gix: true, cache: Default::default() };
+    if let Some(tip) = crate::gitx::tip(&r.root, &r.reff) {
+        r.base = crate::gitx::first(&r.root, &tip);
         r.last = Some(tip);
     }
     Ok(Open::Repo(r))
@@ -116,6 +275,14 @@ impl Repo {
 
     /// Simpan keadaan folder kerja sebagai commit di ref sesi. Hanya membaca index pengguna (disalin).
     pub fn snapshot(&mut self, msg: &str) -> Option<String> {
+        if self.gix {
+            let c = crate::gitx::snapshot(&self.root, &self.reff, self.last.as_deref(), msg, &SKIP, self.skip.as_deref(), &mut self.cache).ok()?;
+            self.last = Some(c.clone());
+            if self.base.is_none() {
+                self.base = Some(c.clone());
+            }
+            return Some(c);
+        }
         let tmp = self.git_dir.join(format!("llmy-index-{}", std::process::id()));
         let real = self.git_dir.join("index");
         if real.exists() {
@@ -156,6 +323,9 @@ impl Repo {
     /// Isi mentah `path` di snapshot `commit` (None bila file belum ada saat itu).
     pub fn bytes(&self, commit: &str, path: &Path) -> Option<Vec<u8>> {
         let rel = path.strip_prefix(&self.root).ok()?.to_string_lossy().replace('\\', "/");
+        if self.gix {
+            return crate::gitx::bytes(&self.root, commit, &rel);
+        }
         let o = Command::new("git").args(["cat-file", "blob", &format!("{commit}:{rel}")]).current_dir(&self.root)
             .stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
         o.status.success().then_some(o.stdout)
@@ -168,12 +338,18 @@ impl Repo {
 
     /// File yang berbeda antara dua snapshot.
     pub fn changed(&self, a: &str, b: &str) -> Vec<PathBuf> {
+        if self.gix {
+            return crate::gitx::changed(&self.root, a, b).unwrap_or_default().iter().map(|l| self.root.join(l)).collect();
+        }
         self.git(&["diff", "--name-only", "--no-renames", a, b], &[]).unwrap_or_default()
             .lines().filter(|l| !l.is_empty()).map(|l| self.root.join(l)).collect()
     }
 
     /// `git diff --stat` antara dua snapshot.
     pub fn stat(&self, a: &str, b: &str) -> String {
+        if self.gix {
+            return crate::gitx::stat(&self.root, a, b).unwrap_or_default();
+        }
         self.git(&["diff", "--stat=100", "--no-renames", a, b], &[]).unwrap_or_default()
     }
 
@@ -283,14 +459,20 @@ mod tests {
         if git(Path::new("."), &["--version"], &[]).is_err() {
             return;
         }
-        let d = repo("git-snapshot");
+        snapshot_mesin(false);
+        snapshot_mesin(true);
+    }
+
+    fn snapshot_mesin(gix: bool) {
+        let open = |d: &Path, s: &str| open_with(d, s, gix);
+        let d = repo(if gix { "git-snapshot-gix" } else { "git-snapshot" });
         // `.git` kosong di dalam repo lain (seperti folder uji): tetap jadi repo sendiri.
         std::fs::create_dir_all(d.join(".git")).unwrap();
         std::fs::write(d.join("a.py"), "A = 1\n").unwrap();
         std::fs::create_dir_all(d.join("target")).unwrap();
         std::fs::write(d.join("target/besar.bin"), "x").unwrap();
         let Open::Repo(mut r) = open(&d, "uji-1").unwrap() else { panic!("harus repo") };
-        assert!(d.join(".git/HEAD").is_file() && r.root == d);
+        assert!(d.join(".git/HEAD").is_file() && r.root == d && r.gix == gix);
         let s0 = r.snapshot("awal").unwrap();
         assert_eq!(r.base.as_deref(), Some(s0.as_str()));
         // Snapshot tidak membuat commit di branch, tidak mengisi index pengguna, dan melewati folder build.
@@ -320,5 +502,104 @@ mod tests {
         // Sesi dilanjutkan: base tetap snapshot pertama.
         let Open::Repo(r2) = open(&d, "uji-1").unwrap() else { panic!() };
         assert_eq!(r2.base.as_deref(), Some(s0.as_str()));
+    }
+
+    /// Snapshot gitoxide = snapshot git CLI: tree hash sama persis untuk folder yang sama, juga sesudah berubah.
+    #[test]
+    fn snapshot_gix_sama_dengan_git_cli() {
+        if git(Path::new("."), &["--version"], &[]).is_err() {
+            return;
+        }
+        let d = repo("git-setara");
+        let w = |p: &str, s: &str| {
+            let f = d.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        git(&d, &["init", "-q"], &[]).unwrap();
+        w(".gitignore", "*.log\nrahasia/\n/akar.txt\n");
+        w("a.py", "A = 1\n");
+        w("src/b/c.rs", "fn c() {}\n");
+        w("src/b/abaikan.log", "x");
+        w("rahasia/kunci.txt", "k");
+        w("akar.txt", "diabaikan di akar");
+        w("src/akar.txt", "tidak diabaikan di subfolder");
+        w("dilacak.log", "dilacak walau cocok .gitignore");
+        w("target/besar.bin", "x");
+        w("node_modules/p/i.js", "x");
+        w("spasi dan ünicode.md", "ü\n");
+        git(&d, &["add", "-f", "dilacak.log", "a.py"], &[]).unwrap();
+        // Repo bersarang: gitlink ke HEAD-nya; tanpa commit: tidak ikut (git CLI melewatinya dengan peringatan).
+        w("anak/x.txt", "x");
+        git(&d.join("anak"), &["init", "-q"], &[]).unwrap();
+        git(&d.join("anak"), &["add", "x.txt"], &[]).unwrap();
+        git(&d.join("anak"), &["-c", "user.name=u", "-c", "user.email=u@x", "commit", "-qm", "a"], &[]).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            w("jalan.sh", "#!/bin/sh\n");
+            std::fs::set_permissions(d.join("jalan.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("a.py", d.join("tautan")).unwrap();
+        }
+        let tree = |r: &Repo, c: &str| git(&r.root, &["rev-parse", &format!("{c}^{{tree}}")], &[]).unwrap();
+        let Open::Repo(mut cli) = open_with(&d, "cli", false).unwrap() else { panic!() };
+        let Open::Repo(mut gx) = open_with(&d, "gix", true).unwrap() else { panic!() };
+        let (c1, g1) = (cli.snapshot("awal").unwrap(), gx.snapshot("awal").unwrap());
+        assert_eq!(tree(&cli, &c1), tree(&gx, &g1), "{}", git(&d, &["ls-tree", "-r", &g1], &[]).unwrap());
+        assert!(gx.show(&g1, &d.join("dilacak.log")).is_some() && gx.show(&g1, &d.join("src/b/abaikan.log")).is_none()
+            && gx.show(&g1, &d.join("akar.txt")).is_none() && gx.show(&g1, &d.join("src/akar.txt")).is_some());
+        // Berubah: file diubah (ukuran sama), dihapus, ditambah; cache stat tidak boleh menyembunyikan perubahan.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        w("a.py", "A = 2\n");
+        std::fs::remove_file(d.join("src/b/c.rs")).unwrap();
+        w("baru/d.txt", "d\nе\n");
+        let (c2, g2) = (cli.snapshot("dua").unwrap(), gx.snapshot("dua").unwrap());
+        assert_eq!(tree(&cli, &c2), tree(&gx, &g2));
+        assert_eq!(gx.changed(&g1, &g2), cli.changed(&c1, &c2));
+        assert_eq!(gx.show(&g1, &d.join("a.py")).as_deref(), Some("A = 1\n"));
+        let st = gx.stat(&g1, &g2);
+        assert!(st.contains("a.py") && st.contains("3 files changed, 3 insertions(+), 2 deletions(-)"), "{st}\n---\n{}", cli.stat(&c1, &c2));
+        // Tanpa perubahan: tidak ada commit baru; ref sesi dan sesi dilanjutkan.
+        assert_eq!(gx.snapshot("sama").unwrap(), g2);
+        // Repo bersarang tanpa commit: git CLI gagal total ("does not have a commit checked out"), gix melewatinya.
+        w("anak-kosong/y.txt", "y");
+        git(&d.join("anak-kosong"), &["init", "-q"], &[]).unwrap();
+        assert!(cli.snapshot("kosong").is_none());
+        assert_eq!(gx.snapshot("kosong").unwrap(), g2);
+        std::fs::remove_dir_all(d.join("anak-kosong")).unwrap();
+        let Open::Repo(lagi) = open_with(&d, "gix", true).unwrap() else { panic!() };
+        assert_eq!((lagi.base.as_deref(), lagi.last.as_deref()), (Some(g1.as_str()), Some(g2.as_str())));
+        // Index dan HEAD pengguna tidak berubah.
+        assert!(git(&d, &["rev-parse", "--verify", "-q", "HEAD"], &[]).is_err());
+        assert_eq!(git(&d, &["diff", "--cached", "--name-only"], &[]).unwrap(), "a.py\ndilacak.log");
+    }
+
+    /// Ukur: `LLMY_GIT_UKUR=<salinan repo> cargo test --release ukur_snapshot -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn ukur_snapshot() {
+        let d = PathBuf::from(std::env::var("LLMY_GIT_UKUR").unwrap());
+        for gix in [false, true] {
+            let Open::Repo(mut r) = open_with(&d, if gix { "ukur-gix" } else { "ukur-cli" }, gix).unwrap() else { panic!() };
+            let t = std::time::Instant::now();
+            let a = r.snapshot("awal").unwrap();
+            let t1 = t.elapsed();
+            let t = std::time::Instant::now();
+            r.snapshot("sama").unwrap();
+            let t2 = t.elapsed();
+            let f = d.join("ukur-ubah.txt");
+            std::fs::write(&f, format!("{}", std::process::id())).unwrap();
+            let t = std::time::Instant::now();
+            let b = r.snapshot("ubah").unwrap();
+            let t3 = t.elapsed();
+            let t = std::time::Instant::now();
+            let st = r.stat(&a, &b);
+            let t4 = t.elapsed();
+            std::fs::remove_file(&f).unwrap();
+            let n = git(&d, &["ls-tree", "-r", "--name-only", &b], &[]).unwrap().lines().count();
+            println!("{} {n} file: pertama {t1:.2?}, tanpa perubahan {t2:.2?}, satu file berubah {t3:.2?}, stat {t4:.2?} ({} baris)",
+                if gix { "gix" } else { "cli" }, st.lines().count());
+        }
     }
 }

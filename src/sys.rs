@@ -7,6 +7,24 @@ fn abs(k: &str) -> Option<PathBuf> {
     std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
+/// Program di PATH.
+pub fn which(name: &str) -> Option<PathBuf> {
+    crate::tectonic::on_path(name)
+}
+
+/// Proses berjalan sebagai root (Unix).
+pub fn is_root() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid tidak punya prasyarat dan tidak gagal.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// FNV-1a 64 bit; hasilnya sama di semua versi dan sistem.
 pub fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf29ce484222325, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))

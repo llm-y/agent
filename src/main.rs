@@ -11,6 +11,7 @@ mod detect;
 mod editor;
 mod gemini;
 mod git;
+mod gitx;
 mod grep;
 mod http;
 mod iface;

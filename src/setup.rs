@@ -970,6 +970,8 @@ pub enum Need {
     Tectonic,
     /// Pembaca PDF (`pdf.rs`).
     Pdfium,
+    /// Program `git` untuk perintah git dari `bash` (snapshot llmy sendiri tidak memerlukannya).
+    Git,
 }
 
 /// Daftar yang tidak ditawarkan lagi ("Jangan tanya lagi"), di bagian `web` api.json.
@@ -983,6 +985,7 @@ impl Need {
             Need::Searxng => "SEARXNG",
             Need::Tectonic => "TECTONIC",
             Need::Pdfium => "PDFIUM",
+            Need::Git => "GIT",
         }
     }
 
@@ -993,6 +996,7 @@ impl Need {
             Need::Searxng => "Pencarian web (SearXNG)".into(),
             Need::Tectonic => "LaTeX (Tectonic)".into(),
             Need::Pdfium => "Pembaca PDF (PDFium)".into(),
+            Need::Git => "git".into(),
         }
     }
 
@@ -1016,6 +1020,10 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
         Need::Searxng => "pasang otomatis (±300 MB, tanpa admin) atau isi alamat".into(),
         Need::Tectonic => "unduh Tectonic (±20 MB, tanpa admin); paket LaTeX diunduh saat dipakai".into(),
         Need::Pdfium => "unduh PDFium dari pdfium-binaries (±8 MB, tanpa admin)".into(),
+        Need::Git => match crate::git::install_plan() {
+            Some((c, root)) => format!("{}{c}", if root && !crate::sys::is_root() { "sudo " } else { "" }),
+            None => "tidak ada manajer paket yang dikenal: https://git-scm.com".into(),
+        },
     };
     let it = |l: &str, n: String| Item { label: format!("{l:<18}"), note: n };
     let items = [it("Isi sekarang", how), it("Nanti", "lanjut tanpa ini".into()), it("Jangan tanya lagi", "tetap bisa diisi lewat /setup".into())];
@@ -1034,6 +1042,23 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
                     Some(match crate::pdf::install(&Cancel::default()) {
                         Ok(p) => (true, format!("✓ PDFium terpasang: {}", p.display())),
                         Err(e) => (false, format!("✗ PDFium: {e}")),
+                    })
+                }
+                Need::Git => {
+                    // Password sudo hanya diteruskan lewat stdin ke sudo, tidak disimpan.
+                    let pw = if crate::git::needs_password() {
+                        let head = [(DIM, "Memasang git butuh password sudo (hanya diteruskan ke sudo, tidak disimpan).".to_string())];
+                        match input(scr, &head, "Password sudo: ", true)? {
+                            Some(p) => Some(p),
+                            None => return Ok((false, None)),
+                        }
+                    } else {
+                        None
+                    };
+                    scr.draw(&[(DIM, "Memasang git…".to_string())]);
+                    Some(match crate::git::install(pw.as_deref()) {
+                        Ok(v) => (true, format!("✓ git terpasang: {v}")),
+                        Err(e) => (false, format!("✗ git: {e}")),
                     })
                 }
                 Need::Tectonic => {
