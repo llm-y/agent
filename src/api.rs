@@ -26,6 +26,8 @@ pub struct Config {
     pub mode: Option<String>,
     pub plan: Option<String>,
     pub fallback: Vec<String>,
+    /// Peninjau (`review.rs`): "auto" atau daftar model dipisah koma.
+    pub review: Option<String>,
     /// Kunci tool internet dari `llmy setup`, menurut nama env-nya (`TAVILY_API_KEY`, ...).
     /// Env tetap didahulukan (`web::secret`).
     pub web: BTreeMap<String, String>,
@@ -141,6 +143,7 @@ impl Config {
             mode: non_empty(&v["mode"]),
             plan: non_empty(&v["plan"]),
             fallback: v["fallback"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect(),
+            review: non_empty(&v["review"]),
             web: v["web"].as_object().into_iter().flatten().filter_map(|(k, s)| Some((k.clone(), non_empty(s)?))).collect(),
         };
         if let Some(map) = v["providers"].as_object() {
@@ -189,6 +192,9 @@ impl Config {
         }
         if !self.fallback.is_empty() {
             root["fallback"] = json!(self.fallback);
+        }
+        if let Some(r) = &self.review {
+            root["review"] = json!(r);
         }
         if !self.web.is_empty() {
             root["web"] = json!(self.web);
@@ -622,6 +628,13 @@ fn run_cli(args: &[String]) -> Result<String, String> {
             cfg.fallback = if m == "off" { vec![] } else { split_list(m) };
             cfg.save()?;
             Ok(if cfg.fallback.is_empty() { "Cadangan dimatikan.".into() } else { format!("Cadangan: {}.", cfg.fallback.join(", ")) })
+        }
+        "review" => {
+            let m = args.get(1).ok_or("pakai: llmy api review <auto|profil/model,...|off>")?;
+            let mut cfg = Config::load_strict()?;
+            cfg.review = (m != "off").then(|| m.clone());
+            cfg.save()?;
+            Ok(if m == "off" { "Peninjau dimatikan.".into() } else { format!("Peninjau: {m} (berlaku saat llmy dijalankan lagi).") })
         }
         _ => Err(format!("subperintah tidak dikenal: {sub} (lihat `llmy api --help`)")),
     }

@@ -1064,6 +1064,7 @@ fn bash_jobs(cmd: &str, timeout: u64, cwd: &Path, max: usize, cancel: &Cancel, j
     cancel.set_pid(pid);
 
     let buf = Arc::new(Mutex::new(Capped::new(max)));
+    let _live = crate::job::Live::watch(Instant::now(), &buf);
     let (tx, eof) = std::sync::mpsc::channel::<()>();
     let b2 = buf.clone();
     std::thread::spawn(move || {

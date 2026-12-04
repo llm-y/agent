@@ -91,7 +91,36 @@ pub struct Provider {
 /// Context cloud dibatasi agar biaya tidak melonjak; `--ctx` menaikkannya.
 const CLOUD_CTX: u64 = 200_000;
 const OLLAMA_CTX: u64 = 32_768;
-const RETRIES: u32 = 2;
+pub const RETRIES: u32 = 2;
+
+/// Model yang sedang ditunggu (label, mulai, percobaan ke-): baris status UI.
+static WAITING: std::sync::Mutex<Option<(String, Instant, u32)>> = std::sync::Mutex::new(None);
+
+struct Waiting;
+
+impl Waiting {
+    fn new(label: String) -> Waiting {
+        *WAITING.lock().unwrap_or_else(|e| e.into_inner()) = Some((label, Instant::now(), 0));
+        Waiting
+    }
+
+    fn attempt(n: u32) {
+        if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            w.2 = n;
+        }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        *WAITING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// (model, percobaan ke-) yang sedang ditunggu.
+pub fn waiting() -> Option<(String, u32)> {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(l, _, a)| (l.clone(), *a))
+}
 
 pub fn env(k: &str) -> Option<String> {
     std::env::var(k).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
@@ -430,7 +459,9 @@ impl Provider {
         self.probe(cancel);
         let mut owned: Option<Vec<Value>> = None;
         let mut attempt = 0;
+        let _w = Waiting::new(self.label());
         loop {
+            Waiting::attempt(attempt);
             let mut emitted = false;
             let m = owned.as_deref().unwrap_or(msgs);
             let mut tap = |d: Delta| {
@@ -461,6 +492,17 @@ impl Provider {
             let wait = e.retry_after.unwrap_or(1 << attempt);
             if !self.retryable(&e) || attempt >= RETRIES || wait > 60 {
                 self.failed = Some(e.status);
+                let mut e = e;
+                if attempt > 0 {
+                    e.msg += &format!(" (sesudah {} percobaan)", attempt + 1);
+                }
+                if e.status == 0 && e.msg.contains("diam terlalu lama") {
+                    e.msg += &format!(
+                        "; {} tidak mengirim data {} dtk. Coba lagi nanti, atau pasang model cadangan: --fallback <model lain>",
+                        self.label(),
+                        crate::http::IDLE.as_secs()
+                    );
+                }
                 return Err(e);
             }
             attempt += 1;

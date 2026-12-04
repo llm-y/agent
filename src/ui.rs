@@ -28,7 +28,7 @@ const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'
 /// berjalan tidak ikut menyetujui.
 const ASK_GUARD: Duration = Duration::from_millis(500);
 
-const COMMANDS: [(&str, &str); 16] = [
+const COMMANDS: [(&str, &str); 17] = [
     ("/help", "bantuan"),
     ("/model", "pilih model dari menu, atau /model <nama>"),
     ("/api", "atur atau pilih API provider"),
@@ -37,6 +37,7 @@ const COMMANDS: [(&str, &str); 16] = [
     ("/think", "aktif/nonaktifkan thinking"),
     ("/auto", "mode auto: setujui semua tanpa tanya (juga Shift+Tab)"),
     ("/mode", "alur kerja: loop (satu model) atau bdi (perencana + pekerja)"),
+    ("/review", "peninjau: model lain memeriksa jawaban; /review auto, /review <model,...>, /review off"),
     ("/undo", "kembalikan file yang diubah giliran terakhir"),
     ("/compact", "ringkas percakapan untuk menghemat context"),
     ("/remember", "simpan fakta: /remember <fakta> atau /remember all <fakta>"),
@@ -563,8 +564,20 @@ impl Ui {
             let t = self.started.elapsed();
             let spin = SPIN[(t.as_millis() / 250) as usize % SPIN.len()];
             let what = match &self.tool {
-                Some(t) => t.clone(),
+                // Perintah yang berjalan lama: lama berjalan dan baris keluaran terakhirnya (progres render, build).
+                Some(t) => match crate::job::live().filter(|(secs, _)| *secs >= 5) {
+                    Some((secs, line)) if line.is_empty() => format!("{t} · {}", crate::job::elapsed(secs)),
+                    Some((secs, line)) => format!("{t} · {} · {}", crate::job::elapsed(secs), sanitize(&line)),
+                    None => t.clone(),
+                },
+                // Server model diam: siapa yang ditunggu, berapa lama, percobaan ke berapa (bisa dilaporkan).
+                None if crate::http::idle_secs() >= 10 && crate::provider::waiting().is_some() => {
+                    let (m, a) = crate::provider::waiting().unwrap_or_default();
+                    let n = if a > 0 { format!(" · percobaan {}/{}", a + 1, crate::provider::RETRIES + 1) } else { String::new() };
+                    format!("Menunggu {m}: {} dtk tanpa balasan{n}", crate::http::idle_secs())
+                }
                 None if self.thought > 0 && self.answer.is_empty() => format!("Berpikir ({} token)", self.thought),
+                None if crate::provider::waiting().is_some() => "Model menulis".into(),
                 None => "Bekerja".into(),
             };
             top.push(Row::new(YELLOW, &format!("{spin} {what}… {} dtk · Esc untuk berhenti", t.as_secs()), w));
@@ -1016,6 +1029,10 @@ impl Ui {
             "/model" => self.start(Cmd::Model(Some(arg.trim().to_string()))),
             "/api" => self.start(Cmd::Api(arg.trim().into())),
             "/setup" => self.setup = true,
+            "/review" => {
+                let a = arg.trim();
+                self.start(Cmd::Review((!a.is_empty()).then(|| a.to_string())));
+            }
             "/mode" => {
                 let a = arg.trim();
                 self.start(Cmd::Flow((!a.is_empty()).then(|| a.to_string())));

@@ -85,6 +85,38 @@ fn report(j: &Job) -> Output {
     }
 }
 
+/// Perintah yang sedang ditunggu (bash/script berjalan, atau job yang di-`wait`): UI menampilkan lama dan baris keluaran
+/// terakhirnya di baris status, supaya render yang panjang terlihat bergerak.
+static LIVE: Mutex<Option<(Instant, Arc<Mutex<Capped>>)>> = Mutex::new(None);
+
+pub struct Live;
+
+impl Live {
+    pub fn watch(start: Instant, buf: &Arc<Mutex<Capped>>) -> Live {
+        *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((start, buf.clone()));
+        Live
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// (detik berjalan, baris keluaran terakhir yang tidak kosong).
+pub fn live() -> Option<(u64, String)> {
+    let g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let (start, buf) = g.as_ref()?;
+    let raw = buf.lock().unwrap_or_else(|e| e.into_inner()).peek(600);
+    let last = raw.lines().rev().map(|l| l.rsplit('\r').find(|x| !x.trim().is_empty()).unwrap_or("").trim()).find(|l| !l.is_empty()).unwrap_or("");
+    Some((start.elapsed().as_secs(), last.chars().take(100).collect()))
+}
+
+pub fn elapsed(secs: u64) -> String {
+    mins(Duration::from_secs(secs))
+}
+
 /// Jalankan tool `job`. `id` 0 = job terakhir.
 pub fn run(op: &str, id: u32, secs: u64, cancel: &Cancel) -> Output {
     let pick = |g: &mut Vec<Job>| -> Option<usize> {
@@ -123,6 +155,11 @@ pub fn run(op: &str, id: u32, secs: u64, cancel: &Cancel) -> Output {
             o
         }
         "tail" | "wait" => {
+            let _live = (op == "wait").then(|| {
+                let g = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+                let j = if id == 0 { g.last() } else { g.iter().find(|j| j.id == id) };
+                j.map(|j| Live::watch(j.start, &j.buf))
+            }).flatten();
             // wait 0 = sampai selesai (Esc tetap menghentikan penantian, job tetap jalan).
             let until = match (op, secs) {
                 ("wait", 0) => None,

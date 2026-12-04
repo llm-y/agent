@@ -2,6 +2,7 @@ mod agent;
 mod anthropic;
 mod api;
 mod bib;
+mod review;
 mod job;
 mod bdi;
 mod cancel;
@@ -101,6 +102,9 @@ Opsi:
       --fallback <daftar>  model cadangan, dipisah koma: dipakai bergiliran bila kuota habis
                        atau server bermasalah (env LLMY_FALLBACK)
       --sub <model>    model sub-agent (tool task), mis. model lokal yang cepat (env LLMY_SUB).
+      --review <model> peninjau: model lain memeriksa jawaban akhir dan diff, masalahnya dikembalikan ke model utama
+                       sekali (LLMY_REVIEW_MAX). Beberapa dipisah koma, dicoba berurutan; auto = provider gratis yang
+                       kuncinya ada. Env LLMY_REVIEW, simpan: llmy api review <...|off>, di dalam llmy: /review.
                        Bawaan: model utama
       --auto           mode auto: setujui semua tanpa tanya (sama dengan --allow all), kecuali
                        path di luar folder kerja, di .git, atau file rahasia. Interaktif:
@@ -142,6 +146,7 @@ struct Opts {
     plan: Option<String>,
     fallback: Vec<String>,
     sub: Option<String>,
+    review: Option<String>,
 }
 
 fn default_model() -> String {
@@ -163,6 +168,7 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
     let mut o = Opts {
         perm: Perm::default(), prompt: None, resume: None, save: true, list: false, verify: None,
         flow: agent::Flow::Loop, plan: env("LLMY_PLAN").or(cfg.plan), fallback: cfg.fallback, sub: env("LLMY_SUB"),
+        review: env("LLMY_REVIEW").or(cfg.review),
     };
     let mut flow = env("LLMY_MODE").or(cfg.mode).unwrap_or("loop".into());
     if let Some(f) = env("LLMY_FALLBACK") {
@@ -207,6 +213,7 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
             "--mode" => flow = val()?,
             "--plan" => o.plan = Some(val()?),
             "--sub" => o.sub = Some(val()?),
+            "--review" => o.review = Some(val()?),
             "--fallback" => o.fallback = api::split_list(&val()?),
             "--auto" => o.perm.all.store(true, std::sync::atomic::Ordering::Relaxed),
             "--allow" => {
@@ -272,6 +279,16 @@ fn main() {
     let provider = provider().unwrap_or_else(|e| die(&e));
     let planner = o.plan.as_deref().map(|p| provider.switch(p).unwrap_or_else(|e| die(&format!("--plan: {e}"))));
     let subagent = o.sub.as_deref().map(|p| provider.switch(p).unwrap_or_else(|e| die(&format!("--sub: {e}"))));
+    // Peninjau: yang gagal dibuat (kunci tidak ada, nama salah) dilewati dengan pesan, bukan menghentikan llmy.
+    let review_spec = o.review.clone().filter(|r| r != "off").unwrap_or_default();
+    let specs = if review_spec == "auto" { review::auto_specs(&provider.profile) } else { review::split(&review_spec) };
+    let mut reviewers = vec![];
+    for sp in &specs {
+        match provider.switch(sp) {
+            Ok(p) => reviewers.push(p),
+            Err(e) => eprintln!("Peninjau {sp} dilewati: {e}"),
+        }
+    }
     let cancel = Arc::new(Cancel::default());
     let (tx, rx) = channel();
     let interactive = o.prompt.is_none();
@@ -314,6 +331,7 @@ fn main() {
         let _ = tx.send(agent::Ev::Info(n));
     }
     (agent.flow, agent.planner, agent.fallback, agent.subagent) = (o.flow, planner, o.fallback, subagent);
+    (agent.reviewers, agent.review_spec) = (reviewers, review_spec);
     let (ctx, crx) = channel();
     std::thread::spawn(move || agent.serve(crx));
     match o.prompt {

@@ -80,6 +80,8 @@ pub enum Cmd {
     Lapor(String),
     /// `/searxng`: pasang SearXNG langsung dari chat (mengetik perintahnya = persetujuan).
     Searxng,
+    /// `/review [auto|model,...|off]`: None = tampilkan.
+    Review(Option<String>),
 }
 
 pub struct Agent {
@@ -119,6 +121,9 @@ pub struct Agent {
     pub(crate) sub: bool,
     /// Model sub-agent (`--sub`); None = model utama.
     pub subagent: Option<Provider>,
+    /// Peninjau (`review.rs`), dicoba berurutan; `review_spec` seperti yang diminta pengguna ("auto", "groq/x,...").
+    pub reviewers: Vec<Provider>,
+    pub review_spec: String,
     /// Isi asli file yang diubah di giliran ini, dan giliran-giliran sebelumnya untuk `/undo`.
     turn_log: BTreeMap<PathBuf, Option<String>>,
     undo: Vec<BTreeMap<PathBuf, Option<String>>>,
@@ -293,7 +298,7 @@ impl Agent {
             used: 0, counted: 0, ratio: 3.0, session: None,
             checks: vec![], verify_ok: false, vmem: verify::Memory::default(),
             flow: Flow::Loop, planner: None, fallback: vec![], snap: None, sub: false,
-            subagent: None, turn_log: BTreeMap::new(), undo: vec![], note: None, tree: None, gates: vec![], gate_ok: None,
+            subagent: None, reviewers: vec![], review_spec: String::new(), turn_log: BTreeMap::new(), undo: vec![], note: None, tree: None, gates: vec![], gate_ok: None,
             touched: Default::default(), stat: Default::default(), readonly: false,
             gate_mode: match crate::provider::env("LLMY_GATE").as_deref() {
                 Some("off") => GateMode::Off,
@@ -461,6 +466,7 @@ impl Agent {
                 Cmd::Undo => self.undo(),
                 Cmd::Lapor(note) => self.report(note, true),
                 Cmd::Searxng => self.install_searxng(),
+                Cmd::Review(r) => self.set_review(r),
                 Cmd::Flow(f) => self.set_flow(f),
                 Cmd::Clear => {
                     self.msgs.truncate(1);
@@ -498,6 +504,59 @@ impl Agent {
     pub(crate) fn warn_remote(&self) {
         if let Some(host) = self.provider.remote() {
             self.send(Ev::Info(format!("Model {}: pesan dan isi file yang dibaca dikirim ke {host}", self.provider.label())));
+        }
+        self.warn_remote_reviewers();
+    }
+
+    /// `/review`: tampilkan, atau ganti peninjau dan simpan untuk sesi berikutnya.
+    fn set_review(&mut self, r: Option<String>) {
+        let Some(spec) = r.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            let now = if self.reviewers.is_empty() {
+                "Peninjau mati. /review auto memakai provider gratis yang kuncinya ada; /review <profil/model,...> memilih sendiri.".to_string()
+            } else {
+                let l: Vec<String> = self.reviewers.iter().map(|p| p.label()).collect();
+                format!("Peninjau ({}): {}. /review off mematikan.", self.review_spec, l.join(", "))
+            };
+            return self.send(Ev::Info(now));
+        };
+        let specs = match spec.as_str() {
+            "off" => vec![],
+            "auto" => crate::review::auto_specs(&self.provider.profile),
+            s => crate::review::split(s),
+        };
+        let mut ok = vec![];
+        for sp in &specs {
+            match self.provider.switch(sp) {
+                Ok(p) => ok.push(p),
+                Err(e) => self.send(Ev::Info(format!("Peninjau {sp} dilewati: {e}"))),
+            }
+        }
+        if spec != "off" && ok.is_empty() {
+            let why = if spec == "auto" { "tidak ada provider gratis dengan kunci (llmy setup)" } else { "tidak ada yang bisa dipakai" };
+            return self.send(Ev::Error(format!("Peninjau tidak diubah: {why}.")));
+        }
+        (self.reviewers, self.review_spec) = (ok, if spec == "off" { String::new() } else { spec.clone() });
+        let saved = api::Config::load_strict().and_then(|mut c| {
+            c.review = (spec != "off").then(|| spec.clone());
+            c.save()
+        });
+        let msg = match (&saved, self.reviewers.is_empty()) {
+            (Err(e), _) => format!("Peninjau diubah untuk sesi ini; gagal disimpan: {e}"),
+            (Ok(_), true) => "Peninjau dimatikan.".to_string(),
+            (Ok(_), false) => {
+                let l: Vec<String> = self.reviewers.iter().map(|p| p.label()).collect();
+                format!("Peninjau: {}. Disimpan; berlaku juga saat llmy dijalankan lagi.", l.join(", "))
+            }
+        };
+        self.send(Ev::Info(msg));
+        self.warn_remote_reviewers();
+    }
+
+    fn warn_remote_reviewers(&self) {
+        for p in &self.reviewers {
+            if let Some(host) = p.remote() {
+                self.send(Ev::Info(format!("Peninjau {}: permintaan, jawaban akhir, diff, dan cuplikan hasil tool dikirim ke {host}", p.label())));
+            }
         }
     }
 
@@ -738,6 +797,7 @@ impl Agent {
         let mut source_left = 1;
         let mut ground_left = 1;
         let mut job_left = 1;
+        let mut review_left = crate::review::max_rounds();
         if !self.sub {
             self.turn_dois.clear();
             self.turn_dois.extend(std::mem::take(&mut self.pre_dois));
@@ -890,6 +950,13 @@ impl Agent {
                     self.push(json!({"role":"user","content":format!(
                         "[llmy: these background jobs are still running:\n{}\nIf the user's request needs their result, call job with action wait \
                          before you finish; otherwise say that they are still running.]", l.join("\n"))}));
+                    continue;
+                }
+                if review_left > 0 && !self.sub && !self.cancel.is_set()
+                    && let Some(fb) = self.review(&r.content)
+                {
+                    review_left -= 1;
+                    self.push(json!({"role":"user","content":fb}));
                     continue;
                 }
                 if !jobs.is_empty() {
@@ -1713,6 +1780,76 @@ impl Agent {
         if o.text.contains(crate::web::SCOPUS_NO_KEY) {
             return Some((Need::Key("SCOPUS_API_KEY"), "rujukan Scopus (EID) butuh kunci".into()));
         }
+        None
+    }
+
+    /// Peninjau: Some(umpan balik) bila model lain menemukan masalah pada jawaban akhir giliran ini.
+    fn review(&mut self, answer: &str) -> Option<String> {
+        if self.reviewers.is_empty() {
+            return None;
+        }
+        // Jawaban pendek tanpa perubahan file (sapaan, konfirmasi) tidak ditinjau.
+        if answer.trim().chars().count() < 200 && self.turn_log.is_empty() {
+            return None;
+        }
+        let mut diff = String::new();
+        for (path, before) in &self.turn_log {
+            if diff.len() > 16_000 {
+                break;
+            }
+            let rel = path.strip_prefix(&self.cwd).unwrap_or(path).display().to_string().replace('\\', "/");
+            let after = std::fs::read_to_string(path).ok().filter(|t| t.len() < 400_000);
+            diff += &script_diff(&rel, before.as_deref(), after.as_deref());
+        }
+        let checks = if self.checks.is_empty() || self.vmem.pending() == 0 && self.turn_log.is_empty() {
+            String::new()
+        } else if self.vmem.clean() {
+            "The project's checks passed after the last change.".to_string()
+        } else {
+            "The project's checks FAILED after the last change.".to_string()
+        };
+        let evidence = self.turn_seen.get(self.turn_user.len().min(self.turn_seen.len())..).unwrap_or("").to_string();
+        let ask = crate::review::ask(&self.turn_user, answer, &diff, &checks, if self.turn_seen.len() > self.turn_user.len() + 1 { &evidence } else { "" });
+        let msgs = vec![json!({"role":"system","content":crate::review::SYS}), json!({"role":"user","content":ask})];
+        let mut errs = vec![];
+        for i in 0..self.reviewers.len() {
+            let label = self.reviewers[i].label();
+            self.send(Ev::Tool { title: format!("tinjau ({label})"), detail: vec![] });
+            let mut p = self.reviewers[i].clone();
+            p.temperature = Some(0.1);
+            match p.chat(&msgs, &Value::Null, Mode::Summary, &self.cancel, &mut |_| {}) {
+                Ok(r) => {
+                    self.stat.review += 1;
+                    self.stat.calls += 1;
+                    self.stat.tokens_total += r.tokens;
+                    return match crate::review::parse(&r.content) {
+                        crate::review::Verdict::Revise(items) => {
+                            self.stat.review_revise += 1;
+                            self.send(Ev::ToolDone { ok: false, summary: format!("{} catatan dikembalikan ke model", items.len()) });
+                            Some(crate::review::feedback(&label, &items))
+                        }
+                        crate::review::Verdict::Ok => {
+                            self.send(Ev::ToolDone { ok: true, summary: "OK".into() });
+                            None
+                        }
+                        crate::review::Verdict::Unclear => {
+                            self.send(Ev::ToolDone { ok: true, summary: "tanpa putusan yang terbaca; dilewati".into() });
+                            None
+                        }
+                    };
+                }
+                Err(_) if self.cancel.is_set() => {
+                    self.send(Ev::ToolDone { ok: false, summary: "dibatalkan".into() });
+                    return None;
+                }
+                Err(e) => {
+                    let e: String = e.chars().take(120).collect();
+                    self.send(Ev::ToolDone { ok: false, summary: format!("gagal: {e}") });
+                    errs.push(label);
+                }
+            }
+        }
+        self.send(Ev::Info(format!("Peninjau tidak menjawab ({}); jawaban tidak ditinjau.", errs.join(", "))));
         None
     }
 

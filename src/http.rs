@@ -9,7 +9,35 @@ use std::time::Duration;
 const MAX_LINE: u64 = 8 << 20;
 
 /// Batas diam untuk https; Ollama lokal boleh lama memuat model, jadi tanpa batas.
-const IDLE: Duration = Duration::from_secs(300);
+pub const IDLE: Duration = Duration::from_secs(300);
+
+/// Kapan terakhir ada byte masuk dari server (ms sejak `START`): UI menampilkan "N dtk tanpa balasan" saat menunggu
+/// model (laporan pengguna 2026-12-04: Z.ai diam 300 dtk x 3 percobaan, layar hanya "Bekerja…").
+static LAST_RX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn mark_rx() {
+    let t = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    LAST_RX.store(t, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Detik sejak byte terakhir dari server mana pun (atau sejak permintaan terakhir dikirim).
+pub fn idle_secs() -> u64 {
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    now.saturating_sub(LAST_RX.load(std::sync::atomic::Ordering::Relaxed)) / 1000
+}
+
+struct Meter<R>(R);
+
+impl<R: Read> Read for Meter<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        if n > 0 {
+            mark_rx();
+        }
+        Ok(n)
+    }
+}
 
 pub struct Req<'a> {
     pub base: &'a str,
@@ -252,7 +280,8 @@ fn exchange(sock: TcpStream, t: &Target, req: &Req, body: &[u8], sink: &mut Sink
     s.write_all(head.as_bytes()).map_err(io)?;
     s.write_all(body).map_err(io)?;
     s.flush().map_err(io)?;
-    read_body(BufReader::new(s), sink)
+    mark_rx();
+    read_body(BufReader::new(Meter(s)), sink)
 }
 
 #[cfg(test)]
