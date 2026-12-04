@@ -86,6 +86,8 @@ pub enum Cmd {
     Exit,
     /// `/tectonic`: pasang Tectonic (mesin LaTeX) sekarang.
     Tectonic,
+    /// `/pdf`: pasang PDFium (pembaca PDF) sekarang.
+    Pdfium,
 }
 
 pub struct Agent {
@@ -477,6 +479,16 @@ impl Agent {
                 Cmd::Review(r) => self.set_review(r),
                 Cmd::Exit => self.exit_memory(),
                 Cmd::Tectonic => self.install_tectonic(),
+                Cmd::Pdfium => match crate::pdf::lib() {
+                    Some(p) => self.send(Ev::Info(format!("PDFium sudah terpasang: {}", p.display()))),
+                    None => {
+                        self.send(Ev::Info("Mengunduh PDFium (±8 MB, tanpa admin)…".into()));
+                        match crate::pdf::install(&self.cancel) {
+                            Ok(p) => self.send(Ev::Info(format!("PDFium terpasang: {}. Tool pdf siap dipakai.", p.display()))),
+                            Err(e) => self.send(Ev::Error(format!("PDFium gagal dipasang: {e}"))),
+                        }
+                    }
+                },
                 Cmd::Flow(f) => self.set_flow(f),
                 Cmd::Clear => {
                     self.msgs.truncate(1);
@@ -1472,6 +1484,10 @@ impl Agent {
             self.send(Ev::Tool { title: p.title.clone(), detail: vec![] });
             self.send(Ev::ToolDone { ok: false, summary: "isi ini sudah gagal diverifikasi".into() });
             return (Output::err(e), Step::Continue);
+        }
+        // PDF butuh PDFium (±8 MB): ditawarkan saat pertama dibutuhkan.
+        if matches!(p.action, Action::Pdf { .. }) && crate::pdf::lib().is_none() {
+            self.offer(crate::setup::Need::Pdfium, "membaca PDF butuh PDFium (±8 MB)");
         }
         if let Some(e) = self.bib_block(&p) {
             self.send(Ev::Tool { title: p.title.clone(), detail: vec![] });
@@ -3001,7 +3017,7 @@ fn shrink_inner(msgs: &mut Vec<Value>, limit: usize) -> (usize, usize) {
 
 fn detail(p: &Prepared) -> Detail {
     match &p.action {
-        Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Job { .. } => vec![],
+        Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Job { .. } | Action::Pdf { .. } => vec![],
         Action::Task { task, .. } => task.lines().map(|l| (' ', 0, l.to_string())).collect(),
         Action::Web { lines, .. } | Action::Telegram { lines, .. } => lines.iter().map(|l| (' ', 0, l.clone())).collect(),
         // Perintah selalu tampil utuh: pengguna menyetujui apa yang ia lihat.

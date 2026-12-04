@@ -968,6 +968,8 @@ pub enum Need {
     Searxng,
     /// Mesin LaTeX llmy (`tectonic.rs`).
     Tectonic,
+    /// Pembaca PDF (`pdf.rs`).
+    Pdfium,
 }
 
 /// Daftar yang tidak ditawarkan lagi ("Jangan tanya lagi"), di bagian `web` api.json.
@@ -980,6 +982,7 @@ impl Need {
             Need::Telegram => "TELEGRAM",
             Need::Searxng => "SEARXNG",
             Need::Tectonic => "TECTONIC",
+            Need::Pdfium => "PDFIUM",
         }
     }
 
@@ -989,6 +992,7 @@ impl Need {
             Need::Telegram => "Bot Telegram".into(),
             Need::Searxng => "Pencarian web (SearXNG)".into(),
             Need::Tectonic => "LaTeX (Tectonic)".into(),
+            Need::Pdfium => "Pembaca PDF (PDFium)".into(),
         }
     }
 
@@ -1011,6 +1015,7 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
         Need::Telegram => "token dari @BotFather, lalu kode 6 angka".into(),
         Need::Searxng => "pasang otomatis (±300 MB, tanpa admin) atau isi alamat".into(),
         Need::Tectonic => "unduh Tectonic (±20 MB, tanpa admin); paket LaTeX diunduh saat dipakai".into(),
+        Need::Pdfium => "unduh PDFium dari pdfium-binaries (±8 MB, tanpa admin)".into(),
     };
     let it = |l: &str, n: String| Item { label: format!("{l:<18}"), note: n };
     let items = [it("Isi sekarang", how), it("Nanti", "lanjut tanpa ini".into()), it("Jangan tanya lagi", "tetap bisa diisi lewat /setup".into())];
@@ -1024,6 +1029,13 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
                 },
                 Need::Telegram => telegram(scr, Use::Cli)?,
                 Need::Searxng => searxng(scr)?,
+                Need::Pdfium => {
+                    scr.draw(&[(DIM, "Mengunduh PDFium…".to_string())]);
+                    Some(match crate::pdf::install(&Cancel::default()) {
+                        Ok(p) => (true, format!("✓ PDFium terpasang: {}", p.display())),
+                        Err(e) => (false, format!("✗ PDFium: {e}")),
+                    })
+                }
                 Need::Tectonic => {
                     scr.draw(&[(DIM, format!("Mengunduh Tectonic {}…", crate::tectonic::VERSION))]);
                     Some(match crate::tectonic::install(&Cancel::default()) {

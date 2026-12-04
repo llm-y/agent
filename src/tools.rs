@@ -46,6 +46,8 @@ pub fn schema() -> Value {
     let mut v = json!([
         f("read", "Read a text file (with line numbers) or list a directory. With symbol, opens the file at the definition of that function, type, or class (path may then be a directory or omitted).",
           json!({"path": s("File or directory path, relative to the working directory"), "offset": i("First line, 1-based"), "limit": i("Number of lines"), "symbol": s("Name of a function, method, struct, class, or type; for LaTeX a section title, \\label key, or \\newcommand name; for BibTeX a citation key")}), &[]),
+        f("pdf", "Read a PDF file, e.g. a two-column scientific article (column order is kept). Gives the page count and the text; pages: e.g. \"1-2,5\"; find: words or a question, returns the most relevant passages; part: part N of a long result; references: true lists the reference section and its DOIs. Table rows come one per line without column markers.",
+          json!({"path": s("PDF file, relative to the working directory"), "pages": s("Pages, e.g. 1-3,7"), "find": s("What you need, e.g. a question or keywords"), "part": i("Part N of a long result"), "references": {"type":"boolean"}}), &["path"]),
         f("ls", "List a directory: names, folders ending in /, and file sizes. depth 2-3 shows subfolders as a tree.",
           json!({"path": s("Directory, relative to the working directory; default ."), "depth": i("1 (default) to 3")}), &[]),
         f("head", "Show the first lines of a text file.",
@@ -95,6 +97,8 @@ pub enum Action {
     Web { tool: String, args: Value, lines: Vec<String> },
     /// Ringkas teks tanpa jaringan.
     Essence { text: String },
+    /// Baca PDF (`pdf.rs`); `args`: pages, find, part, references.
+    Pdf { path: PathBuf, args: Value },
     /// Pantau job latar (`job.rs`): wait, tail, stop, list.
     Job { op: String, id: u32, secs: u64 },
     /// Kirim ke Telegram pemilik (`tele::run_tool`); `lines` ditampilkan saat meminta izin.
@@ -255,6 +259,9 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
             if !path.exists() {
                 return Err(format!("{} tidak ada. Pakai path relatif terhadap folder kerja", show(cwd, &path)));
             }
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+                return Err("this is a PDF: read it with the pdf tool (pages, find, references)".into());
+            }
             Ok(Prepared {
                 title: format!("read {}", show(cwd, &path)),
                 guarded: is_secret_path(cwd, &path),
@@ -294,6 +301,20 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
                 memory: false,
                 action: Action::Read { path, offset, limit: n },
             })
+        }
+        "pdf" => {
+            let path = resolve(cwd, &str_arg(a, "path")?)?;
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+                return Err("pdf hanya untuk file .pdf; file teks dibaca dengan read".into());
+            }
+            if !path.is_file() {
+                return Err(format!("{} tidak ada. Pakai path relatif terhadap folder kerja", show(cwd, &path)));
+            }
+            let mut title = format!("pdf {}", show(cwd, &path));
+            if let Some(f) = a["find"].as_str().filter(|f| !f.is_empty()) {
+                title += &format!(" (cari: {})", f.chars().take(40).collect::<String>());
+            }
+            Ok(Prepared { title, guarded: guarded(cwd, &path), memory: false, action: Action::Pdf { path, args: a.clone() } })
         }
         "job" => {
             let op = a["action"].as_str().unwrap_or("wait").trim().to_lowercase();
@@ -807,6 +828,7 @@ pub fn run(p: Prepared, cwd: &Path, ctx: u64, cancel: &Cancel) -> Output {
         Action::Web { tool, args, .. } => web::run(&tool, &args, cap(WEB_MAX, ctx), cancel),
         Action::Essence { text } => web::essence(&text),
         Action::Job { op, id, secs } => crate::job::run(&op, id, secs, cancel),
+        Action::Pdf { path, args } => crate::pdf::run(&path, &args, cap(READ_MAX, ctx), cancel),
         Action::Telegram { text, file, kind, .. } => crate::tele::run_tool(&text, file.as_deref(), &kind, cancel),
         Action::Task { .. } => Output::err("task dijalankan oleh agent"),
     }

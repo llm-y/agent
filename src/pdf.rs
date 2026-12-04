@@ -1,0 +1,253 @@
+//! Tool `pdf` (2026-12-04, usul pengguna; W05/W05b): membaca PDF, khususnya artikel ilmiah dua kolom, dengan PDFium (mesin PDF
+//! Chromium) lewat `pdfium-render`. Dipilih dari 7 alat pada 5 artikel Elsevier: urutan kolom benar 126/128 (PEDE 110, Docling 118),
+//! daftar pustaka 266/266, baris tabel utuh 394/470, 3 dtk untuk 5 artikel. `libpdfium` (±8 MB, bblanchon/pdfium-binaries, versi
+//! dipatok) diunduh llmy ke `<state>/pdfium` saat pertama dibutuhkan, seperti Tectonic; tanpa Python.
+//! PDFium hanya boleh di-bind sekali per proses (`PdfiumLibraryBindingsAlreadyInitialized`): satu instans statis.
+
+use crate::cancel::Cancel;
+use crate::tools::Output;
+use pdfium_render::prelude::*;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+pub const TAG: &str = "chromium/8193";
+const BASE: &str = "https://github.com/bblanchon/pdfium-binaries/releases/download";
+
+fn asset() -> Option<&'static str> {
+    Some(match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "pdfium-linux-x64.tgz",
+        ("linux", "aarch64") => "pdfium-linux-arm64.tgz",
+        ("macos", "x86_64") => "pdfium-mac-x64.tgz",
+        ("macos", "aarch64") => "pdfium-mac-arm64.tgz",
+        ("windows", "x86_64") => "pdfium-win-x64.tgz",
+        ("windows", "aarch64") => "pdfium-win-arm64.tgz",
+        _ => return None,
+    })
+}
+
+pub fn dir() -> Option<PathBuf> {
+    crate::sys::state_dir().map(|d| d.join("pdfium"))
+}
+
+/// Folder yang memuat pustaka PDFium: `LLMY_PDFIUM_LIB` (uji), atau milik llmy (`lib/`, Windows `bin/`).
+fn lib_dir() -> Option<PathBuf> {
+    if let Some(d) = crate::provider::env("LLMY_PDFIUM_LIB") {
+        return Some(PathBuf::from(d));
+    }
+    dir().map(|d| d.join(if cfg!(windows) { "bin" } else { "lib" }))
+}
+
+/// Pustaka PDFium yang bisa dipakai, bila ada.
+pub fn lib() -> Option<PathBuf> {
+    let d = lib_dir()?;
+    Some(Pdfium::pdfium_platform_library_name_at_path(&d)).filter(|p| p.is_file())
+}
+
+pub fn install(cancel: &Cancel) -> Result<PathBuf, String> {
+    let a = asset().ok_or_else(|| format!("PDFium belum punya binary untuk {} {}", std::env::consts::OS, std::env::consts::ARCH))?;
+    let d = dir().ok_or("folder state tidak ditemukan")?;
+    std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+    let base = crate::provider::env("LLMY_PDFIUM_URL").unwrap_or_else(|| BASE.into());
+    let url = format!("{base}/{}/{a}", TAG.replace('/', "%2F"));
+    let arch = d.join(a);
+    let run = |c: &mut Command, what: &str| -> Result<(), String> {
+        let out = c.stdin(Stdio::null()).output().map_err(|e| format!("{what}: {e}"))?;
+        if cancel.is_set() {
+            return Err("dibatalkan".into());
+        }
+        if !out.status.success() {
+            return Err(format!("{what} gagal: {}", String::from_utf8_lossy(&out.stderr).trim().chars().take(200).collect::<String>()));
+        }
+        Ok(())
+    };
+    run(Command::new("curl").args(["-fsSL", "--retry", "2", "-o"]).arg(&arch).arg(&url), "curl")?;
+    run(Command::new("tar").arg("-xzf").arg(&arch).arg("-C").arg(&d), "tar")?;
+    let _ = std::fs::remove_file(&arch);
+    lib().ok_or_else(|| format!("pustaka PDFium tidak ada di {} sesudah dibuka", d.display()))
+}
+
+pub fn remove() -> Result<(), String> {
+    match dir() {
+        Some(d) if d.exists() => std::fs::remove_dir_all(&d).map_err(|e| format!("{}: {e}", d.display())),
+        _ => Ok(()),
+    }
+}
+
+static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
+
+/// PDFium yang sudah di-bind (sekali per proses); Err bila pustakanya belum dipasang.
+fn pdfium() -> Result<&'static Pdfium, String> {
+    if let Some(p) = PDFIUM.get() {
+        return Ok(p);
+    }
+    let l = lib().ok_or("PDFium belum dipasang (llmy pdf install)")?;
+    let b = Pdfium::bind_to_library(&l).map_err(|e| format!("PDFium {}: {e}", l.display()))?;
+    Ok(PDFIUM.get_or_init(|| Pdfium::new(b)))
+}
+
+/// Teks per halaman.
+pub fn pages(path: &Path) -> Result<Vec<String>, String> {
+    let doc = pdfium()?.load_pdf_from_file(path, None).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = vec![];
+    for p in doc.pages().iter() {
+        out.push(p.text().map(|t| t.all()).unwrap_or_default());
+    }
+    Ok(out)
+}
+
+/// Baris dipertahankan (tabel tetap satu baris per baris), tanda hubung di akhir baris disambung, dan baris kosong disisipkan
+/// sesudah baris pendek yang menutup kalimat (akhir paragraf) supaya `find` memilih per paragraf.
+pub fn paragraphs(page: &str) -> String {
+    let lines: Vec<&str> = page.lines().map(|l| l.trim_end_matches('\r').trim()).collect();
+    let typical = {
+        let mut v: Vec<usize> = lines.iter().map(|l| l.chars().count()).filter(|n| *n > 20).collect();
+        v.sort_unstable();
+        v.get(v.len() * 3 / 4).copied().unwrap_or(80)
+    };
+    let mut out = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        if l.is_empty() {
+            continue;
+        }
+        let next = lines.get(i + 1).copied().unwrap_or("");
+        if let Some(stem) = l.strip_suffix('-').filter(|s| s.ends_with(|c: char| c.is_alphabetic()))
+            && next.starts_with(|c: char| c.is_lowercase())
+        {
+            out += stem;
+            continue;
+        }
+        out += l;
+        let ends = l.ends_with(['.', '?', '!', ':']);
+        let short = l.chars().count() * 10 < typical * 8;
+        out += if ends && short { "\n\n" } else { "\n" };
+    }
+    out
+}
+
+/// "1-3,5" -> halaman (1-based) yang ada, urut tanpa ulang.
+pub fn page_list(spec: &str, n: usize) -> Vec<usize> {
+    let mut v: Vec<usize> = vec![];
+    for part in spec.split([',', ' ']).filter(|s| !s.is_empty()) {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        if let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+            for p in a.min(b).max(1)..=a.max(b).min(n) {
+                if !v.contains(&p) {
+                    v.push(p);
+                }
+            }
+        }
+    }
+    v.sort_unstable();
+    v
+}
+
+/// Bagian daftar pustaka: dari judul References/Bibliography/Daftar Pustaka terakhir sampai akhir.
+pub fn references(text: &str) -> Option<&str> {
+    let lower = text.to_lowercase();
+    ["\nreferences\n", "\nbibliography\n", "\ndaftar pustaka\n", "\nreferensi\n"]
+        .iter()
+        .filter_map(|h| lower.rfind(h).map(|i| i + h.len()))
+        .max()
+        .map(|i| &text[i..])
+}
+
+const TABLE_NOTE: &str = "[llmy: text extracted from the PDF; table rows are kept one per line without column markers. Check numbers \
+    that matter against the page.]";
+
+pub fn run(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
+    if cancel.is_set() {
+        return Output::err("dibatalkan");
+    }
+    let all = match pages(path) {
+        Ok(p) => p,
+        Err(e) => return Output::err(e),
+    };
+    let n = all.len();
+    let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let body = |sel: &[usize]| -> String {
+        sel.iter().map(|p| format!("## Page {p}\n\n{}", paragraphs(&all[p - 1]))).collect::<Vec<_>>().join("\n\n")
+    };
+    if a["references"].as_bool() == Some(true) {
+        let text = body(&(1..=n).collect::<Vec<_>>());
+        let Some(refs) = references(&text) else {
+            return Output { text: format!("{name}: {n} pages; no References section found. Use find to search."), summary: "tanpa daftar pustaka".into(), ok: true };
+        };
+        let dois = crate::sumber::dois(refs);
+        let mut t = format!("{name}: reference list ({} DOIs found)\n\n{}", dois.len(), crate::web::cut(refs, max * 3 / 4).0);
+        if !dois.is_empty() {
+            t += &format!("\n\nDOIs: {}\nTo put these works into a .bib file, call bibtex with the DOIs; works without a DOI can be found \
+                           with openalex by title and added by OpenAlex id.", dois.join(", "));
+        }
+        return Output { summary: format!("daftar pustaka, {} DOI", dois.len()), text: t, ok: true };
+    }
+    let spec = match &a["pages"] {
+        Value::String(s) => s.clone(),
+        Value::Number(x) => x.to_string(),
+        _ => String::new(),
+    };
+    let sel: Vec<usize> = if spec.trim().is_empty() { (1..=n).collect() } else { page_list(&spec, n) };
+    if sel.is_empty() {
+        return Output::err(format!("halaman di luar jangkauan: {name} punya {n} halaman"));
+    }
+    let text = body(&sel);
+    let summary = format!("{n} halaman{}", if sel.len() < n { format!(", halaman {}-{}", sel[0], sel[sel.len() - 1]) } else { String::new() });
+    let mut o = crate::web::focus(&text, a, summary, max);
+    if o.ok {
+        o.text = format!("{name}: {n} pages\n\n{}\n\n{TABLE_NOTE}", o.text);
+    }
+    o
+}
+
+/// `llmy pdf [install|status|remove|teks <file>]`.
+pub fn cli(args: &[String]) -> i32 {
+    let cancel = Cancel::default();
+    let r = match args.first().map(String::as_str).unwrap_or("status") {
+        "install" => {
+            eprintln!("Mengunduh PDFium ({TAG}, {})…", asset().unwrap_or("?"));
+            install(&cancel).map(|p| format!("PDFium terpasang: {}", p.display()))
+        }
+        "status" => Ok(match lib() {
+            Some(p) => format!("PDFium: {}", p.display()),
+            None => "PDFium belum dipasang. Pasang: llmy pdf install (atau /pdf di chat).".into(),
+        }),
+        "remove" => remove().map(|_| "PDFium milik llmy dihapus.".into()),
+        "teks" | "text" => match args.get(1) {
+            Some(f) => pages(Path::new(f)).map(|p| p.iter().enumerate().map(|(i, t)| format!("## Page {}\n\n{}", i + 1, paragraphs(t))).collect::<Vec<_>>().join("\n\n")),
+            None => Err("pakai: llmy pdf teks <file.pdf>".into()),
+        },
+        _ => Err("pakai: llmy pdf [install|status|remove|teks <file.pdf>]".into()),
+    };
+    match r {
+        Ok(m) => {
+            println!("{m}");
+            0
+        }
+        Err(e) => {
+            eprintln!("llmy pdf: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn halaman_dan_paragraf() {
+        assert_eq!(page_list("1-3,5", 4), vec![1, 2, 3]);
+        assert_eq!(page_list("3-1, 2", 10), vec![1, 2, 3]);
+        assert_eq!(page_list("9", 3), Vec::<usize>::new());
+        let p = "Energy use of neural networks is grow-\ning fast across devices and the cloud, and the\ncost of training is high.\nModel Top-1 Acc. Params\nVGG-16 [38] 71.59 [29] 138.00\nNext paragraph starts here and goes on for a while.\n";
+        let t = paragraphs(p);
+        assert!(t.contains("growing fast") && !t.contains("grow-\n"), "{t}");
+        assert!(t.contains("is high.\n\nModel Top-1"), "akhir paragraf: {t}");
+        assert!(t.contains("\nVGG-16 [38] 71.59 [29] 138.00\n"), "baris tabel utuh: {t}");
+        let doc = "## Page 9\n\nText.\nReferences\n[1] A. B, Title, J. 2020. doi:10.1145/3381831.\n[2] C. D, Other.\n";
+        let r = references(doc).unwrap();
+        assert!(r.starts_with("[1] A. B") && crate::sumber::dois(r) == vec!["10.1145/3381831"], "{r}");
+        assert!(references("no refs here").is_none());
+    }
+}

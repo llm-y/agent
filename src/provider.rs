@@ -91,6 +91,12 @@ pub struct Provider {
 /// Context cloud dibatasi agar biaya tidak melonjak; `--ctx` menaikkannya.
 const CLOUD_CTX: u64 = 200_000;
 const OLLAMA_CTX: u64 = 32_768;
+/// ID akun di pesan galat provider (`account 'pJBMW6-...'`) tidak ikut ke layar dan laporan bug.
+pub fn redact_account(msg: &str) -> String {
+    static R: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| regex_lite::Regex::new(r"(?i)(account\s*'?)[A-Za-z0-9_-]{12,}").unwrap()).replace_all(msg, "${1}…").into_owned()
+}
+
 pub const RETRIES: u32 = 2;
 
 /// Model yang sedang ditunggu (label, mulai, percobaan ke-): baris status UI.
@@ -568,10 +574,15 @@ impl Provider {
             (401 | 403, _) if self.kind != Kind::Ollama && self.key_withheld() => " (kunci tidak dikirim lewat http; pakai https atau terowongan ssh)".into(),
             _ if !self.text_tools && detect::refuses(&e) => " (coba --tools text)".into(),
             (401 | 403, Kind::Anthropic | Kind::OpenAi | Kind::Gemini) => format!(" (periksa {} atau /api)", self.key_name()),
+            // NVIDIA: model ada di katalog publik tetapi tidak bisa dipanggil akun ini (laporan @buglaporbot 2026-12-04, gemma-3-12b-it).
+            (404, _) if e.msg.contains("Not found for account") => format!(
+                " (model {} tercantum di katalog {} tetapi tidak tersedia untuk akun/kunci Anda; pilih model lain lewat /model)",
+                self.model, self.profile
+            ),
             (404, _) => " (periksa nama model: /model)".into(),
             _ => String::new(),
         };
-        e.msg + &hint
+        redact_account(&e.msg) + &hint
     }
 
     /// Ambil batas model dari API sekali; gagal bukan masalah, pakai bawaan.
@@ -679,6 +690,13 @@ mod tests {
             p.explain(Fail { status: 401, msg: "HTTP 401: ditolak".into(), retry_after: None, no_retry: false, location: None })
         };
         assert!(f("zai/glm-4.7-flash").ends_with("(periksa ZAI_API_KEY atau /api)"));
+        let nv = "HTTP 404: {\"title\":\"Not Found\",\"detail\":\"Function 'ee47df99': Not found for account 'pJBMW6-c17NnoXydALvjWlm3pMDvsqI9FRigyUuhG0M'\"}";
+        assert_eq!(redact_account(nv), nv.replace("pJBMW6-c17NnoXydALvjWlm3pMDvsqI9FRigyUuhG0M", "…"));
+        let mut sess = BTreeMap::new();
+        sess.insert("nvidia".into(), api::Profile { protocol: Kind::OpenAi, url: None, key: Some("kunci-uji-123456".into()), model: Some("google/gemma-3-12b-it".into()) });
+        let p = Provider::with_options("nvidia", None, None, None, sess).unwrap();
+        let m = p.explain(Fail { status: 404, msg: nv.into(), retry_after: None, no_retry: false, location: None });
+        assert!(m.contains("tercantum di katalog nvidia tetapi tidak tersedia untuk akun/kunci Anda") && !m.contains("pJBMW6") && !m.contains("periksa nama model"), "{m}");
         assert!(f("groq/openai/gpt-oss-120b").contains("GROQ_API_KEY"));
         assert!(f("openai/gpt-x").contains("OPENAI_API_KEY"));
     }

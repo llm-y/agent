@@ -819,7 +819,7 @@ fn passages(text: &str) -> Vec<(String, String)> {
 
 /// Teks halaman untuk model: utuh bila pendek; bila panjang, bagian `part`, atau paragraf yang paling cocok
 /// dengan `find` (BM25 per paragraf, tanpa jaringan), atau bagian pertama dengan daftar judul bagian.
-fn focus(text: &str, a: &Value, summary: String, max: usize) -> Output {
+pub(crate) fn focus(text: &str, a: &Value, summary: String, max: usize) -> Output {
     let size = page_max(max);
     let all = parts(text, size);
     let n = all.len();
@@ -926,7 +926,7 @@ fn looks_html(s: &str) -> bool {
     h.contains("<!doctype html") || h.contains("<html") || h.contains("<body") || h.contains("<head")
 }
 
-fn cut(s: &str, max: usize) -> (String, bool) {
+pub(crate) fn cut(s: &str, max: usize) -> (String, bool) {
     if s.len() <= max {
         return (s.to_string(), false);
     }

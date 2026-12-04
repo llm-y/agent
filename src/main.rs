@@ -28,6 +28,7 @@ mod session;
 mod setup;
 mod pracari;
 mod sumber;
+mod pdf;
 mod tectonic;
 mod sys;
 mod tele;
@@ -61,6 +62,8 @@ Pakai:
   llmy [opsi] -p <prompt>  sekali jalan (stdin ikut dibaca bila dipipa)
   llmy api [perintah]      atur API beberapa provider (set, list, use, remove)
   llmy stats               ringkasan metrik lokal per giliran (LLMY_METRICS=off mematikan)
+  llmy pdf [install|status|remove|teks <file>]  pembaca PDF llmy (PDFium, ±8 MB, tanpa admin; tool pdf untuk model:
+                           urutan dua kolom, halaman, find, daftar pustaka + DOI). Di dalam llmy: /pdf
   llmy tectonic [install|status|remove]  mesin LaTeX llmy (Tectonic, binary resmi, tanpa admin). LaTeX diperiksa dengan
                            Tectonic; LLMY_LATEX=pdflatex memakai TeX sistem. Di dalam llmy: /tectonic
   llmy bib cek <file.bib>  periksa setiap entri ke Crossref, DataCite, OpenAlex, dan Scopus (bila kuncinya ada);
@@ -268,6 +271,9 @@ fn main() {
     }
     if sub(1) == Some("lapor") {
         std::process::exit(lapor::cli(&raw_args[2..]));
+    }
+    if sub(1) == Some("pdf") {
+        std::process::exit(pdf::cli(&raw_args[2..]));
     }
     if sub(1) == Some("tectonic") {
         std::process::exit(tectonic::cli(&raw_args[2..]));
