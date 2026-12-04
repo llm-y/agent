@@ -45,6 +45,9 @@ impl Check {
 
     /// Untuk pesan sistem.
     pub fn describe(&self) -> String {
+        if self.tex && !system_tex() {
+            return "`tectonic <main .tex file>` (output to a temporary folder)".into();
+        }
         if self.tex {
             return format!("`{} <main .tex file>` (draft, output to a temporary folder)", self.cmd);
         }
@@ -82,6 +85,10 @@ impl Check {
     /// Kompilasi draft file utama yang memuat file yang diubah. Keluaran (aux, log) ke folder
     /// sementara, jadi folder proyek tetap bersih.
     fn tex_command(&self, hit: &[&PathBuf]) -> Option<String> {
+        self.tex_cmd(hit, system_tex())
+    }
+
+    fn tex_cmd(&self, hit: &[&PathBuf], system: bool) -> Option<String> {
         let roots = tex_roots(&self.dir, hit);
         if roots.is_empty() {
             return None;
@@ -95,6 +102,11 @@ impl Check {
                 let _ = std::fs::create_dir_all(out.join(sub));
             }
             let _ = std::fs::create_dir_all(&out);
+            let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if !system {
+                cmds.push(tectonic_run(dir, &out, &name));
+                continue;
+            }
             let src = std::fs::read_to_string(root).unwrap_or_default();
             let engine = if src.contains("!TEX program = lualatex") || src.contains("{luacode}") {
                 "lualatex"
@@ -103,7 +115,6 @@ impl Check {
             } else {
                 "pdflatex"
             };
-            let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             cmds.push(format!(
                 "cd {} && {engine} -interaction=nonstopmode -halt-on-error -file-line-error -draftmode -no-shell-escape -output-directory={} {}",
                 quote(&dir.display().to_string()), quote(&out.display().to_string()), quote(&name)
@@ -156,6 +167,28 @@ fn rel(dir: &Path, p: &Path) -> String {
 }
 
 /// Kutip untuk bash (juga Git Bash di Windows).
+/// TeX sistem (pdflatex/xelatex/lualatex) hanya bila diminta; bawaannya Tectonic (permintaan pengguna 2026-12-04: satu mesin
+/// yang sama di semua OS, dipasang llmy).
+pub fn system_tex() -> bool {
+    crate::provider::env("LLMY_LATEX").as_deref() == Some("pdflatex")
+}
+
+/// Perlu Tectonic tetapi belum ada (untuk tawaran pemasangan).
+pub fn tectonic_missing() -> bool {
+    !system_tex() && crate::tectonic::bin().is_none()
+}
+
+/// Kompilasi Tectonic tanpa shell escape, keluaran ke folder sementara; exit 127 bila Tectonic belum dipasang.
+fn tectonic_run(dir: &Path, out: &Path, name: &str) -> String {
+    match crate::tectonic::bin() {
+        Some(b) => format!(
+            "cd {} && {} --untrusted --keep-logs --chatter minimal --outdir {} {}",
+            quote(&dir.display().to_string()), quote(&b.display().to_string()), quote(&out.display().to_string()), quote(name)
+        ),
+        None => "echo 'Tectonic belum dipasang (llmy tectonic install)' >&2; exit 127".into(),
+    }
+}
+
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
@@ -235,6 +268,10 @@ pub struct Gate {
 impl Gate {
     /// Perintah bila ada file relevan yang berubah.
     pub fn command(&self, changed: &[PathBuf]) -> Option<String> {
+        self.command_with(changed, system_tex())
+    }
+
+    fn command_with(&self, changed: &[PathBuf], system: bool) -> Option<String> {
         let hit: Vec<&PathBuf> = changed.iter().filter(|p| p.starts_with(&self.dir) && p.extension().and_then(|e| e.to_str()).is_some_and(|e| self.exts.contains(&e))).collect();
         if hit.is_empty() {
             return None;
@@ -252,6 +289,18 @@ impl Gate {
                 let _ = std::fs::create_dir_all(out.join(sub));
             }
             let _ = std::fs::create_dir_all(&out);
+            if !system {
+                // Tectonic menjalankan BibTeX dan kompilasi ulang sendiri: kutipan yang tidak ada di .bib ikut ketahuan.
+                let log = quote(&out.join("gate.txt").display().to_string());
+                let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let stem = name.strip_suffix(".tex").unwrap_or(&name);
+                // Peringatan kutipan/rujukan ada di .log dan .blg di folder keluaran, bukan di layar (diuji dengan Tectonic 0.17.0).
+                let logs = format!("{} {}", quote(&out.join(format!("{stem}.log")).display().to_string()), quote(&out.join(format!("{stem}.blg")).display().to_string()));
+                let run = tectonic_run(dir, &out, &name);
+                v.push(format!("{run} > {log} 2>&1 || {{ grep -A2 -E '^! |^error' {log} | head -n 30; exit 1; }}; \
+                    ! grep -hE 'Warning: (Reference|Citation) .* undefined|find a database entry' {logs} 2>/dev/null"));
+                continue;
+            }
             let name = quote(&root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
             let o = quote(&out.display().to_string());
             let run = format!("pdflatex -interaction=nonstopmode -halt-on-error -file-line-error -draftmode -no-shell-escape -output-directory={o} {name}");
@@ -573,11 +622,15 @@ mod tests {
         fs::write(sub.join("main.tex"), "% utama\n\\documentclass{article}\n\\begin{document}\\input{bab/satu}\\end{document}\n").unwrap();
         fs::write(sub.join("lain.tex"), "\\documentclass{article}\n").unwrap();
         fs::write(sub.join("bab/satu.tex"), "Halo.\n").unwrap();
-        let c = tex.command(&[sub.join("bab/satu.tex")]).unwrap();
+        let b = sub.join("bab/satu.tex");
+        let t = tex.tex_cmd(&[&b], false).unwrap();
+        assert!(t.contains("--untrusted") && t.ends_with("'main.tex'") || t.ends_with("exit 127"), "Tectonic bawaan: {t}");
+        let c = tex.tex_cmd(&[&b], true).unwrap();
         assert!(c.contains("pdflatex -interaction=nonstopmode -halt-on-error -file-line-error -draftmode -no-shell-escape") && c.ends_with("'main.tex'") && !c.contains("lain.tex"), "{c}");
         assert!(std::env::temp_dir().join(format!("llmy-tex-{}/bab", std::process::id())).is_dir());
         fs::write(sub.join("x.tex"), "\\documentclass{article}\\usepackage{fontspec}\n").unwrap();
-        assert!(tex.command(&[sub.join("x.tex")]).unwrap().contains("xelatex"));
+        let x = sub.join("x.tex");
+        assert!(tex.tex_cmd(&[&x], true).unwrap().contains("xelatex"));
         assert!(tex.command(&[sub.join("README.md")]).is_none());
         // Galat LaTeX: baris galat dan baris l.N saja, bukan log ratusan baris.
         let log = "This is pdfTeX\n(./main.tex\nLaTeX2e <2024>\n./main.tex:12: Undefined control sequence.\nl.12 \\foo\n           \nNo pages of output.\n[exit 1]";
@@ -624,8 +677,10 @@ mod tests {
         assert!(gates(&sub, Some("off")).is_empty());
         let tex = g.iter().find(|x| x.safe).unwrap();
         fs::write(sub.join("main.tex"), "\\documentclass{article}\n").unwrap();
-        let c = tex.command(&[sub.join("main.tex")]).unwrap();
+        let c = tex.command_with(&[sub.join("main.tex")], true).unwrap();
         assert!(c.contains("Reference .* undefined") && c.contains("'main.tex'"), "{c}");
+        let t = tex.command_with(&[sub.join("main.tex")], false).unwrap();
+        assert!(t.contains("exit 127") || t.contains("--untrusted") && t.contains("(Reference|Citation) .* undefined") && t.contains("main.blg"), "Tectonic: {t}");
         let s = test_summary("running 2 tests\ntest a ... ok\ntest b ... FAILED\nthread 'b' panicked at src/lib.rs:3:5:\nassertion `left == right` failed\n  left: 1\n right: 2\n");
         assert!(s.contains("panicked at src/lib.rs:3:5") && s.contains("right: 2"), "{s}");
     }

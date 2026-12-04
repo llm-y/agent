@@ -966,6 +966,8 @@ pub enum Need {
     Key(&'static str),
     Telegram,
     Searxng,
+    /// Mesin LaTeX llmy (`tectonic.rs`).
+    Tectonic,
 }
 
 /// Daftar yang tidak ditawarkan lagi ("Jangan tanya lagi"), di bagian `web` api.json.
@@ -977,6 +979,7 @@ impl Need {
             Need::Key(v) => v,
             Need::Telegram => "TELEGRAM",
             Need::Searxng => "SEARXNG",
+            Need::Tectonic => "TECTONIC",
         }
     }
 
@@ -985,6 +988,7 @@ impl Need {
             Need::Key(v) => WEB.iter().find(|w| w.var == v).map_or(v.to_string(), |w| w.label.to_string()),
             Need::Telegram => "Bot Telegram".into(),
             Need::Searxng => "Pencarian web (SearXNG)".into(),
+            Need::Tectonic => "LaTeX (Tectonic)".into(),
         }
     }
 
@@ -1006,6 +1010,7 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
         Need::Key(v) => WEB.iter().find(|w| w.var == v).map_or(String::new(), |w| format!("buat kunci di {}", w.url)),
         Need::Telegram => "token dari @BotFather, lalu kode 6 angka".into(),
         Need::Searxng => "pasang otomatis (±300 MB, tanpa admin) atau isi alamat".into(),
+        Need::Tectonic => "unduh Tectonic (±20 MB, tanpa admin); paket LaTeX diunduh saat dipakai".into(),
     };
     let it = |l: &str, n: String| Item { label: format!("{l:<18}"), note: n };
     let items = [it("Isi sekarang", how), it("Nanti", "lanjut tanpa ini".into()), it("Jangan tanya lagi", "tetap bisa diisi lewat /setup".into())];
@@ -1019,6 +1024,13 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
                 },
                 Need::Telegram => telegram(scr, Use::Cli)?,
                 Need::Searxng => searxng(scr)?,
+                Need::Tectonic => {
+                    scr.draw(&[(DIM, format!("Mengunduh Tectonic {}…", crate::tectonic::VERSION))]);
+                    Some(match crate::tectonic::install(&Cancel::default()) {
+                        Ok(p) => (true, format!("✓ Tectonic terpasang: {}", p.display())),
+                        Err(e) => (false, format!("✗ Tectonic: {e}")),
+                    })
+                }
             };
             Ok(match r {
                 Some((saved, msg)) => (saved, Some(msg)),

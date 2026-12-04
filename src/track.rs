@@ -13,6 +13,7 @@ const MAX_FILES: usize = 20_000;
 /// File lebih besar tidak disimpan isinya: perubahan tetap terlihat, tetapi tak bisa dikembalikan.
 const MAX_FILE: u64 = 1 << 20;
 const MAX_TOTAL: usize = 64 << 20;
+const MAX_BIB: u64 = 32 << 20;
 
 #[derive(Clone)]
 struct Entry {
@@ -69,6 +70,9 @@ fn walk(dir: &Path, prev: &Tree, t: &mut Tree, total: &mut usize, depth: usize) 
         let text = match prev.files.get(&p) {
             Some(old) if old.mtime == mtime && old.len == len => old.text.clone(),
             _ if len <= MAX_FILE && *total + len as usize <= MAX_TOTAL => std::fs::read_to_string(&p).ok().map(Arc::new),
+            // .bib selalu disimpan (sampai 32 MB, di luar anggaran total): perubahan lewat bash yang memasukkan entri bukan dari
+            // registry harus bisa dikembalikan (`bib.rs`).
+            _ if crate::bib::is_bib(&p) && len <= MAX_BIB => std::fs::read_to_string(&p).ok().map(Arc::new),
             _ => None,
         };
         if let Some(s) = &text {

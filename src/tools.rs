@@ -1037,6 +1037,11 @@ fn script_cmd(lang: &str, code: &str) -> String {
     format!("{run} <<'{end}'\n{code}\n{end}")
 }
 
+/// Pemeriksaan llmy (verifikasi, uji akhir): ditunggu sampai selesai atau `timeout`, lalu dihentikan; tidak menjadi job latar.
+pub fn run_check(cmd: &str, timeout: u64, cwd: &Path, ctx: u64, cancel: &Cancel) -> Output {
+    bash_jobs(cmd, timeout, cwd, cap(BASH_MAX, ctx), cancel, false).unwrap_or_else(Output::err)
+}
+
 #[cfg(test)]
 fn bash(cmd: &str, timeout: u64, cwd: &Path, max: usize, cancel: &Cancel) -> Result<Output, String> {
     bash_jobs(cmd, timeout, cwd, max, cancel, false)
@@ -1058,6 +1063,14 @@ fn bash_jobs(cmd: &str, timeout: u64, cwd: &Path, max: usize, cancel: &Cancel, j
         c.env_remove(k);
     }
     c.env_remove(crate::tele::TOKEN);
+    // Tectonic milik llmy bisa dipanggil langsung dari bash (`tectonic main.tex`).
+    if let Some(b) = crate::tectonic::bin_dir().filter(|d| d.is_dir()) {
+        let mut paths = vec![b];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        if let Ok(p) = std::env::join_paths(paths) {
+            c.env("PATH", p);
+        }
+    }
     let mut child = c.spawn().map_err(io)?;
     drop(c); // tutup ujung tulis milik kita agar pembaca mendapat EOF
     let pid = child.id();

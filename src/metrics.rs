@@ -28,6 +28,8 @@ pub struct Turn {
     pub review: u32,
     /// Kunci \\cite di naskah yang tidak ada di .bib (`Agent::cite_gate`).
     pub cite_missing: u32,
+    /// Entri .bib yang dibaca/ditulis lewat tool dan belum terverifikasi ke registry (`Agent::bib_audit`).
+    pub bib_unverified: u32,
     pub review_revise: u32,
     pub cycles: u32,
     /// `read` ulang yang dijawab "tidak berubah" atau dengan diff saja.
@@ -75,7 +77,7 @@ pub fn write(t: &Turn, model: &str, flow: &str, end: &str, tokens: u64) {
         "v": crate::VERSION, "model": model, "flow": flow, "end": end, "secs": (secs * 10.0).round() / 10.0, "tokens": tokens,
         "steps": t.steps, "tool_fail": t.tool_fail, "check_pass": t.check_pass, "check_fail": t.check_fail,
         "gate_pass": t.gate_pass, "gate_fail": t.gate_fail, "subagents": t.subagents,
-        "repaired_args": t.repaired_args, "loose_edits": t.loose_edits, "iface_warn": t.iface_warn, "iface_block": t.iface_block, "bib_block": t.bib_block, "review": t.review, "cite_missing": t.cite_missing, "review_revise": t.review_revise, "cycles": t.cycles, "reread_same": t.reread_same, "reread_diff": t.reread_diff, "restored": t.restored, "scripts": t.scripts, "dois": t.dois, "dois_bad": t.dois_bad, "source_fail": t.source_fail, "ground_bad": t.ground_bad, "ground_fail": t.ground_fail, "calls": t.calls, "tokens_total": t.tokens_total, "pracari": t.pracari,
+        "repaired_args": t.repaired_args, "loose_edits": t.loose_edits, "iface_warn": t.iface_warn, "iface_block": t.iface_block, "bib_block": t.bib_block, "review": t.review, "cite_missing": t.cite_missing, "bib_unverified": t.bib_unverified, "review_revise": t.review_revise, "cycles": t.cycles, "reread_same": t.reread_same, "reread_diff": t.reread_diff, "restored": t.restored, "scripts": t.scripts, "dois": t.dois, "dois_bad": t.dois_bad, "source_fail": t.source_fail, "ground_bad": t.ground_bad, "ground_fail": t.ground_fail, "calls": t.calls, "tokens_total": t.tokens_total, "pracari": t.pracari,
     });
     let open = std::fs::OpenOptions::new().create(true).append(true).open(&f);
     if let Ok(mut h) = open {

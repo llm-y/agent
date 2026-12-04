@@ -28,6 +28,7 @@ mod session;
 mod setup;
 mod pracari;
 mod sumber;
+mod tectonic;
 mod sys;
 mod tele;
 mod text;
@@ -60,6 +61,10 @@ Pakai:
   llmy [opsi] -p <prompt>  sekali jalan (stdin ikut dibaca bila dipipa)
   llmy api [perintah]      atur API beberapa provider (set, list, use, remove)
   llmy stats               ringkasan metrik lokal per giliran (LLMY_METRICS=off mematikan)
+  llmy tectonic [install|status|remove]  mesin LaTeX llmy (Tectonic, binary resmi, tanpa admin). LaTeX diperiksa dengan
+                           Tectonic; LLMY_LATEX=pdflatex memakai TeX sistem. Di dalam llmy: /tectonic
+  llmy bib cek <file.bib>  periksa setiap entri ke Crossref, DataCite, OpenAlex, dan Scopus (bila kuncinya ada);
+                           exit 1 bila ada yang belum terverifikasi
   llmy lapor [catatan]     tautan laporan bug siap kirim ke @buglaporbot (Telegram); isinya ditampilkan dulu.
                            Di dalam llmy: /lapor. Ditawarkan sendiri saat giliran macet (LLMY_LAPOR=off)
   llmy setup               menu: pasang provider gratis (Groq, Cerebras, OpenRouter (:free),
@@ -125,7 +130,9 @@ Gerbang sumber: DOI di jawaban akhir diperiksa ke Crossref/DataCite (dan Scopus/
 memanggil model; yang gagal dikembalikan sekali lalu ditandai. LLMY_SUMBER=tandai hanya menandai, off mematikan;
 LLMY_SUMBER=ketat juga mencocokkan tahun dan penulis pertama dan mewajibkan DOI di entri .bib baru.
 File .bib hanya menerima entri yang diambil llmy dari registry lewat tool bibtex (DOI: Crossref/DataCite; id OpenAlex;
-EID Scopus); entri ketikan model ditolak atau dikembalikan. LLMY_BIB=off mematikan. Bila permintaan meminta rujukan dan web diizinkan,
+EID Scopus); entri ketikan model ditolak atau dikembalikan, begitu juga \\bibitem dan entri filecontents yang diketik di .tex.
+Entri lama di .bib yang dibaca/ditulis llmy diperiksa ke Crossref, DataCite, OpenAlex, dan Scopus (bila web diizinkan); yang belum
+terverifikasi dilaporkan. LLMY_BIB=off mematikan semuanya. Bila permintaan meminta rujukan dan web diizinkan,
 llmy mencari ke OpenAlex (atau Crossref) dulu dan memberikan rekamannya ke model sebelum menulis; LLMY_PRACARI=off mematikan.
 Permintaan berita/hal terkini: tahun lampau dibuang dari kueri pencarian, hasil pencarian umum yang tipis dilengkapi Google
 News, dan butir jawaban yang tidak ada di hasil tool dikembalikan sekali lalu ditandai. LLMY_DASAR=tandai|off.
@@ -261,6 +268,12 @@ fn main() {
     }
     if sub(1) == Some("lapor") {
         std::process::exit(lapor::cli(&raw_args[2..]));
+    }
+    if sub(1) == Some("tectonic") {
+        std::process::exit(tectonic::cli(&raw_args[2..]));
+    }
+    if sub(1) == Some("bib") {
+        std::process::exit(bib::cli(&raw_args[2..]));
     }
     if sub(1) == Some("stats") {
         std::process::exit(metrics::cli());

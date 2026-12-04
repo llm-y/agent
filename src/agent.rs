@@ -84,6 +84,8 @@ pub enum Cmd {
     Review(Option<String>),
     /// `/exit`: perbarui memori proyek dari sesi ini (`memory::apply_exit`), lalu UI keluar.
     Exit,
+    /// `/tectonic`: pasang Tectonic (mesin LaTeX) sekarang.
+    Tectonic,
 }
 
 pub struct Agent {
@@ -97,6 +99,8 @@ pub struct Agent {
     pub(crate) tools: Value,
     /// Entri BibTeX yang diambil llmy dari registry di proses ini (`bib.rs`): hanya ini yang boleh masuk file .bib.
     pub(crate) bib_ok: Vec<crate::bib::Fields>,
+    /// Isi file .bib (hash) yang entrinya sudah diperiksa ke registry di proses ini (`bib_audit`).
+    bib_seen: std::collections::HashSet<u64>,
     /// Kebutuhan yang sudah ditawarkan di proses ini (`offer`): tidak ditanya dua kali.
     offered: std::collections::HashSet<crate::setup::Need>,
     /// Byte daftar tool, ikut terkirim di setiap permintaan.
@@ -298,7 +302,7 @@ pub(crate) fn system_prompt(cwd: &std::path::Path, rules: &str, checks: &[Check]
 impl Agent {
     pub fn new(provider: Provider, perm: Perm, interactive: bool, cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>) -> Self {
         let mut a = Agent {
-            provider, perm, interactive, cwd, cancel, tx, msgs: vec![], tools: tools::schema(), bib_ok: vec![], offered: Default::default(), schema_bytes: 0,
+            provider, perm, interactive, cwd, cancel, tx, msgs: vec![], tools: tools::schema(), bib_ok: vec![], bib_seen: Default::default(), offered: Default::default(), schema_bytes: 0,
             used: 0, counted: 0, ratio: 3.0, session: None,
             checks: vec![], verify_ok: false, vmem: verify::Memory::default(),
             flow: Flow::Loop, planner: None, fallback: vec![], snap: None, sub: false,
@@ -472,6 +476,7 @@ impl Agent {
                 Cmd::Searxng => self.install_searxng(),
                 Cmd::Review(r) => self.set_review(r),
                 Cmd::Exit => self.exit_memory(),
+                Cmd::Tectonic => self.install_tectonic(),
                 Cmd::Flow(f) => self.set_flow(f),
                 Cmd::Clear => {
                     self.msgs.truncate(1);
@@ -1060,6 +1065,8 @@ impl Agent {
                     }
                     // bibtex: entri resmi ditulis ke file oleh llmy sendiri, lewat `write` (izin, undo, verifikasi sama).
                     let (o, s) = if o.ok && c["function"]["name"] == "bibtex" { self.bib_write(c, o, s, &mut history) } else { (o, s) };
+                    let o = self.bib_audit(c, o);
+                    let o = self.latex_missing(c, o);
                     if o.ok {
                         self.turn_dois.extend(crate::sumber::sources(&o.text));
                     }
@@ -1468,7 +1475,7 @@ impl Agent {
         }
         if let Some(e) = self.bib_block(&p) {
             self.send(Ev::Tool { title: p.title.clone(), detail: vec![] });
-            self.send(Ev::ToolDone { ok: false, summary: "ditolak: entri .bib bukan dari registry".into() });
+            self.send(Ev::ToolDone { ok: false, summary: "ditolak: rujukan bukan dari registry".into() });
             self.stat.bib_block += 1;
             return (Output::err(e), Step::Continue);
         }
@@ -1671,8 +1678,10 @@ impl Agent {
                 rejected.push(format!("{rel}: {}", crate::iface::cjs_error(&c.path, b)));
                 continue;
             }
-            if crate::bib::on() && crate::bib::is_bib(&c.path) && c.known {
-                let bad = crate::bib::violations(c.before.as_deref().unwrap_or(""), c.after.as_deref().unwrap_or(""), &self.bib_ok);
+            if crate::bib::on() && (crate::bib::is_bib(&c.path) || crate::bib::is_tex(&c.path)) && c.known {
+                let (b0, a0) = (c.before.as_deref().unwrap_or(""), c.after.as_deref().unwrap_or(""));
+                let tex = crate::bib::is_tex(&c.path);
+                let bad = if tex { crate::bib::tex_violations(b0, a0, &self.bib_ok) } else { crate::bib::violations(b0, a0, &self.bib_ok) };
                 let back = !bad.is_empty()
                     && match &c.before {
                         Some(b) => std::fs::write(&c.path, b).is_ok(),
@@ -1680,7 +1689,7 @@ impl Agent {
                     };
                 if back {
                     self.stat.bib_block += 1;
-                    rejected.push(crate::bib::rejection(&rel, &bad));
+                    rejected.push(if tex { crate::bib::tex_rejection(&rel, &bad) } else { crate::bib::rejection(&rel, &bad) });
                     continue;
                 }
             }
@@ -1753,6 +1762,13 @@ impl Agent {
             }
         }
         saved
+    }
+
+    /// Naskah .tex berubah tetapi Tectonic (mesin LaTeX llmy) belum ada: tawarkan pemasangan sebelum pemeriksaan dijalankan.
+    fn offer_tectonic(&mut self, changed: &[PathBuf]) {
+        if changed.iter().any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex"))) && verify::tectonic_missing() {
+            self.offer(crate::setup::Need::Tectonic, "naskah LaTeX perlu diperiksa, Tectonic belum dipasang");
+        }
     }
 
     /// Kebutuhan yang terbaca dari permintaan pengguna, sebelum model mulai: Telegram, Scopus, WoS, pencarian web.
@@ -1910,6 +1926,14 @@ impl Agent {
         self.send(Ev::Tool { title: "periksa kutipan".into(), detail: vec![] });
         self.send(Ev::ToolDone { ok: false, summary: format!("{} kunci \\cite tanpa entri", missing.len()) });
         let avail: Vec<String> = avail.into_iter().take(60).collect();
+        let avail_v = avail.clone();
+        let missing: Vec<String> = missing.into_iter().map(|m| {
+            let key = m.split(" (").next().unwrap_or(&m).to_string();
+            match crate::bib::nearest(&key, &avail_v) {
+                Some(n) => format!("{m} -> did you mean {n}?"),
+                None => m,
+            }
+        }).collect();
         Some(format!(
             "[llmy citation check] These \\cite keys have no entry in the .bib file: {}. Keys in the .bib: {}. Use those keys in the .tex, \
              or add the missing works with the bibtex tool (DOIs, OpenAlex ids, or Scopus EIDs); do not type BibTeX entries. If a work \
@@ -1989,18 +2013,86 @@ impl Agent {
         None
     }
 
+    /// `pdflatex`/`latexmk`/`xelatex` dari model tidak ada di komputer ini: tawarkan Tectonic dan arahkan model ke sana.
+    fn latex_missing(&mut self, c: &Value, mut o: Output) -> Output {
+        if c["function"]["name"] != "bash" || !o.text.ends_with("[exit 127]") {
+            return o;
+        }
+        let cmd = c["function"]["arguments"].to_string();
+        if !["pdflatex", "latexmk", "xelatex", "lualatex", "bibtex"].iter().any(|w| cmd.contains(w)) {
+            return o;
+        }
+        if crate::tectonic::bin().is_none() {
+            self.offer(crate::setup::Need::Tectonic, "perintah LaTeX tidak ada di komputer ini");
+        }
+        if let Some(b) = crate::tectonic::bin() {
+            o.text += &format!(
+                "\n[llmy: this computer has no TeX Live. Use Tectonic instead (it is on PATH: {}): `tectonic --untrusted main.tex` compiles \
+                 to main.pdf and runs BibTeX itself.]",
+                b.display()
+            );
+        }
+        o
+    }
+
+    /// Entri `.bib` yang dibaca atau ditulis lewat tool diperiksa ke Crossref, DataCite, OpenAlex, dan Scopus (sekali per isi file per
+    /// proses; entri yang diambil llmy sendiri tidak dicek ulang). Yang belum terverifikasi dilaporkan ke pengguna dan ke model.
+    /// Registry hanya dihubungi bila web diizinkan tanpa bertanya.
+    fn bib_audit(&mut self, c: &Value, mut o: Output) -> Output {
+        let name = c["function"]["name"].as_str().unwrap_or("");
+        if !crate::bib::on() || self.sub || !o.ok || !matches!(name, "read" | "head" | "tail" | "write" | "edit" | "bibtex")
+            || !(self.perm.is_all() || self.perm.allow_web)
+        {
+            return o;
+        }
+        let args = match &c["function"]["arguments"] {
+            Value::String(t) => serde_json::from_str::<Value>(t).ok().or_else(|| tools::repair_args(t)).unwrap_or_default(),
+            v => v.clone(),
+        };
+        let Some(path) = args["path"].as_str().map(|p| self.cwd.join(p.trim().trim_start_matches('@'))) else { return o };
+        if !crate::bib::is_bib(&path) {
+            return o;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { return o };
+        let n = crate::sumber::bib_entries(&text).len();
+        if n == 0 || !self.bib_seen.insert(crate::sys::fnv(text.as_bytes())) {
+            return o;
+        }
+        let rel = path.strip_prefix(&self.cwd).unwrap_or(&path).display().to_string().replace('\\', "/");
+        self.send(Ev::Tool { title: format!("periksa {rel} ({n} entri) ke registry"), detail: vec![] });
+        let res = crate::bib::audit(&text, &self.bib_ok, &self.cancel, &mut |_, _| {});
+        let (user, model) = crate::bib::audit_report(&rel, &res);
+        let ok = res.iter().filter(|(_, c)| matches!(c, crate::bib::Check::Ok(_))).count();
+        let bad = res.iter().filter(|(_, c)| c.bad()).count();
+        self.stat.bib_unverified += bad as u32;
+        self.send(Ev::ToolDone {
+            ok: bad == 0,
+            summary: if bad == 0 { format!("{ok}/{n} terverifikasi") } else { format!("{ok}/{n} terverifikasi, {bad} belum") },
+        });
+        if let Some(m) = model {
+            self.send(Ev::Info(user));
+            o.text += &format!("\n\n{m}");
+        }
+        o
+    }
+
     /// Penjaga `.bib` sebelum menulis: entri baru atau yang diubah harus berasal dari registry (`bib.rs`).
     fn bib_block(&self, p: &Prepared) -> Option<String> {
         let Action::Write { path, old, new, .. } = &p.action else { return None };
-        if !crate::bib::on() || p.memory || !crate::bib::is_bib(path) {
-            return None;
-        }
-        let bad = crate::bib::violations(old.as_deref().unwrap_or(""), new, &self.bib_ok);
-        if bad.is_empty() {
+        if !crate::bib::on() || p.memory {
             return None;
         }
         let rel = path.strip_prefix(&self.cwd).unwrap_or(path).display().to_string().replace('\\', "/");
-        Some(crate::bib::rejection(&rel, &bad))
+        let old = old.as_deref().unwrap_or("");
+        if crate::bib::is_bib(path) {
+            let bad = crate::bib::violations(old, new, &self.bib_ok);
+            return (!bad.is_empty()).then(|| crate::bib::rejection(&rel, &bad));
+        }
+        if crate::bib::is_tex(path) {
+            let bad = crate::bib::tex_violations(old, new, &self.bib_ok);
+            return (!bad.is_empty()).then(|| crate::bib::tex_rejection(&rel, &bad));
+        }
+        None
     }
 
     /// Penolakan penjaga antarmuka sebelum menulis: `write` utuh atas file yang ada tetapi belum dibaca, atau
@@ -2181,6 +2273,17 @@ impl Agent {
 
     /// `/searxng`: pemasangan seperti `llmy searxng install`, kemajuan sebagai baris info. Skema tool tetap selama proses
     /// (aturan riwayat Claude), jadi tool searxng baru ditawarkan saat llmy dibuka lagi.
+    fn install_tectonic(&mut self) {
+        if let Some(p) = crate::tectonic::managed() {
+            return self.send(Ev::Info(format!("Tectonic sudah terpasang: {}", p.display())));
+        }
+        self.send(Ev::Info(format!("Mengunduh Tectonic {} (sekitar 20 MB, tanpa admin)…", crate::tectonic::VERSION)));
+        match crate::tectonic::install(&self.cancel) {
+            Ok(p) => self.send(Ev::Info(format!("Tectonic terpasang: {}. Paket LaTeX diunduh saat pertama kali dipakai.", p.display()))),
+            Err(e) => self.send(Ev::Error(format!("Tectonic gagal dipasang: {e}"))),
+        }
+    }
+
     fn install_searxng(&mut self) {
         if crate::web::search_tool() == Some("searxng") {
             return self.send(Ev::Info("SearXNG sudah aktif; tool searxng tersedia.".into()));
@@ -2395,6 +2498,7 @@ impl Agent {
     /// Uji proyek untuk file yang berubah di giliran ini, bila belum lulus untuk isi yang sama.
     fn gate(&mut self) -> GateEnd {
         let changed: Vec<PathBuf> = self.turn_log.keys().cloned().collect();
+        self.offer_tectonic(&changed);
         if changed.is_empty() || self.gates.is_empty() {
             return GateEnd::Skip;
         }
@@ -2438,8 +2542,8 @@ impl Agent {
         let (mut failed, mut gone) = (vec![], vec![]);
         let mut score: Option<(usize, usize)> = None;
         for (i, cmd) in &run {
-            let p = Prepared { action: Action::Bash { cmd: cmd.clone(), timeout: 600, script: None }, title: "uji".into(), guarded: false, memory: false };
-            let o = tools::run(p, &self.gates[*i].dir, self.provider.ctx, &self.cancel);
+            // Pemeriksaan ditunggu hasilnya (bukan job latar): lewat batas tetap dihentikan.
+            let o = tools::run_check(cmd, 600, &self.gates[*i].dir, self.provider.ctx, &self.cancel);
             if let Some((a, b)) = crate::git::score(&o.text) {
                 let s = score.unwrap_or((0, 0));
                 score = Some((s.0 + a, s.1 + b));
@@ -2490,6 +2594,7 @@ impl Agent {
     /// atau None bila tidak ada yang dijalankan.
     pub(crate) fn verify(&mut self) -> Option<String> {
         let changed = self.vmem.changed();
+        self.offer_tectonic(&changed);
         let run: Vec<(usize, String)> = self.checks.iter().enumerate().filter_map(|(i, c)| c.command(&changed).map(|cmd| (i, cmd))).collect();
         if run.is_empty() || self.cancel.is_set() {
             self.vmem.skip();
@@ -2521,8 +2626,7 @@ impl Agent {
         }
         let (mut failed, mut ran, mut gone, mut weight) = (vec![], vec![], vec![], 0);
         for (i, cmd) in &run {
-            let p = Prepared { action: Action::Bash { cmd: cmd.clone(), timeout: 300, script: None }, title: "verifikasi".into(), guarded: false, memory: false };
-            let o = tools::run(p, &self.checks[*i].dir, self.provider.ctx, &self.cancel);
+            let o = tools::run_check(cmd, 300, &self.checks[*i].dir, self.provider.ctx, &self.cancel);
             if self.cancel.is_set() {
                 self.vmem.skip();
                 self.send(Ev::ToolDone { ok: false, summary: "dibatalkan".into() });

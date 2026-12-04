@@ -28,12 +28,13 @@ const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'
 /// berjalan tidak ikut menyetujui.
 const ASK_GUARD: Duration = Duration::from_millis(500);
 
-const COMMANDS: [(&str, &str); 17] = [
+const COMMANDS: [(&str, &str); 18] = [
     ("/help", "bantuan"),
     ("/model", "pilih model dari menu, atau /model <nama>"),
     ("/api", "atur atau pilih API provider"),
     ("/setup", "menu: pasang provider dan kunci tool internet"),
     ("/searxng", "pasang pencarian web SearXNG sekarang (gratis, tanpa kunci, tanpa admin)"),
+    ("/tectonic", "pasang Tectonic (LaTeX ringan) sekarang, tanpa admin"),
     ("/think", "aktif/nonaktifkan thinking"),
     ("/auto", "mode auto: setujui semua tanpa tanya (juga Shift+Tab)"),
     ("/mode", "alur kerja: loop (satu model) atau bdi (perencana + pekerja)"),
@@ -1055,6 +1056,7 @@ impl Ui {
             "/undo" => self.start(Cmd::Undo),
             "/lapor" => self.start(Cmd::Lapor(arg.trim().into())),
             "/searxng" => self.start(Cmd::Searxng),
+            "/tectonic" => self.start(Cmd::Tectonic),
             "/think" => self.start(Cmd::Think),
             "/remember" if arg.trim().is_empty() => self.lines(DIM, "  ", "Pakai: /remember <fakta> (proyek ini) atau /remember all <fakta> (semua proyek)"),
             "/remember" => self.start(Cmd::Remember(arg.trim().into())),

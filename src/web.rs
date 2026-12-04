@@ -1685,6 +1685,31 @@ fn prefer_doi(doi: &str, own: Option<String>, cancel: &Cancel) -> Option<String>
     own
 }
 
+/// Satu karya OpenAlex (`W...` atau `doi:10...`). Ok(None) = tidak ada.
+pub fn openalex_work(id: &str, cancel: &Cancel) -> Result<Option<Value>, String> {
+    let (_, _, oa) = registries();
+    match openalex_get(&format!("{oa}/{id}"), cancel) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.starts_with("HTTP 404") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Kandidat OpenAlex untuk sebuah judul (maks. 3): (id, judul, doi).
+pub fn openalex_titles(title: &str, cancel: &Cancel) -> Result<Vec<(String, String, String)>, String> {
+    let (_, _, oa) = registries();
+    let v = openalex_get(&format!("{oa}?search={}&per-page=3", enc(title)), cancel)?;
+    Ok(v["results"].as_array().into_iter().flatten().map(|w| (j(&w["id"]), j(&w["title"]), j(&w["doi"]))).collect())
+}
+
+/// Kandidat Scopus untuk kueri Scopus (mis. `TITLE("...")` atau `EID(2-s2.0-...)`): (judul, eid, doi). Err bila kunci tidak ada.
+pub fn scopus_find(query: &str, cancel: &Cancel) -> Result<Vec<(String, String, String)>, String> {
+    let h = [("X-ELS-APIKey", key("scopus")?), ("Accept", "application/json".into())];
+    let v = get_json(&format!("{}?query={}&count=3", index_base("scopus"), enc(query)), &h, cancel)?;
+    Ok(v["search-results"]["entry"].as_array().into_iter().flatten().filter(|e| e["error"].is_null())
+        .map(|e| (j(&e["dc:title"]), j(&e["eid"]), j(&e["prism:doi"]))).collect())
+}
+
 /// Pesan bila kunci Scopus belum ada; `Agent` mengenalinya untuk menawarkan pengisian kunci.
 pub const SCOPUS_NO_KEY: &str = "SCOPUS_API_KEY belum diisi";
 

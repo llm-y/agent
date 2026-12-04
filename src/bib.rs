@@ -146,6 +146,211 @@ pub fn violations(old: &str, new: &str, fetched: &[Fields]) -> Vec<String> {
     bad
 }
 
+/// Daftar pustaka yang diketik langsung di naskah `.tex`: `\\bibitem` baru (lingkungan `thebibliography`) dan entri BibTeX di
+/// `filecontents` yang tidak berasal dari registry. Yang sudah ada di isi lama dibiarkan.
+pub fn tex_violations(old: &str, new: &str, fetched: &[Fields]) -> Vec<String> {
+    static ITEM: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    static FC: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let item = ITEM.get_or_init(|| regex_lite::Regex::new(r"\\bibitem\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}").unwrap());
+    let fc = FC.get_or_init(|| regex_lite::Regex::new(r"(?s)\\begin\{filecontents\*?\}(?:\[[^\]]*\])?\{[^}]*\}(.*?)\\end\{filecontents\*?\}").unwrap());
+    let keys = |t: &str| -> Vec<String> { item.captures_iter(t).map(|c| c[1].trim().to_string()).collect() };
+    let old_items = keys(old);
+    let mut bad: Vec<String> = keys(new).into_iter().filter(|k| !old_items.contains(k)).map(|k| format!("\\bibitem{{{k}}} (typed reference)")).collect();
+    let blocks = |t: &str| -> String { fc.captures_iter(t).map(|c| c[1].to_string()).collect::<Vec<_>>().join("\n") };
+    bad.extend(violations(&blocks(old), &blocks(new), fetched).into_iter().map(|b| format!("{b} (in filecontents)")));
+    bad
+}
+
+pub fn is_tex(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex"))
+}
+
+pub fn tex_rejection(rel: &str, bad: &[String]) -> String {
+    format!(
+        "rejected: {rel} may not contain a typed reference list, so no reference can be made up:\n- {}\nPut the references in a .bib \
+         file with the bibtex tool (DOIs, OpenAlex ids, or Scopus EIDs), cite them with \\cite, and use \\bibliography{{...}}. Do not type \
+         \\bibitem lines or BibTeX entries in the .tex.",
+        bad.join("\n- ")
+    )
+}
+
+// ---- pemeriksaan entri yang sudah ada (2026-12-04, usul pengguna) ----
+
+/// Hasil pemeriksaan satu entri ke registry.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Check {
+    /// Terverifikasi; sumbernya.
+    Ok(String),
+    /// DOI terdaftar untuk karya lain (judul terdaftarnya).
+    Other(String),
+    /// Tidak ditemukan; alasannya.
+    Missing(String),
+    /// Registry tidak menjawab; tidak dinilai.
+    Error(String),
+}
+
+impl Check {
+    pub fn bad(&self) -> bool {
+        matches!(self, Check::Other(_) | Check::Missing(_))
+    }
+}
+
+fn title_words(s: &str) -> std::collections::HashSet<String> {
+    crate::sumber::fold(s).split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4).map(String::from).collect()
+}
+
+/// Judul sama: separuh kata penting masing-masing ada di yang lain. Judul kosong tidak bisa dinilai (dianggap sama).
+pub fn same_title(a: &str, b: &str) -> bool {
+    let (x, y) = (title_words(a), title_words(b));
+    if x.is_empty() || y.is_empty() {
+        return true;
+    }
+    let hit = x.intersection(&y).count();
+    hit * 2 >= x.len() && hit * 2 >= y.len()
+}
+
+/// Periksa satu entri: DOI ke Crossref/DataCite (lalu OpenAlex); tanpa DOI: rekaman OpenAlex/EID Scopus di entri, atau judul dicari di
+/// OpenAlex lalu Scopus (bila kuncinya ada).
+pub fn check_entry(entry: &str, cancel: &crate::cancel::Cancel) -> Check {
+    let title = crate::sumber::bib_field(entry, "title").unwrap_or_default();
+    let doi = crate::sumber::bib_field(entry, "doi").and_then(|d| crate::sumber::dois(&d).into_iter().next());
+    if let Some(d) = doi {
+        return match crate::web::doi_meta(&d, cancel) {
+            Ok(Some(m)) if same_title(&m.title, &title) => Check::Ok("Crossref/DataCite".into()),
+            Ok(Some(m)) => Check::Other(m.title),
+            Ok(None) => match crate::web::openalex_work(&format!("doi:{d}"), cancel) {
+                Ok(Some(w)) if same_title(w["title"].as_str().unwrap_or(""), &title) => Check::Ok("OpenAlex".into()),
+                Ok(_) => Check::Missing(format!("DOI {d} tidak terdaftar di Crossref, DataCite, maupun OpenAlex")),
+                Err(e) => Check::Error(e),
+            },
+            Err(e) => Check::Error(e),
+        };
+    }
+    if title.trim().is_empty() {
+        return Check::Missing("tanpa DOI dan tanpa judul".into());
+    }
+    if let Some(w) = crate::sumber::bib_field(entry, "url").and_then(|u| u.rsplit('/').next().filter(|x| x.starts_with('W')).map(String::from))
+        && let Ok(Some(v)) = crate::web::openalex_work(&w, cancel)
+        && same_title(v["title"].as_str().unwrap_or(""), &title)
+    {
+        return Check::Ok(format!("OpenAlex {w}"));
+    }
+    let mut errs = vec![];
+    match crate::web::openalex_titles(&title, cancel) {
+        Ok(c) => {
+            if let Some((id, _, d)) = c.iter().find(|(_, t, _)| same_title(t, &title)) {
+                let id = id.rsplit('/').next().unwrap_or(id);
+                return Check::Ok(if d.is_empty() { format!("OpenAlex {id}") } else { format!("OpenAlex {id}, DOI {}", bare_doi(d)) });
+            }
+        }
+        Err(e) => errs.push(e),
+    }
+    if crate::web::secret("SCOPUS_API_KEY").is_some() {
+        let q = format!("TITLE(\"{}\")", title.replace('"', " "));
+        match crate::web::scopus_find(&q, cancel) {
+            Ok(c) => {
+                if let Some((_, eid, _)) = c.iter().find(|(t, _, _)| same_title(t, &title)) {
+                    return Check::Ok(format!("Scopus {eid}"));
+                }
+            }
+            Err(e) => errs.push(e),
+        }
+    }
+    let sources = 1 + usize::from(crate::web::secret("SCOPUS_API_KEY").is_some());
+    if errs.len() >= sources {
+        return Check::Error(errs.join("; "));
+    }
+    let where_ = if crate::web::secret("SCOPUS_API_KEY").is_some() { "OpenAlex maupun Scopus" } else { "OpenAlex (Scopus: kunci belum ada)" };
+    Check::Missing(format!("tanpa DOI dan judulnya tidak ditemukan di {where_}"))
+}
+
+static CHECKED: std::sync::Mutex<Option<std::collections::HashMap<String, Check>>> = std::sync::Mutex::new(None);
+
+/// Periksa semua entri file. Entri yang diambil llmy di proses ini (`fetched`) tidak dicek ulang; hasil lain di-cache per isi entri.
+pub fn audit(text: &str, fetched: &[Fields], cancel: &crate::cancel::Cancel, progress: &mut dyn FnMut(usize, usize)) -> Vec<(String, Check)> {
+    let all = crate::sumber::bib_entries(text);
+    let mut out = vec![];
+    for (i, e) in all.iter().enumerate() {
+        if cancel.is_set() {
+            break;
+        }
+        progress(i + 1, all.len());
+        if parse(&e.text).is_some_and(|f| from_pool(&f, fetched)) {
+            out.push((e.key.clone(), Check::Ok("diambil llmy".into())));
+            continue;
+        }
+        let k: String = e.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(c) = CHECKED.lock().unwrap_or_else(|x| x.into_inner()).get_or_insert_with(Default::default).get(&k).cloned() {
+            out.push((e.key.clone(), c));
+            continue;
+        }
+        let c = check_entry(&e.text, cancel);
+        if !matches!(c, Check::Error(_)) {
+            CHECKED.lock().unwrap_or_else(|x| x.into_inner()).get_or_insert_with(Default::default).insert(k, c.clone());
+        }
+        out.push((e.key.clone(), c));
+    }
+    out
+}
+
+/// (ringkasan untuk layar, catatan untuk model bila ada yang belum terverifikasi).
+pub fn audit_report(rel: &str, res: &[(String, Check)]) -> (String, Option<String>) {
+    let ok = res.iter().filter(|(_, c)| matches!(c, Check::Ok(_))).count();
+    let err = res.iter().filter(|(_, c)| matches!(c, Check::Error(_))).count();
+    let bad: Vec<(&String, &Check)> = res.iter().filter(|(_, c)| c.bad()).map(|(k, c)| (k, c)).collect();
+    let why = |c: &Check| match c {
+        Check::Other(t) => format!("DOI terdaftar untuk karya lain: \"{}\"", t.chars().take(80).collect::<String>()),
+        Check::Missing(w) => w.clone(),
+        _ => String::new(),
+    };
+    let mut user = format!("Pemeriksaan {rel}: {} entri, {ok} terverifikasi (Crossref/DataCite/OpenAlex/Scopus)", res.len());
+    if err > 0 {
+        user += &format!(", {err} belum bisa diperiksa (registry tidak menjawab)");
+    }
+    if bad.is_empty() {
+        return (user, None);
+    }
+    user += &format!("\n⚠ belum terverifikasi: {}", bad.iter().map(|(k, c)| format!("@{k} ({})", why(c))).collect::<Vec<_>>().join("; "));
+    let model = format!(
+        "[llmy checked the {} entries of {rel} against Crossref, DataCite, OpenAlex, and Scopus: {ok} verified. Not verified: {}. Do not cite \
+         unverified entries. If the real work exists, find it (openalex, doi, scopus), add it with the bibtex tool, and delete the unverified \
+         entry; otherwise tell the user.]",
+        res.len(),
+        bad.iter().map(|(k, c)| format!("@{k} ({})", why(c))).collect::<Vec<_>>().join("; ")
+    );
+    (user, Some(model))
+}
+
+/// `llmy bib cek <file.bib>`: periksa semua entri; exit 1 bila ada yang belum terverifikasi.
+pub fn cli(args: &[String]) -> i32 {
+    let (Some("cek" | "check"), Some(f)) = (args.first().map(String::as_str), args.get(1)) else {
+        eprintln!("Pakai: llmy bib cek <file.bib>   (periksa setiap entri ke Crossref, DataCite, OpenAlex, dan Scopus bila kuncinya ada)");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(f) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{f}: {e}");
+            return 2;
+        }
+    };
+    let cancel = crate::cancel::Cancel::default();
+    let res = audit(&text, &[], &cancel, &mut |i, n| eprint!("\rmemeriksa {i}/{n}…"));
+    eprintln!();
+    for (k, c) in &res {
+        let s = match c {
+            Check::Ok(src) => format!("ok      @{k} ({src})"),
+            Check::Other(t) => format!("BEDA    @{k}: DOI terdaftar untuk karya lain: \"{t}\""),
+            Check::Missing(w) => format!("TIDAK   @{k}: {w}"),
+            Check::Error(e) => format!("galat   @{k}: {}", e.chars().take(120).collect::<String>()),
+        };
+        println!("{s}");
+    }
+    let (sum, _) = audit_report(f, &res);
+    println!("{}", sum.lines().next().unwrap_or(""));
+    i32::from(res.iter().any(|(_, c)| c.bad()))
+}
+
 /// Pesan untuk model saat tulisan `.bib` ditolak atau dikembalikan.
 pub fn rejection(rel: &str, bad: &[String]) -> String {
     format!(
@@ -188,6 +393,41 @@ pub fn bib_files(tex: &str, dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+/// Kunci yang paling mirip, untuk saran: nama dan tahun dipisah (`kaisis2020` vs `Kaissis2020secure`: kaisis~kaissis, 2020=2020),
+/// atau jarak edit seluruh kunci <= sepertiga panjangnya.
+pub fn nearest(key: &str, keys: &[String]) -> Option<String> {
+    fn lev(a: &str, b: &str) -> usize {
+        let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.iter().enumerate() {
+            let mut cur = vec![i + 1];
+            for (j, cb) in b.iter().enumerate() {
+                cur.push((prev[j] + usize::from(ca != cb)).min(prev[j + 1] + 1).min(cur[j] + 1));
+            }
+            prev = cur;
+        }
+        prev[b.len()]
+    }
+    static K: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let k = K.get_or_init(|| regex_lite::Regex::new(r"^([A-Za-z]+?)[-_:.]?((?:19|20)\d\d)").unwrap());
+    let split = |s: &str| k.captures(s).map(|c| (c[1].to_lowercase(), c[2].to_string()));
+    let me = key.to_lowercase();
+    let mine = split(key);
+    let mut best: Option<(usize, &String)> = None;
+    for c in keys {
+        let l = c.to_lowercase();
+        let d = match (&mine, split(c)) {
+            (Some((fa, ya)), Some((fb, yb))) if *ya == yb && lev(fa, &fb) <= (fa.len().max(fb.len()) / 4).max(1) => lev(fa, &fb),
+            _ if lev(&me, &l) * 3 <= me.chars().count().max(l.chars().count()) => lev(&me, &l),
+            _ => continue,
+        };
+        if best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, c));
+        }
+    }
+    best.map(|(_, c)| c.clone())
 }
 
 /// Nama keluarga penulis pertama, dilipat (Müller = muller).
@@ -397,6 +637,42 @@ mod tests {
         assert!(!violations("", broken, &[]).is_empty(), "kurung tidak seimbang");
         // @string/@comment tidak dinilai.
         assert!(violations("", "@comment{dibuat llmy}\n@string{acm = \"ACM\"}", &[]).is_empty());
+    }
+
+    #[test]
+    fn daftar_pustaka_ketikan_di_tex_ditolak() {
+        let old = "\\begin{thebibliography}{9}\n\\bibitem{lama} A. Lama, 2001.\n\\end{thebibliography}";
+        let new = "\\begin{thebibliography}{9}\n\\bibitem{lama} A. Lama, 2001.\n\\bibitem[Doe(2021)]{doe21} J. Doe. Fake. 2021.\n\\end{thebibliography}";
+        let v = tex_violations(old, new, &[]);
+        assert!(v.len() == 1 && v[0].contains("doe21"), "{v:?}");
+        assert!(tex_violations(old, old, &[]).is_empty(), "isi lama dibiarkan");
+        let fc = "\\begin{filecontents*}{ref.bib}\n@article{Fake2023, title={X}, author={A B}, year={2023}}\n\\end{filecontents*}\n\\cite{Fake2023}";
+        let v = tex_violations("", fc, &[]);
+        assert!(v.len() == 1 && v[0].contains("Fake2023") && v[0].contains("filecontents"), "{v:?}");
+        let ok = format!("\\begin{{filecontents}}[overwrite]{{ref.bib}}\n{CR}\n\\end{{filecontents}}");
+        assert!(tex_violations("", &ok, &fetched()).is_empty(), "entri dari registry di filecontents boleh");
+        assert!(tex_violations("", "Teks biasa \\cite{a}.", &[]).is_empty());
+    }
+
+    #[test]
+    fn judul_sama() {
+        assert!(same_title("Green AI", "{Green} {AI}") && same_title("Deep learning", "Deep Learning."));
+        assert!(!same_title("Green AI", "Quantum gardening with llamas"));
+        assert!(same_title("Attention Is All You Need", "Attention is all you need") && same_title("", "apa saja"));
+        let (u, m) = audit_report("p.bib", &[("a".into(), Check::Ok("Crossref/DataCite".into())), ("b".into(), Check::Missing("tanpa DOI".into())),
+            ("c".into(), Check::Other("Green AI".into())), ("d".into(), Check::Error("HTTP 500".into()))]);
+        assert!(u.contains("4 entri, 1 terverifikasi") && u.contains("1 belum bisa diperiksa") && u.contains("@b (tanpa DOI)")
+            && u.contains("@c (DOI terdaftar untuk karya lain: \"Green AI\")"), "{u}");
+        assert!(m.unwrap().contains("Do not cite unverified entries"));
+        assert_eq!(audit_report("p.bib", &[("a".into(), Check::Ok("x".into()))]).1, None);
+    }
+
+    #[test]
+    fn saran_kunci_terdekat() {
+        let keys = vec!["Kaissis2020secure".to_string(), "Schwartz2020".to_string()];
+        assert_eq!(nearest("kaisis2020", &keys).as_deref(), Some("Kaissis2020secure"));
+        assert_eq!(nearest("schwarz2020", &keys).as_deref(), Some("Schwartz2020"));
+        assert_eq!(nearest("doe2021fake", &keys), None);
     }
 
     #[test]
