@@ -2,6 +2,7 @@ mod agent;
 mod anthropic;
 mod api;
 mod bib;
+mod job;
 mod bdi;
 mod cancel;
 mod dasar;
@@ -124,6 +125,9 @@ EID Scopus); entri ketikan model ditolak atau dikembalikan. LLMY_BIB=off mematik
 llmy mencari ke OpenAlex (atau Crossref) dulu dan memberikan rekamannya ke model sebelum menulis; LLMY_PRACARI=off mematikan.
 Permintaan berita/hal terkini: tahun lampau dibuang dari kueri pencarian, hasil pencarian umum yang tipis dilengkapi Google
 News, dan butir jawaban yang tidak ada di hasil tool dikembalikan sekali lalu ditandai. LLMY_DASAR=tandai|off.
+Perintah bash/script tidak dibunuh oleh batas waktu: lewat batasnya (bawaan 120 dtk) perintah tetap jalan di latar sebagai
+job (render, build panjang) dan model menunggunya dengan tool job; llmy -p menunggu job selesai sebelum keluar, keluar dari
+llmy menghentikannya. LLMY_JOBS=off: dibunuh seperti dulu. Saat sibuk, Ctrl+C dua kali keluar.
 edit berlaku hanya di dalam folder kerja. bash berjalan dengan hak akses Anda.";
 
 struct Opts {
@@ -237,6 +241,7 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
 }
 
 fn main() {
+    sys::close_inherited();
     let raw_args: Vec<String> = std::env::args().collect();
     let sub = |i: usize| raw_args.get(i).map(String::as_str);
     if sub(1) == Some("setup") || (sub(1) == Some("api") && sub(2) == Some("setup")) {
@@ -288,6 +293,7 @@ fn main() {
     let c = cancel.clone();
     sys::on_signal(move || {
         c.cancel();
+        job::stop_all();
         if interactive {
             // Terminal yang tidak lagi dibaca (mis. server `s` mati sementara llmy memegang master pty-nya) membuat
             // tulisan pemulihan tertahan selamanya: dibatasi 0,5 dtk, lalu keluar apa pun yang terjadi.
@@ -312,7 +318,9 @@ fn main() {
     std::thread::spawn(move || agent.serve(crx));
     match o.prompt {
         None => {
-            if let Err(e) = ui::run(cwd, cancel, tx, rx, ctx, auto) {
+            let r = ui::run(cwd, cancel, tx, rx, ctx, auto);
+            job::stop_all();
+            if let Err(e) = r {
                 die(&e.to_string());
             }
         }
@@ -325,7 +333,10 @@ fn main() {
                 }
             }
             let _ = ctx.send(Cmd::User(p));
-            std::process::exit(print_mode(rx, o.resume.is_some()));
+            let code = print_mode(rx, o.resume.is_some());
+            job::wait_all(&cancel);
+            job::stop_all();
+            std::process::exit(code);
         }
     }
 }

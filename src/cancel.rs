@@ -51,6 +51,14 @@ impl Cancel {
         }
     }
 
+    /// Proses yang dipindah ke job latar (`job.rs`): Esc tidak lagi membunuhnya.
+    pub fn clear_pid(&self, pid: u32) {
+        let mut g = self.pid.lock().unwrap();
+        if *g == Some(pid) {
+            *g = None;
+        }
+    }
+
     /// try_wait di bawah kunci, supaya pid tidak pernah dibunuh setelah dipanen
     /// (nomornya bisa dipakai ulang oleh proses lain).
     pub fn reap(&self, child: &mut Child) -> std::io::Result<Option<ExitStatus>> {

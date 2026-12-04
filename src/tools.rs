@@ -33,6 +33,9 @@ pub fn readonly_schema() -> Value {
         .filter(|t| matches!(t["function"]["name"].as_str(), Some("read" | "ls" | "grep" | "head" | "tail"))).cloned().collect())
 }
 
+/// Batas waktu `bash`/`script` hanya titik kembali ke model, bukan pembunuh (job latar, `job.rs`).
+const TIMEOUT_DESC: &str = "Seconds before llmy hands control back to you, default 120. The command is not killed then: it keeps running as a background job (see the job tool). 0 = wait until it finishes";
+
 pub fn schema() -> Value {
     fn f(name: &str, desc: &str, props: Value, req: &[&str]) -> Value {
         json!({"type":"function","function":{"name":name,"description":desc,
@@ -57,9 +60,11 @@ pub fn schema() -> Value {
         f("write", "Create a new file or overwrite a whole file. Prefer edit for existing files.",
           json!({"path": s("File path, relative to the working directory"), "content": s("Full file content")}), &["path", "content"]),
         f("bash", "Run a bash command in the working directory. Use it for build, test, git; not for reading or searching files.",
-          json!({"command": s("Command"), "timeout": i("Seconds, default 120, max 600")}), &["command"]),
+          json!({"command": s("Command"), "timeout": i(TIMEOUT_DESC)}), &["command"]),
         f("script", "Run a short Python program (or Node with lang node) in the working directory to make the same mechanical change in many files at once, e.g. rename a function everywhere, replace a pattern, update imports. One script instead of many edit calls. llmy reports which files changed with a diff, checks them, and /undo reverts them. Print what you changed. For a change in one or two places use edit.",
-          json!({"code": s("Program source. Use relative paths; read files, change the text, write them back"), "lang": {"type":"string","enum":["python","node"],"description":"Default python"}, "timeout": i("Seconds, default 120, max 600")}), &["code"]),
+          json!({"code": s("Program source. Use relative paths; read files, change the text, write them back"), "lang": {"type":"string","enum":["python","node"],"description":"Default python"}, "timeout": i(TIMEOUT_DESC)}), &["code"]),
+        f("job", "A bash or script command that runs past its timeout is not killed: it keeps running in the background as a job (e.g. rendering audio or video, long builds). wait: until it finishes or `seconds` pass; tail: its latest output now; stop: end it; list: all jobs.",
+          json!({"action": {"type":"string","enum":["wait","tail","stop","list"]}, "id": i("Job number; default the latest"), "seconds": i("For wait: default 600; 0 = until it finishes")}), &["action"]),
         f("task", "Give a self-contained subtask to a sub-agent. It starts with a fresh context and the same tools, works alone, and returns a short report with the files it changed. Use it for an independent part of a large job (for example one module or one group of files) or a broad search whose details you do not need. Do small steps yourself. Write complete instructions: the sub-agent cannot see this conversation.",
           json!({"task": s("Complete instructions: goal, relevant files, constraints, and what to report back"), "files": {"type":"array","items":{"type":"string"},"description":"Files the sub-agent should start from"},
                  "readonly": {"type":"boolean","description":"true if the sub-agent only needs to read and search (it then gets only read tools). Several readonly tasks in one reply run in parallel"}}), &["task"]),
@@ -90,6 +95,8 @@ pub enum Action {
     Web { tool: String, args: Value, lines: Vec<String> },
     /// Ringkas teks tanpa jaringan.
     Essence { text: String },
+    /// Pantau job latar (`job.rs`): wait, tail, stop, list.
+    Job { op: String, id: u32, secs: u64 },
     /// Kirim ke Telegram pemilik (`tele::run_tool`); `lines` ditampilkan saat meminta izin.
     Telegram { text: String, file: Option<PathBuf>, kind: String, lines: Vec<String> },
     /// Sub-agent dengan context baru (dijalankan oleh `Agent`, bukan `run`). `readonly`: hanya
@@ -288,6 +295,13 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
                 action: Action::Read { path, offset, limit: n },
             })
         }
+        "job" => {
+            let op = a["action"].as_str().unwrap_or("wait").trim().to_lowercase();
+            let id = int_arg(a, "id").unwrap_or(0).min(u32::MAX as u64) as u32;
+            let secs = int_arg(a, "seconds").unwrap_or(600).clamp(1, crate::job::WAIT_MAX);
+            let title = if id == 0 { format!("job {op}") } else { format!("job {op} {id}") };
+            Ok(Prepared { title, guarded: false, memory: false, action: Action::Job { op, id, secs } })
+        }
         "essence" => {
             let text = str_arg(a, "text")?;
             if text.trim().is_empty() {
@@ -359,7 +373,7 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
             if cmd.trim().is_empty() || cmd.contains('\0') {
                 return Err("command kosong atau tidak valid".into());
             }
-            let timeout = int_arg(a, "timeout").unwrap_or(120).clamp(1, 600);
+            let timeout = int_arg(a, "timeout").unwrap_or(120).min(86_400);
             // `pip install` ke Python sistem ditolak PEP 668 di distro baru: dialihkan ke .venv lewat uv, dan
             // perintah yang ditampilkan untuk izin adalah perintah hasil pengalihan.
             if let Some(r) = crate::pyenv::pip_rewrite(&cmd) {
@@ -377,7 +391,7 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
                 "node" | "js" | "javascript" => "node",
                 l => return Err(format!("lang `{l}` tidak didukung: pakai python atau node")),
             };
-            let timeout = int_arg(a, "timeout").unwrap_or(120).clamp(1, 600);
+            let timeout = int_arg(a, "timeout").unwrap_or(120).min(86_400);
             let n = code.lines().count();
             Ok(Prepared {
                 title: format!("script {lang} ({n} baris)"),
@@ -779,7 +793,12 @@ pub fn run(p: Prepared, cwd: &Path, ctx: u64, cancel: &Cancel) -> Output {
         }
         Action::Write { path, old, new, is_edit } => write(&path, old, &new, is_edit).unwrap_or_else(Output::err),
         Action::Bash { cmd, timeout, .. } => {
-            let mut o = bash(&cmd, timeout, cwd, cap(BASH_MAX, ctx), cancel).unwrap_or_else(Output::err);
+            // Perintah yang sama masih jalan sebagai job: jangan dijalankan dua kali (render ganda, file saling timpa).
+            let short: String = cmd.chars().take(200).collect();
+            if let Some((id, _)) = crate::job::running().into_iter().find(|(_, c)| *c == short) {
+                return Output::err(format!("this command is still running as job {id}; do not start it again. Use job with action wait (seconds 0 = until it finishes), tail, or stop"));
+            }
+            let mut o = bash_jobs(&cmd, timeout, cwd, cap(BASH_MAX, ctx), cancel, crate::job::on()).unwrap_or_else(Output::err);
             if cmd.starts_with("{ [ -d .venv ] ||") {
                 o.text = format!("{}\n[{}]", o.text, crate::pyenv::PIP_NOTE);
             }
@@ -787,6 +806,7 @@ pub fn run(p: Prepared, cwd: &Path, ctx: u64, cancel: &Cancel) -> Output {
         }
         Action::Web { tool, args, .. } => web::run(&tool, &args, cap(WEB_MAX, ctx), cancel),
         Action::Essence { text } => web::essence(&text),
+        Action::Job { op, id, secs } => crate::job::run(&op, id, secs, cancel),
         Action::Telegram { text, file, kind, .. } => crate::tele::run_tool(&text, file.as_deref(), &kind, cancel),
         Action::Task { .. } => Output::err("task dijalankan oleh agent"),
     }
@@ -956,7 +976,7 @@ fn write(path: &Path, old: Option<String>, new: &str, is_edit: bool) -> Result<O
 }
 
 /// Penampung output berbatas: simpan awal dan akhir, buang tengah.
-struct Capped {
+pub(crate) struct Capped {
     head: Vec<u8>,
     tail: Vec<u8>,
     dropped: usize,
@@ -964,11 +984,18 @@ struct Capped {
 }
 
 impl Capped {
-    fn new(max: usize) -> Self {
+    pub(crate) fn new(max: usize) -> Self {
         Capped { head: vec![], tail: vec![], dropped: 0, max }
     }
 
-    fn push(&mut self, mut b: &[u8]) {
+    /// Akhir keluaran sampai `n` byte, tanpa mengubah isi (pemantauan job).
+    pub(crate) fn peek(&self, n: usize) -> String {
+        let t = if self.tail.is_empty() { &self.head } else { &self.tail };
+        let from = t.len().saturating_sub(n);
+        String::from_utf8_lossy(&t[from..]).into_owned()
+    }
+
+    pub(crate) fn push(&mut self, mut b: &[u8]) {
         let room = (self.max / 2).saturating_sub(self.head.len()).min(b.len());
         self.head.extend_from_slice(&b[..room]);
         b = &b[room..];
@@ -1010,7 +1037,13 @@ fn script_cmd(lang: &str, code: &str) -> String {
     format!("{run} <<'{end}'\n{code}\n{end}")
 }
 
+#[cfg(test)]
 fn bash(cmd: &str, timeout: u64, cwd: &Path, max: usize, cancel: &Cancel) -> Result<Output, String> {
+    bash_jobs(cmd, timeout, cwd, max, cancel, false)
+}
+
+/// `timeout` 0 = tanpa batas. `jobs`: lewat batas -> dipindah ke latar (`job.rs`); tanpanya dibunuh (`LLMY_JOBS=off`).
+fn bash_jobs(cmd: &str, timeout: u64, cwd: &Path, max: usize, cancel: &Cancel, jobs: bool) -> Result<Output, String> {
     let io = |e: std::io::Error| format!("bash: {e}");
     let (mut rd, wr) = std::io::pipe().map_err(io)?;
     let mut c = sys::shell();
@@ -1047,7 +1080,16 @@ fn bash(cmd: &str, timeout: u64, cwd: &Path, max: usize, cancel: &Cancel) -> Res
         if let Some(s) = cancel.reap(&mut child).map_err(io)? {
             break s;
         }
-        if !timed_out && start.elapsed() > Duration::from_secs(timeout) {
+        if !timed_out && timeout > 0 && start.elapsed() > Duration::from_secs(timeout) {
+            // Masih jalan (render, build panjang): dipindah ke latar, bukan dibunuh.
+            if jobs && !cancel.is_set() {
+                cancel.clear_pid(pid);
+                let id = crate::job::adopt(cmd, child, pid, buf.clone(), start);
+                let now = crate::job::run("tail", id, 0, cancel);
+                let text = format!("{}\n[llmy: it is still running after {timeout} s, so llmy did not stop it: it continues in the background as job {id}. \
+                    Do not run it again. Use the job tool: action wait (seconds 0 = until it finishes), tail, or stop.]", now.text);
+                return Ok(Output { text, summary: format!("masih jalan · dipindah ke latar (job {id})"), ok: true });
+            }
             timed_out = true;
             sys::kill_tree(pid);
         }
@@ -1359,6 +1401,19 @@ mod tests {
         let t = Instant::now();
         assert_eq!(bash("sleep 20", 30, &d, BASH_MAX, &c).unwrap().summary, "dibatalkan");
         assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lewat_batas_jadi_job_tanpa_batas_ditunggu() {
+        let d = dir("job");
+        let c = Cancel::default();
+        let o = bash_jobs("sleep 2; echo beres", 1, &d, BASH_MAX, &c, true).unwrap();
+        assert!(o.ok && o.text.contains("continues in the background as job") && o.summary.contains("dipindah ke latar"), "{}", o.text);
+        let w = crate::job::run("wait", 0, 0, &c);
+        assert!(w.text.contains("finished") && w.text.contains("beres"), "{}", w.text);
+        let o = bash_jobs("sleep 1.2; echo tanpa-batas", 0, &d, BASH_MAX, &c, true).unwrap();
+        assert!(o.ok && o.text.contains("tanpa-batas"), "{}", o.text);
     }
 
     #[test]

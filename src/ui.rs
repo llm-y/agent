@@ -414,6 +414,13 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
     ui.intro();
     let r = ui.main_loop(rx);
     cancel.cancel();
+    // Terminal yang tidak lagi dibaca (server `s` mati, master pty bocor ke llmy) membuat tulisan penutup tertahan
+    // selamanya; jalur sinyal sudah dibatasi 0,5 dtk, jalur keluar biasa juga: sesudah 1 dtk keluar paksa.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(1));
+        crate::job::stop_all();
+        std::process::exit(0);
+    });
     ui.erase();
     let r = r.and(ui.flush());
     restore();
@@ -1171,8 +1178,13 @@ impl Ui {
         let popup = !self.popup.is_empty();
         match k.code {
             KeyCode::Char('c') if ctrl => {
-                if self.busy {
+                // Sibuk: Ctrl+C pertama menghentikan giliran, kedua (dalam 2 dtk) keluar walau giliran belum berhenti
+                // (laporan pengguna 2026-12-04: model mengulang render terus dan llmy tidak bisa ditinggalkan).
+                if self.busy && self.exit_hint.is_some() {
+                    self.quit = true;
+                } else if self.busy {
                     self.stop();
+                    self.exit_hint = Some(Instant::now());
                 } else if !self.ed.buf.is_empty() {
                     self.ed.clear();
                 } else if self.exit_hint.is_some() {

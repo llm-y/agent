@@ -737,6 +737,7 @@ impl Agent {
         let mut gate_left = 2;
         let mut source_left = 1;
         let mut ground_left = 1;
+        let mut job_left = 1;
         if !self.sub {
             self.turn_dois.clear();
             self.turn_dois.extend(std::mem::take(&mut self.pre_dois));
@@ -880,6 +881,20 @@ impl Agent {
                     ground_left -= 1;
                     self.push(json!({"role":"user","content":fb}));
                     continue;
+                }
+                // Job latar (render, build panjang) yang masih jalan: model diingatkan sekali untuk menunggunya.
+                let jobs = if self.sub { vec![] } else { crate::job::running() };
+                if !jobs.is_empty() && job_left > 0 && !self.cancel.is_set() {
+                    job_left -= 1;
+                    let l: Vec<String> = jobs.iter().map(|(i, c)| format!("job {i}: {c}")).collect();
+                    self.push(json!({"role":"user","content":format!(
+                        "[llmy: these background jobs are still running:\n{}\nIf the user's request needs their result, call job with action wait \
+                         before you finish; otherwise say that they are still running.]", l.join("\n"))}));
+                    continue;
+                }
+                if !jobs.is_empty() {
+                    let l: Vec<String> = jobs.iter().map(|(i, c)| format!("job {i} ({})", c.chars().take(60).collect::<String>())).collect();
+                    self.send(Ev::Info(format!("Masih jalan di latar: {}. Dihentikan saat llmy keluar.", l.join(", "))));
                 }
                 if r.content.trim().is_empty() {
                     self.send(Ev::Info("Model tidak memberi jawaban.".into()));
@@ -2609,7 +2624,7 @@ fn shrink_inner(msgs: &mut Vec<Value>, limit: usize) -> (usize, usize) {
 
 fn detail(p: &Prepared) -> Detail {
     match &p.action {
-        Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } => vec![],
+        Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Job { .. } => vec![],
         Action::Task { task, .. } => task.lines().map(|l| (' ', 0, l.to_string())).collect(),
         Action::Web { lines, .. } | Action::Telegram { lines, .. } => lines.iter().map(|l| (' ', 0, l.clone())).collect(),
         // Perintah selalu tampil utuh: pengguna menyetujui apa yang ia lihat.

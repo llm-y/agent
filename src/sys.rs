@@ -128,6 +128,20 @@ pub fn own_group(_: &mut Command) {}
 
 /// Sinyal berhenti: jalankan `f`, lalu keluar. Di Windows Ctrl-C sudah sampai ke
 /// seluruh proses di konsol yang sama, jadi tidak perlu apa-apa.
+/// Tutup fd warisan di atas stderr. `s` membocorkan master pty (`/dev/ptmx`) ke program di dalamnya: bila server `s` mati,
+/// llmy sendiri memegang master itu, terminalnya tidak pernah putus, dan tulisan ke layar tertahan selamanya (proses uji
+/// yatim 2026-11 dan 2026-12-04). Dipanggil paling awal di `main`, sebelum file atau thread apa pun dibuka.
+#[cfg(unix)]
+pub fn close_inherited() {
+    for fd in 3..1024 {
+        // SAFETY: belum ada fd milik program ini di atas 2 saat dipanggil.
+        unsafe { libc::close(fd) };
+    }
+}
+
+#[cfg(not(unix))]
+pub fn close_inherited() {}
+
 #[cfg(unix)]
 pub fn on_signal(f: impl FnOnce() + Send + 'static) {
     // Diblokir sebelum thread lain dibuat; std mengosongkan mask untuk proses anak.
