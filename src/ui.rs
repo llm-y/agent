@@ -274,6 +274,8 @@ struct Ui {
     w: usize,
     h: usize,
     live: Vec<Row>,
+    /// Baris yang sudah dicetak permanen (2000 terakhir): digambar ulang saat ukuran layar berubah atau Ctrl+L.
+    hist: std::collections::VecDeque<String>,
     cur: (usize, usize),
     drawn: bool,
     out: String,
@@ -415,7 +417,7 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
     });
     let (w, h) = size(terminal::size().unwrap_or((0, 0)));
     let mut ui = Ui {
-        w, h, live: vec![], cur: (0, 0), drawn: false, out: String::new(),
+        w, h, live: vec![], hist: Default::default(), cur: (0, 0), drawn: false, out: String::new(),
         ed: Editor::default(), busy: false, started: Instant::now(), queue: VecDeque::new(), ask: None,
         popup: vec![], popup_sel: 0, popup_off: false, files: None, exit_hint: None,
         partial: String::new(), in_text: false, in_code: false, answer: String::new(), last_answer: String::new(),
@@ -447,8 +449,9 @@ impl Ui {
     fn main_loop(&mut self, rx: Receiver<Ev>) -> io::Result<()> {
         self.render()?;
         while !self.quit {
-            // Spinner 4x per detik saja: `s` mencatat setiap byte ke log.
-            let tick = if self.busy || self.exit_hint.is_some() { 250 } else { 3_600_000 };
+            // Spinner sekali per detik: `s` mencatat setiap byte ke log, dan ekor log diputar ulang saat menempel lagi
+            // (4x per detik = 3,2 KB/dtk saat bekerja, 2026-12-04).
+            let tick = if self.busy || self.exit_hint.is_some() { 1000 } else { 3_600_000 };
             match rx.recv_timeout(Duration::from_millis(tick)) {
                 Ok(e) => {
                     self.event(e);
@@ -485,7 +488,7 @@ impl Ui {
         let t = if self.ask.is_some() {
             "✋ llmy · menunggu izin".to_string()
         } else if self.busy {
-            let i = (self.started.elapsed().as_millis() / 250) as usize % FRAMES.len();
+            let i = self.started.elapsed().as_secs() as usize % FRAMES.len();
             let what = self.tool.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| self.task.clone());
             format!("{} llmy · {}", FRAMES[i], what)
         } else {
@@ -522,7 +525,24 @@ impl Ui {
         for r in rows {
             self.out += &r.s;
             self.out += "\r\n";
+            if self.hist.len() >= 2000 {
+                self.hist.pop_front();
+            }
+            self.hist.push_back(r.s);
         }
+    }
+
+    /// Bersihkan layar dan gambar ulang baris terakhir yang muat, lalu area bawah (ukuran berubah, Ctrl+L, menempel lagi ke `s`).
+    fn repaint(&mut self) {
+        self.out += "\x1b[2J\x1b[H";
+        let keep = self.h.saturating_sub(self.live.len().max(4) + 1);
+        let from = self.hist.len().saturating_sub(keep);
+        let rows: Vec<String> = self.hist.iter().skip(from).cloned().collect();
+        for r in rows {
+            self.out += &r;
+            self.out += "\r\n";
+        }
+        self.drawn = false;
     }
 
     fn blank(&mut self) {
@@ -544,6 +564,35 @@ impl Ui {
         let (rows, cur) = self.compose();
         if self.drawn && rows == self.live && cur == self.cur {
             return self.flush();
+        }
+        // Hanya satu baris berubah (spinner, detik): tulis ulang baris itu saja, tanpa baris baru di log `s`.
+        if self.drawn && cur == self.cur && rows.len() == self.live.len() {
+            let diff: Vec<usize> = (0..rows.len()).filter(|i| rows[*i] != self.live[*i]).collect();
+            if let [i] = diff[..]
+                && rows[i].w < self.w
+                && self.live[i].w < self.w
+            {
+                let d = i as isize - cur.0 as isize;
+                self.out.push('\r');
+                match d.cmp(&0) {
+                    std::cmp::Ordering::Less => self.out += &format!("\x1b[{}A", -d),
+                    std::cmp::Ordering::Greater => self.out += &format!("\x1b[{d}B"),
+                    std::cmp::Ordering::Equal => {}
+                }
+                self.out += "\x1b[2K";
+                self.out += &rows[i].s;
+                self.out.push('\r');
+                match d.cmp(&0) {
+                    std::cmp::Ordering::Less => self.out += &format!("\x1b[{}B", -d),
+                    std::cmp::Ordering::Greater => self.out += &format!("\x1b[{d}A"),
+                    std::cmp::Ordering::Equal => {}
+                }
+                if cur.1 > 0 {
+                    self.out += &format!("\x1b[{}C", cur.1);
+                }
+                self.live = rows;
+                return self.flush();
+            }
         }
         self.erase();
         for (i, r) in rows.iter().enumerate() {
@@ -577,7 +626,7 @@ impl Ui {
         if self.busy && self.ask.is_none() {
             top.push(Row::default());
             let t = self.started.elapsed();
-            let spin = SPIN[(t.as_millis() / 250) as usize % SPIN.len()];
+            let spin = SPIN[t.as_secs() as usize % SPIN.len()];
             // Perintah yang berjalan lama: lama berjalan di samping namanya dan baris keluaran terakhirnya (progres render,
             // build); total giliran diberi label agar tidak tertukar (2026-12-04, permintaan pengguna).
             let live = self.tool.as_ref().and(crate::job::live()).filter(|(secs, _)| *secs >= 5);
@@ -877,7 +926,7 @@ impl Ui {
             }
             Ev::Term(Event::Resize(w, h)) => {
                 (self.w, self.h) = size((w, h));
-                self.erase();
+                self.repaint();
             }
             Ev::Term(_) => {}
             Ev::TermClosed => self.quit = true,
@@ -1086,7 +1135,7 @@ impl Ui {
                 for (k, d) in COMMANDS {
                     h += &format!("{k:<10} {d}\n");
                 }
-                h += "\n@        sebut file\nEnter    kirim (saat bekerja: antre)\nAlt+Enter, Ctrl+J, atau \\ lalu Enter: baris baru\nShift+Tab mode auto (setujui semua tanpa tanya)\nEsc      hentikan giliran\nCtrl-C   hentikan; dua kali untuk keluar";
+                h += "\n@        sebut file\nEnter    kirim (saat bekerja: antre)\nAlt+Enter, Ctrl+J, atau \\ lalu Enter: baris baru\nShift+Tab mode auto (setujui semua tanpa tanya)\nEsc      hentikan giliran\nCtrl-C   hentikan; dua kali untuk keluar\nCtrl-L   gambar ulang layar";
                 self.lines(DIM, "  ", &h);
             }
             _ => self.lines(RED, "✗ ", &format!("Perintah {name} tidak ada. Lihat /help")),
@@ -1248,6 +1297,7 @@ impl Ui {
                     self.exit_hint = Some(Instant::now());
                 }
             }
+            KeyCode::Char('l') if ctrl => self.repaint(),
             KeyCode::Char('d') if ctrl => {
                 if self.ed.buf.is_empty() {
                     self.quit = !self.busy;

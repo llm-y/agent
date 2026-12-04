@@ -153,6 +153,59 @@ pub fn references(text: &str) -> Option<&str> {
         .map(|i| &text[i..])
 }
 
+/// Judul bagian bernomor ("4.2. A matrix ...", "1 Introduction") dan bagian penutup tanpa nomor (References, Acknowledgments, ...):
+/// (indeks baris, kedalaman nomor atau 0, judul). Butir daftar ("1. Solve for X: ...") dan kalimat bernomor disaring lewat panjang,
+/// titik akhir, dan nomor yang harus naik.
+pub fn headings(lines: &[&str]) -> Vec<(usize, usize, String)> {
+    static R: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let r = R.get_or_init(|| regex_lite::Regex::new(r"^(\d{1,2}(?:\.\d{1,2}){0,3})\.?\s+(\S.*)$").unwrap());
+    const BACK: [&str; 10] = ["references", "bibliography", "acknowledgments", "acknowledgements", "acknowledgment", "acknowledgement",
+        "declaration of competing interest", "data availability", "credit authorship contribution statement", "appendix"];
+    let mut out = vec![];
+    let mut last: Vec<u32> = vec![];
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim();
+        let low = t.to_lowercase();
+        if BACK.iter().any(|b| low == *b || (low.starts_with(b) && t.len() < 40)) {
+            out.push((i, 0, t.to_string()));
+            continue;
+        }
+        let Some(c) = r.captures(t) else { continue };
+        let title = &c[2];
+        // Judul boleh bertitik dua ("2. Background: ML inference ..."); butir daftar bernomor tersaring karena nomornya mundur.
+        if !title.starts_with(char::is_uppercase) || t.chars().count() > 90 || title.ends_with('.') || title.split_whitespace().count() > 12 {
+            continue;
+        }
+        let num: Vec<u32> = c[1].split('.').filter_map(|x| x.parse().ok()).collect();
+        if !last.is_empty() && num <= last {
+            continue;
+        }
+        last = num.clone();
+        out.push((i, num.len(), t.to_string()));
+    }
+    out
+}
+
+/// Satu bagian utuh menurut judulnya ("Methodology", "4.2", "results"): dari judul itu sampai judul berikutnya yang setingkat
+/// atau lebih tinggi, atau bagian penutup.
+pub fn section<'a>(text: &'a str, want: &str) -> Result<(String, &'a str), Vec<String>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let hs = headings(&lines);
+    let w = want.trim().to_lowercase();
+    let words: Vec<&str> = w.split(|c: char| !c.is_alphanumeric() && c != '.').filter(|x| !x.is_empty()).collect();
+    let hit = hs.iter().position(|(_, _, h)| {
+        let low = h.to_lowercase();
+        low.split_whitespace().next() == Some(w.trim_end_matches('.')) || low.split_whitespace().next().map(|n| n.trim_end_matches('.')) == Some(w.trim_end_matches('.'))
+            || (!words.is_empty() && words.iter().all(|x| low.contains(x)))
+    });
+    let Some(k) = hit else { return Err(hs.iter().map(|(_, _, h)| h.clone()).collect()) };
+    let (start, depth, title) = &hs[k];
+    let end = hs[k + 1..].iter().find(|(_, d, _)| *d == 0 || (*depth > 0 && *d <= *depth)).map_or(lines.len(), |(i, _, _)| *i);
+    let off: usize = lines[..*start].iter().map(|l| l.len() + 1).sum();
+    let len: usize = lines[*start..end].iter().map(|l| l.len() + 1).sum();
+    Ok((title.clone(), &text[off..(off + len).min(text.len())]))
+}
+
 const TABLE_NOTE: &str = "[llmy: text extracted from the PDF; table rows are kept one per line without column markers. Check numbers \
     that matter against the page.]";
 
@@ -192,10 +245,24 @@ pub fn run(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
         return Output::err(format!("halaman di luar jangkauan: {name} punya {n} halaman"));
     }
     let text = body(&sel);
+    let outline: Vec<String> = headings(&text.lines().collect::<Vec<_>>()).into_iter().map(|(_, _, h)| h).take(40).collect();
+    if let Some(want) = a["section"].as_str().filter(|w| !w.trim().is_empty()) {
+        return match section(&text, want) {
+            Ok((title, part)) => {
+                let mut o = crate::web::focus(part, a, format!("bagian {title}"), max);
+                if o.ok {
+                    o.text = format!("{name}: section \"{title}\"\n\n{}\n\n{TABLE_NOTE}", o.text);
+                }
+                o
+            }
+            Err(all) => Output::err(format!("section \"{want}\" not found in {name}. Sections: {}", if all.is_empty() { "(none detected; use find)".into() } else { all.join(" | ") })),
+        };
+    }
     let summary = format!("{n} halaman{}", if sel.len() < n { format!(", halaman {}-{}", sel[0], sel[sel.len() - 1]) } else { String::new() });
     let mut o = crate::web::focus(&text, a, summary, max);
     if o.ok {
-        o.text = format!("{name}: {n} pages\n\n{}\n\n{TABLE_NOTE}", o.text);
+        let sections = if outline.is_empty() { String::new() } else { format!("Sections (read one with section): {}\n\n", outline.join(" | ")) };
+        o.text = format!("{name}: {n} pages\n{sections}\n{}\n\n{TABLE_NOTE}", o.text);
     }
     o
 }
@@ -214,10 +281,17 @@ pub fn cli(args: &[String]) -> i32 {
         }),
         "remove" => remove().map(|_| "PDFium milik llmy dihapus.".into()),
         "teks" | "text" => match args.get(1) {
-            Some(f) => pages(Path::new(f)).map(|p| p.iter().enumerate().map(|(i, t)| format!("## Page {}\n\n{}", i + 1, paragraphs(t))).collect::<Vec<_>>().join("\n\n")),
-            None => Err("pakai: llmy pdf teks <file.pdf>".into()),
+            Some(f) => pages(Path::new(f)).and_then(|p| {
+                let all = p.iter().enumerate().map(|(i, t)| format!("## Page {}\n\n{}", i + 1, paragraphs(t))).collect::<Vec<_>>().join("\n\n");
+                match args.get(2) {
+                    None => Ok(all),
+                    Some(w) => section(&all, w).map(|(_, part)| part.to_string())
+                        .map_err(|hs| format!("bagian \"{w}\" tidak ada. Bagian: {}", hs.join(" | "))),
+                }
+            }),
+            None => Err("pakai: llmy pdf teks <file.pdf> [bagian]".into()),
         },
-        _ => Err("pakai: llmy pdf [install|status|remove|teks <file.pdf>]".into()),
+        _ => Err("pakai: llmy pdf [install|status|remove|teks <file.pdf> [bagian]]".into()),
     };
     match r {
         Ok(m) => {
@@ -249,5 +323,18 @@ mod tests {
         let r = references(doc).unwrap();
         assert!(r.starts_with("[1] A. B") && crate::sumber::dois(r) == vec!["10.1145/3381831"], "{r}");
         assert!(references("no refs here").is_none());
+    }
+
+    #[test]
+    fn bagian_menurut_judul() {
+        let t = "## Page 1\n1. Introduction\nIntro text.\n2. Related work: methods and gaps\nRW.\n3. Methodology\n3.1. Data\nData text.\n1. Solve for X: a list item\n3.2. Model\nModel text.\n4. Results\nNumbers.\n1.6. The results for the Erlang and uniform distributions are presented\nAcknowledgments\nThanks.\nReferences\n[1] A.\n";
+        let hs: Vec<String> = headings(&t.lines().collect::<Vec<_>>()).into_iter().map(|h| h.2).collect();
+        assert_eq!(hs, ["1. Introduction", "2. Related work: methods and gaps", "3. Methodology", "3.1. Data", "3.2. Model", "4. Results", "Acknowledgments", "References"]);
+        let (title, part) = section(t, "methodology").unwrap();
+        assert!(title == "3. Methodology" && part.contains("Data text.") && part.contains("Model text.") && !part.contains("Numbers."), "{part}");
+        let (title, part) = section(t, "3.1").unwrap();
+        assert!(title == "3.1. Data" && part.contains("Data text.") && !part.contains("Model text."), "{part}");
+        assert!(section(t, "results").unwrap().1.contains("Numbers.") && !section(t, "results").unwrap().1.contains("Thanks."));
+        assert!(section(t, "conclusion").unwrap_err().contains(&"3. Methodology".to_string()));
     }
 }
