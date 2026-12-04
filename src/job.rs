@@ -113,10 +113,6 @@ pub fn live() -> Option<(u64, String)> {
     Some((start.elapsed().as_secs(), last.chars().take(100).collect()))
 }
 
-pub fn elapsed(secs: u64) -> String {
-    mins(Duration::from_secs(secs))
-}
-
 /// Jalankan tool `job`. `id` 0 = job terakhir.
 pub fn run(op: &str, id: u32, secs: u64, cancel: &Cancel) -> Output {
     let pick = |g: &mut Vec<Job>| -> Option<usize> {

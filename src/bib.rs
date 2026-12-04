@@ -157,6 +157,79 @@ pub fn rejection(rel: &str, bad: &[String]) -> String {
     )
 }
 
+// ---- kunci \\cite di naskah vs kunci di .bib (E18, 2026-12-04) ----
+
+/// Kunci yang dikutip di naskah LaTeX (`\\cite`, `\\citep`, `\\parencite`, ... dengan opsi `[..]`).
+pub fn cites(tex: &str) -> Vec<String> {
+    static R: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let r = R.get_or_init(|| regex_lite::Regex::new(r"\\[A-Za-z]*cite[A-Za-z]*\*?(?:\[[^\]]*\])*\{([^}]*)\}").unwrap());
+    let mut out: Vec<String> = vec![];
+    for line in tex.lines().map(|l| l.split('%').next().unwrap_or("")) {
+        for c in r.captures_iter(line) {
+            for k in c[1].split([',', ';']).map(str::trim).filter(|k| !k.is_empty()) {
+                if !out.iter().any(|x| x == k) {
+                    out.push(k.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// File .bib yang dipakai naskah (`\\bibliography{a,b}`, `\\addbibresource{a.bib}`), relatif ke folder naskah.
+pub fn bib_files(tex: &str, dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    static R: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let r = R.get_or_init(|| regex_lite::Regex::new(r"\\(?:bibliography|addbibresource)(?:\[[^\]]*\])?\{([^}]*)\}").unwrap());
+    let mut out = vec![];
+    for c in r.captures_iter(tex) {
+        for n in c[1].split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            let n = if n.to_lowercase().ends_with(".bib") { n.to_string() } else { format!("{n}.bib") };
+            out.push(dir.join(n));
+        }
+    }
+    out
+}
+
+/// Nama keluarga penulis pertama, dilipat (Müller = muller).
+fn first_family(entry: &str) -> String {
+    let a = crate::sumber::bib_field(entry, "author").unwrap_or_default();
+    let first = a.split(" and ").next().unwrap_or("").trim().to_string();
+    let fam = match first.split_once(',') {
+        Some((f, _)) => f.to_string(),
+        None => first.split_whitespace().last().unwrap_or("").to_string(),
+    };
+    crate::sumber::fold(&fam).chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+/// Kunci yang dikutip tetapi tidak ada di `.bib`: bila tepat satu entri yang belum dikutip punya penulis pertama dan tahun yang
+/// sama dengan awal kunci itu (`kaissis2020secure` -> Kaissis, 2020), kunci entri diganti menjadi kunci yang dikutip. Isi entri
+/// tidak berubah. Hasil: teks baru dan pasangan (lama, baru).
+pub fn reconcile(bib: &str, cited: &[String]) -> (String, Vec<(String, String)>) {
+    static K: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let k = K.get_or_init(|| regex_lite::Regex::new(r"^([A-Za-z]+?)[-_:.]?((?:19|20)\d\d)").unwrap());
+    let entries = crate::sumber::bib_entries(bib);
+    let keys: Vec<String> = entries.iter().map(|e| e.key.clone()).collect();
+    let mut out = bib.to_string();
+    let mut done: Vec<(String, String)> = vec![];
+    for c in cited.iter().filter(|c| !keys.contains(c)) {
+        let Some(m) = k.captures(c) else { continue };
+        let (fam, year) = (m[1].to_lowercase(), m[2].to_string());
+        let hits: Vec<&crate::sumber::BibEntry> = entries
+            .iter()
+            .filter(|e| !cited.contains(&e.key) && !done.iter().any(|(o, _)| *o == e.key))
+            .filter(|e| crate::sumber::bib_field(&e.text, "year").is_some_and(|y| y.contains(&year)) && first_family(&e.text) == fam)
+            .collect();
+        if let [e] = hits.as_slice() {
+            let renamed = e.text.replacen(&format!("{{{},", e.key), &format!("{{{c},"), 1);
+            if renamed != e.text {
+                out = out.replacen(&e.text, &renamed, 1);
+                done.push((e.key.clone(), c.clone()));
+            }
+        }
+    }
+    (out, done)
+}
+
 // ---- entri dari data registry (bukan dari model) ----
 
 /// Isi field BibTeX: karakter khusus LaTeX di-escape, kurung kurawal dibuang (field tetap seimbang).
@@ -324,6 +397,20 @@ mod tests {
         assert!(!violations("", broken, &[]).is_empty(), "kurung tidak seimbang");
         // @string/@comment tidak dinilai.
         assert!(violations("", "@comment{dibuat llmy}\n@string{acm = \"ACM\"}", &[]).is_empty());
+    }
+
+    #[test]
+    fn kunci_cite_disamakan() {
+        let tex = "Lihat \\cite{kaissis2020secure, Schwartz2020} dan \\citep[hlm. 2]{rieke2020future}; % \\cite{abai}\n\\bibliography{pustaka}";
+        assert_eq!(cites(tex), vec!["kaissis2020secure", "Schwartz2020", "rieke2020future"]);
+        assert_eq!(bib_files(tex, std::path::Path::new("d")), vec![std::path::PathBuf::from("d/pustaka.bib")]);
+        let bib = "@article{Kaissis2020,\n  author = {Kaissis, Georgios A. and Makowski, M.},\n  year = {2020}\n}\n\n\
+                   @article{Schwartz2020,\n  author = {Schwartz, Roy},\n  year = {2020}\n}\n\n\
+                   @article{Rieke2020,\n  author = {Nicola Rieke},\n  year = {2020}\n}\n\n@article{Rieke2020a,\n  author = {Rieke, N.},\n  year = {2020}\n}\n";
+        let (out, done) = reconcile(bib, &cites(tex));
+        assert_eq!(done, vec![("Kaissis2020".to_string(), "kaissis2020secure".to_string())], "Rieke ganda: tidak ditebak");
+        assert!(out.contains("@article{kaissis2020secure,") && out.contains("@article{Schwartz2020,") && out.contains("@article{Rieke2020,"));
+        assert!(violations(bib, &out, &[]).is_empty(), "ganti kunci lolos penjaga");
     }
 
     #[test]

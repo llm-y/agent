@@ -805,6 +805,7 @@ impl Agent {
         let mut source_left = 1;
         let mut ground_left = 1;
         let mut job_left = 1;
+        let mut cite_left = 1;
         let mut review_left = crate::review::max_rounds();
         if !self.sub {
             self.turn_dois.clear();
@@ -940,6 +941,13 @@ impl Agent {
                     && let Some(fb) = self.source_gate(&r.content, source_left > 0 && self.source.feeds())
                 {
                     source_left -= 1;
+                    self.push(json!({"role":"user","content":fb}));
+                    continue;
+                }
+                if !self.sub && !self.cancel.is_set() && crate::bib::on()
+                    && let Some(fb) = self.cite_gate(cite_left > 0)
+                {
+                    cite_left -= 1;
                     self.push(json!({"role":"user","content":fb}));
                     continue;
                 }
@@ -1851,6 +1859,64 @@ impl Agent {
         let n = notes.iter().filter(|x| !x.starts_with("sesi:")).count();
         self.send(Ev::ToolDone { ok: true, summary: format!("{n} fakta diperbarui{}", if line.is_some() { ", sesi dicatat" } else { "" }) });
         self.send(Ev::Info(notes.join("\n")));
+    }
+
+    /// Kunci `\\cite` di naskah .tex yang ditulis giliran ini harus ada di .bib-nya (E18: 44 kunci tanpa entri, kebanyakan nama
+    /// lain untuk entri yang ada). Yang penulis pertama dan tahunnya cocok dengan tepat satu entri: kunci entri disamakan oleh
+    /// llmy. Sisanya dikembalikan ke model sekali (`feedback`), lalu ditandai.
+    fn cite_gate(&mut self, feedback: bool) -> Option<String> {
+        let texs: Vec<PathBuf> = self.turn_log.keys()
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")) && p.is_file()).cloned().collect();
+        let mut missing: Vec<String> = vec![];
+        let mut avail: std::collections::BTreeSet<String> = Default::default();
+        let mut renamed: Vec<String> = vec![];
+        for t in texs {
+            let Ok(tex) = std::fs::read_to_string(&t) else { continue };
+            let cited = crate::bib::cites(&tex);
+            if cited.is_empty() {
+                continue;
+            }
+            let dir = t.parent().map(PathBuf::from).unwrap_or_else(|| self.cwd.clone());
+            let mut bibs = crate::bib::bib_files(&tex, &dir);
+            if bibs.is_empty() {
+                bibs = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| crate::bib::is_bib(p)).collect();
+            }
+            for b in &bibs {
+                let Ok(text) = std::fs::read_to_string(b) else { continue };
+                let (new, done) = crate::bib::reconcile(&text, &cited);
+                if !done.is_empty() && std::fs::write(b, &new).is_ok() {
+                    self.record(b, Some(text));
+                    let rel = b.strip_prefix(&self.cwd).unwrap_or(b).display().to_string();
+                    renamed.extend(done.iter().map(|(o, n)| format!("{o} -> {n} ({rel})")));
+                }
+            }
+            let keys: std::collections::HashSet<String> = bibs.iter().filter_map(|b| std::fs::read_to_string(b).ok())
+                .flat_map(|x| crate::sumber::bib_keys(&x)).collect();
+            avail.extend(keys.iter().cloned());
+            let rel = t.strip_prefix(&self.cwd).unwrap_or(&t).display().to_string();
+            missing.extend(cited.iter().filter(|c| !keys.contains(*c)).map(|c| format!("{c} ({rel})")));
+        }
+        if !renamed.is_empty() {
+            self.send(Ev::Info(format!("llmy menyamakan kunci .bib dengan \\cite di naskah: {}", renamed.join(", "))));
+        }
+        if missing.is_empty() {
+            return None;
+        }
+        self.stat.cite_missing += missing.len() as u32;
+        if !feedback {
+            self.send(Ev::Info(format!("⚠ \\cite tanpa entri di .bib: {}", missing.join(", "))));
+            return None;
+        }
+        self.send(Ev::Tool { title: "periksa kutipan".into(), detail: vec![] });
+        self.send(Ev::ToolDone { ok: false, summary: format!("{} kunci \\cite tanpa entri", missing.len()) });
+        let avail: Vec<String> = avail.into_iter().take(60).collect();
+        Some(format!(
+            "[llmy citation check] These \\cite keys have no entry in the .bib file: {}. Keys in the .bib: {}. Use those keys in the .tex, \
+             or add the missing works with the bibtex tool (DOIs, OpenAlex ids, or Scopus EIDs); do not type BibTeX entries. If a work \
+             cannot be found in a registry, remove its citation.",
+            missing.join(", "),
+            if avail.is_empty() { "(none)".to_string() } else { avail.join(", ") }
+        ))
     }
 
     /// Peninjau: Some(umpan balik) bila model lain menemukan masalah pada jawaban akhir giliran ini.

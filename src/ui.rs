@@ -315,6 +315,8 @@ struct Ui {
     need: Option<(crate::setup::Need, String, std::sync::mpsc::Sender<bool>)>,
     /// `/exit` sedang memperbarui memori; keluar saat agent selesai.
     exiting: bool,
+    /// Sudah ada permintaan pengguna di sesi ini (syarat pembaruan memori saat `/exit`).
+    asked: bool,
 }
 
 /// Tombol untuk menu (`/setup`, `/model`) dari antrean event UI; event agent yang datang ditahan di `later`.
@@ -336,6 +338,15 @@ fn menu_keys<'a>(rx: &'a Receiver<Ev>, later: &'a mut Vec<Ev>) -> crate::setup::
             Ok(e) => later.push(e),
         }
     })
+}
+
+/// Lama dalam satu format: "45 dtk", "2:13", "1:02:13".
+fn clock(secs: u64) -> String {
+    match secs {
+        s if s < 60 => format!("{s} dtk"),
+        s if s < 3600 => format!("{}:{:02}", s / 60, s % 60),
+        s => format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60),
+    }
 }
 
 /// Ikon judul terminal saat bekerja, berganti tiap 250 ms (sama dengan spinner).
@@ -408,7 +419,7 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
         partial: String::new(), in_text: false, in_code: false, answer: String::new(), last_answer: String::new(),
         thought: 0, tool: None, status: (0, 1, String::new(), false),
         cwd, cancel: cancel.clone(), cmd, auto, quit: false, setup: false, task: String::new(),
-        title: title_on().then(String::new), model_menu: false, base: String::new(), tele, need: None, exiting: false,
+        title: title_on().then(String::new), model_menu: false, base: String::new(), tele, need: None, exiting: false, asked: false,
     };
     if ui.title.is_some() && !cfg!(windows) {
         // Simpan judul asli (XTWINOPS push) agar bisa dipulihkan saat keluar.
@@ -565,24 +576,31 @@ impl Ui {
             top.push(Row::default());
             let t = self.started.elapsed();
             let spin = SPIN[(t.as_millis() / 250) as usize % SPIN.len()];
+            // Perintah yang berjalan lama: lama berjalan di samping namanya dan baris keluaran terakhirnya (progres render,
+            // build); total giliran diberi label agar tidak tertukar (2026-12-04, permintaan pengguna).
+            let live = self.tool.as_ref().and(crate::job::live()).filter(|(secs, _)| *secs >= 5);
             let what = match &self.tool {
-                // Perintah yang berjalan lama: lama berjalan dan baris keluaran terakhirnya (progres render, build).
-                Some(t) => match crate::job::live().filter(|(secs, _)| *secs >= 5) {
-                    Some((secs, line)) if line.is_empty() => format!("{t} · {}", crate::job::elapsed(secs)),
-                    Some((secs, line)) => format!("{t} · {} · {}", crate::job::elapsed(secs), sanitize(&line)),
+                Some(t) => match &live {
+                    Some((secs, line)) if line.is_empty() => format!("{t} {}", clock(*secs)),
+                    Some((secs, line)) => format!("{t} {} · {}", clock(*secs), sanitize(line)),
                     None => t.clone(),
                 },
                 // Server model diam: siapa yang ditunggu, berapa lama, percobaan ke berapa (bisa dilaporkan).
                 None if crate::http::idle_secs() >= 10 && crate::provider::waiting().is_some() => {
                     let (m, a) = crate::provider::waiting().unwrap_or_default();
                     let n = if a > 0 { format!(" · percobaan {}/{}", a + 1, crate::provider::RETRIES + 1) } else { String::new() };
-                    format!("Menunggu {m}: {} dtk tanpa balasan{n}", crate::http::idle_secs())
+                    format!("Menunggu {m}: {} tanpa balasan{n}", clock(crate::http::idle_secs()))
                 }
                 None if self.thought > 0 && self.answer.is_empty() => format!("Berpikir ({} token)", self.thought),
                 None if crate::provider::waiting().is_some() => "Model menulis".into(),
                 None => "Bekerja".into(),
             };
-            top.push(Row::new(YELLOW, &format!("{spin} {what}… {} dtk · Esc untuk berhenti", t.as_secs()), w));
+            let line = if live.is_some() {
+                format!("{spin} {what} · total {} · Esc untuk berhenti", clock(t.as_secs()))
+            } else {
+                format!("{spin} {what}… {} · Esc untuk berhenti", clock(t.as_secs()))
+            };
+            top.push(Row::new(YELLOW, &line, w));
         }
         for q in self.queue.iter().take(3) {
             top.push(Row::new(DIM, &format!("  antre: {}", q.replace('\n', " ")), w));
@@ -966,6 +984,9 @@ impl Ui {
     // ---- input ----
 
     fn start(&mut self, c: Cmd) {
+        if matches!(c, Cmd::User(_)) {
+            self.asked = true;
+        }
         self.task = match &c {
             Cmd::User(t) => t.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(48).collect(),
             _ => "perintah".into(),
@@ -1023,7 +1044,8 @@ impl Ui {
         }
         match name {
             // Memori proyek diperbarui dari sesi ini dulu (agent), lalu keluar saat `Done`. Sibuk: langsung keluar.
-            "/exit" | "/quit" if self.busy => self.quit = true,
+            // Sibuk, atau belum ada permintaan di sesi ini (tidak ada yang perlu diingat): langsung keluar.
+            "/exit" | "/quit" if self.busy || !self.asked => self.quit = true,
             "/exit" | "/quit" => {
                 self.exiting = true;
                 self.start(Cmd::Exit);
@@ -1373,6 +1395,11 @@ fn base64(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jam_satu_format() {
+        assert_eq!((clock(45), clock(133), clock(3733)), ("45 dtk".into(), "2:13".into(), "1:02:13".into()));
+    }
 
     fn plain(rows: &[Row]) -> Vec<String> {
         rows.iter().map(|r| {

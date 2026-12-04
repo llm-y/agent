@@ -438,7 +438,7 @@ fn verdict(m: &crate::web::Meta, ctx: &str, min: usize) -> Option<bool> {
 
 /// Huruf kecil tanpa diakritik Latin umum (Müller = muller), tanda hubung Unicode jadi '-', aksen LaTeX dibuang
 /// (`g{\"o}kg{\"o}z` = gokgoz, `faz{\i}l` = fazil; E16).
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     s.to_lowercase()
         .chars()
         .filter(|c| !matches!(c, '{' | '}' | '\\' | '"' | '`' | '^' | '~' | '\''))

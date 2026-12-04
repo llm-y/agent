@@ -462,10 +462,11 @@ impl Provider {
         let _w = Waiting::new(self.label());
         loop {
             Waiting::attempt(attempt);
-            let mut emitted = false;
+            // Teks yang sudah tampil tidak boleh diulang; thinking atau tool call yang belum selesai boleh (server macet di tengah).
+            let mut texted = false;
             let m = owned.as_deref().unwrap_or(msgs);
             let mut tap = |d: Delta| {
-                emitted = true;
+                texted |= matches!(d, Delta::Text(t) if !t.is_empty());
                 on(d);
             };
             let e = match self.once(m, tools, mode, cancel, &mut tap) {
@@ -476,7 +477,7 @@ impl Provider {
                 Err(e) => e,
             };
             self.failed = Some(e.status);
-            if cancel.is_set() || emitted {
+            if cancel.is_set() || texted {
                 return Err(e);
             }
             // Riwayat berubah sejak thinking dibuat: buang thinking, coba sekali lagi.
@@ -556,7 +557,10 @@ impl Provider {
             && !e.no_retry
             && !e.msg.contains("enforced_spend_limit_reached")
             && !e.msg.contains("insufficient_quota")
-            && (matches!(e.status, 408 | 409 | 429 | 500..=599) || e.status == 0 && self.remote().is_some())
+            && (matches!(e.status, 408 | 409 | 429 | 500..=599)
+                || e.status == 0 && self.remote().is_some()
+                // Terhubung lalu putus atau diam di tengah jawaban: diulang juga untuk server lokal (gagal terhubung tidak).
+                || e.status == 0 && (e.msg.contains("terputus sebelum jawaban") || e.msg.contains("diam terlalu lama")))
     }
 
     fn explain(&self, e: Fail) -> String {

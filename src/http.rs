@@ -27,13 +27,26 @@ pub fn idle_secs() -> u64 {
     now.saturating_sub(LAST_RX.load(std::sync::atomic::Ordering::Relaxed)) / 1000
 }
 
-struct Meter<R>(R);
+/// Sesudah isi jawaban mulai mengalir, server yang berhenti di tengah dianggap macet lebih cepat (laporan 2026-12-04: Z.ai
+/// mengirim sebagian lalu diam; dulu baru gagal sesudah 300 dtk dan tidak diulang).
+pub const STALL: Duration = Duration::from_secs(120);
+
+/// Pembaca yang mencatat byte masuk; `ctl` (salinan soket TLS) dipakai untuk memendekkan batas diam begitu isi mengalir.
+struct Meter<R> {
+    inner: R,
+    ctl: Option<TcpStream>,
+}
 
 impl<R: Read> Read for Meter<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.0.read(buf)?;
+        let n = self.inner.read(buf)?;
         if n > 0 {
             mark_rx();
+            // Isi (JSON atau SSE "data:"), bukan baris header: batas diam dipendekkan.
+            let body = buf[..n].windows(2).any(|w| w == b"{\"") || buf[..n].windows(5).any(|w| w == b"data:");
+            if body && let Some(c) = self.ctl.take() {
+                let _ = c.set_read_timeout(Some(STALL));
+            }
         }
         Ok(n)
     }
@@ -253,9 +266,11 @@ fn send(req: &Req, body: &[u8], cancel: &Cancel, sink: &mut Sink) -> Result<u64,
 
 fn exchange(sock: TcpStream, t: &Target, req: &Req, body: &[u8], sink: &mut Sink) -> Result<u64, Fail> {
     let io = |e: std::io::Error| Fail::from(format!("koneksi: {e}"));
+    let mut ctl = None;
     let mut s: Box<dyn Duplex> = if t.tls {
         let _ = sock.set_read_timeout(Some(IDLE));
         let _ = sock.set_write_timeout(Some(IDLE));
+        ctl = sock.try_clone().ok();
         wrap_tls(sock, t)?
     } else {
         Box::new(sock)
@@ -281,7 +296,7 @@ fn exchange(sock: TcpStream, t: &Target, req: &Req, body: &[u8], sink: &mut Sink
     s.write_all(body).map_err(io)?;
     s.flush().map_err(io)?;
     mark_rx();
-    read_body(BufReader::new(Meter(s)), sink)
+    read_body(BufReader::new(Meter { inner: s, ctl }), sink)
 }
 
 #[cfg(test)]
