@@ -1,0 +1,55 @@
+# Uji manual pembaca PDF llmy (`llmy pdf`, juga tool `pdf`) di Windows, Linux, dan macOS: PDFium dari bblanchon/pdfium-binaries
+# diunduh sesuai OS, lalu PDF uji dua kolom dibaca: baris tabel utuh dan DOI di daftar pustaka. Tidak memicu rilis.
+name: uji-pdfium
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Daftar runner (JSON)
+        default: '["windows-latest", "ubuntu-latest", "macos-latest"]'
+
+permissions:
+  contents: read
+
+jobs:
+  llmy:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Bangun llmy
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo build --locked --release
+          if [ "$RUNNER_OS" = Windows ]; then B="$PWD/target/release/llmy.exe"; else B="$PWD/target/release/llmy"; fi
+          echo "B=$B" >> "$GITHUB_ENV"
+          T=$(cd "$RUNNER_TEMP" && (pwd -W 2>/dev/null || pwd))
+          echo "XDG_STATE_HOME=$T/state" >> "$GITHUB_ENV"
+
+      - name: llmy pdf install
+        run: |
+          "$B" pdf install
+          "$B" pdf status | tee status.txt
+          grep -q "PDFium:" status.txt
+
+      - name: Baca PDF uji
+        run: |
+          "$B" pdf teks tests/fixtures/dua-kolom.pdf | tee teks.txt
+          grep -q "Qwen 0.5B 0.42 31.5" teks.txt
+          grep -q "10.1145/3381831" teks.txt
+          grep -q "## Page 1" teks.txt
+
+      - name: llmy pdf remove
+        run: |
+          "$B" pdf remove
+          test ! -e "$XDG_STATE_HOME/llmy/pdfium"
