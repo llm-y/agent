@@ -1261,6 +1261,37 @@ fn daftar_server(spec: &str, url: Option<String>) -> Result<Vec<String>, String>
     Ok(v)
 }
 
+/// Provider gratis tanpa profil tersimpan yang kuncinya ada di env (atau tanpa kunci untuk `keyless`): model saran, lalu
+/// "muat daftar lengkap" (label berakhiran `/…`). (spesifikasi, catatan).
+fn env_free(saved: impl Fn(&str) -> bool, env: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut out = vec![];
+    for f in FREE.iter().filter(|f| !saved(f.name)) {
+        let Some(var) = f.env.iter().find(|v| env(v).is_some()) else { continue };
+        for m in f.models {
+            out.push((format!("{}/{m}", f.name), format!("kunci dari {var} · {}", f.label)));
+        }
+        out.push((format!("{}/…", f.name), format!("kunci dari {var}; muat daftar lengkap dari server")));
+    }
+    out
+}
+
+/// Daftar dari server ditambah model gratis yang tidak dicantumkan server (Z.ai, BigModel: `unlisted`), di atas.
+fn with_unlisted(name: &str, fetched: Vec<String>) -> (Vec<String>, Vec<Item>) {
+    let mut v: Vec<String> = vec![];
+    let mut items = vec![];
+    if let Some(f) = find(name).filter(|f| f.unlisted) {
+        for m in f.models.iter().filter(|m| !fetched.iter().any(|x| x == *m)) {
+            v.push(m.to_string());
+            items.push(Item { label: m.to_string(), note: "gratis; tidak dicantumkan server".into() });
+        }
+    }
+    for m in fetched {
+        items.push(Item { label: m.clone(), note: String::new() });
+        v.push(m);
+    }
+    (v, items)
+}
+
 /// Pilihan model dari semua provider yang terpasang: model aktif, Ollama lokal, profil tersimpan (model tersimpan,
 /// saran untuk provider gratis, dan "muat daftar lengkap"), serta API resmi yang kuncinya ada di env. Daftar lengkap
 /// dari server hanya diambil bila dipilih, agar menu cepat dan tidak memakan kuota. Hasil: spesifikasi untuk `/model`.
@@ -1303,7 +1334,15 @@ fn model_loop(scr: &mut Screen, current: &str, base: &str) -> Result<Option<Stri
         let spec = format!("{name}/{}", p.model.clone().unwrap_or_else(|| "_".into()));
         menu.push((Pilih::Muat(name.clone(), spec), Item { label: format!("{name}/…"), note: "muat daftar lengkap dari server".into() }));
     }
-    for (name, var) in [("anthropic", "ANTHROPIC_API_KEY"), ("openai", "OPENAI_API_KEY"), ("gemini", "GEMINI_API_KEY")] {
+    // Provider gratis yang kuncinya ada di env tetapi belum disimpan sebagai profil (laporan pengguna 2026-12-05: GLM Z.ai/BigModel
+    // tampil di setup, tidak di /model).
+    for (spec, note) in env_free(|n| cfg.providers.contains_key(n), crate::provider::env) {
+        match spec.strip_suffix("/…") {
+            Some(name) => menu.push((Pilih::Muat(name.into(), format!("{name}/_")), Item { label: spec, note })),
+            None => add(&mut menu, spec, &note),
+        }
+    }
+    for (name, var) in [("anthropic", "ANTHROPIC_API_KEY"), ("openai", "OPENAI_API_KEY")] {
         if !cfg.providers.contains_key(name) && crate::provider::env(var).is_some() {
             menu.push((Pilih::Muat(name.into(), format!("{name}/_")), Item { label: format!("{name}/…"), note: format!("kunci dari {var}; muat daftar") }));
         }
@@ -1318,8 +1357,8 @@ fn model_loop(scr: &mut Screen, current: &str, base: &str) -> Result<Option<Stri
             Pilih::Muat(name, spec) => {
                 scr.draw(&[(DIM, format!("Mengambil daftar model {name}…"))]);
                 match daftar_server(spec, if name == "ollama" { ollama_url.clone() } else { None }) {
-                    Ok(v) if !v.is_empty() => {
-                        let items: Vec<Item> = v.iter().map(|m| Item { label: m.clone(), note: String::new() }).collect();
+                    Ok(v) if !v.is_empty() || find(name).is_some_and(|f| f.unlisted) => {
+                        let (v, items) = with_unlisted(name, v);
                         let t = format!("{name} · {} model", v.len());
                         if let Some(j) = pick(scr, &t, "ketik untuk menyaring · ↑↓ pilih · Enter pakai · Esc kembali", &items, true)? {
                             return Ok(Some(format!("{name}/{}", v[j])));
@@ -1336,6 +1375,20 @@ fn model_loop(scr: &mut Screen, current: &str, base: &str) -> Result<Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_gratis_dari_env_dan_tak_tercantum() {
+        let env = |v: &str| (v == "ZAI_API_KEY" || v == "GROQ_API_KEY").then(|| "k".to_string());
+        let got = env_free(|n| n == "groq", env);
+        let specs: Vec<&str> = got.iter().map(|g| g.0.as_str()).collect();
+        assert!(specs.contains(&"zai/glm-4.5-flash") && specs.contains(&"zai/glm-4.7-flash") && specs.contains(&"zai/…"), "{specs:?}");
+        assert!(!specs.iter().any(|s| s.starts_with("groq/")), "profil tersimpan tidak digandakan");
+        assert!(!specs.iter().any(|s| s.starts_with("bigmodel/")), "tanpa kunci tidak tampil");
+        let (v, items) = with_unlisted("zai", vec!["glm-5".into(), "glm-4.7-flash".into()]);
+        assert_eq!(v, ["glm-4.5-flash", "glm-5", "glm-4.7-flash"]);
+        assert!(items[0].note.contains("gratis"));
+        assert_eq!(with_unlisted("groq", vec!["a".into()]).0, ["a"]);
+    }
 
     #[test]
     fn urutan_model() {
