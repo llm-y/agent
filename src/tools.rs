@@ -303,18 +303,35 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
             })
         }
         "pdf" => {
-            let path = resolve(cwd, &str_arg(a, "path")?)?;
+            let raw = str_arg(a, "path")?;
+            let mut path = resolve(cwd, &raw)?;
             if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
                 return Err("pdf hanya untuk file .pdf; file teks dibaca dengan read".into());
             }
+            let mut a = a.clone();
             if !path.is_file() {
-                return Err(format!("{} tidak ada. Pakai path relatif terhadap folder kerja", show(cwd, &path)));
+                // W06: 37/89 panggilan memakai path karangan (`../artikel.pdf`, `@../`, huruf besar, path absolut tanpa `/`) walau nama
+                // filenya disebut; 3/60 jalan berhenti di sana. Satu PDF bernama sama di folder kerja -> dipakai, dengan catatan.
+                let pdfs = pdfs_in(cwd);
+                let name = raw.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("").trim_start_matches('@').to_lowercase();
+                let same: Vec<&PathBuf> = pdfs.iter().filter(|p| p.file_name().is_some_and(|f| f.to_string_lossy().to_lowercase() == name)).collect();
+                match same[..] {
+                    [one] => {
+                        a["_moved"] = json!(format!("{raw} does not exist; read {} instead (use this path next time)", show(cwd, one)));
+                        path = one.clone();
+                    }
+                    _ => {
+                        let list: Vec<String> = pdfs.iter().take(10).map(|p| show(cwd, p)).collect();
+                        let there = if list.is_empty() { "tidak ada PDF di folder kerja".to_string() } else { format!("PDF di folder kerja: {}", list.join(", ")) };
+                        return Err(format!("{} tidak ada; {there}. Pakai path relatif terhadap folder kerja", show(cwd, &path)));
+                    }
+                }
             }
             let mut title = format!("pdf {}", show(cwd, &path));
             if let Some(f) = a["find"].as_str().filter(|f| !f.is_empty()) {
                 title += &format!(" (cari: {})", f.chars().take(40).collect::<String>());
             }
-            Ok(Prepared { title, guarded: guarded(cwd, &path), memory: false, action: Action::Pdf { path, args: a.clone() } })
+            Ok(Prepared { title, guarded: guarded(cwd, &path), memory: false, action: Action::Pdf { path, args: a } })
         }
         "job" => {
             let op = a["action"].as_str().unwrap_or("wait").trim().to_lowercase();
@@ -790,6 +807,32 @@ pub fn diff(old: &str, new: &str) -> Vec<(char, usize, String)> {
     v
 }
 
+/// File PDF di folder kerja (kedalaman 3, tanpa folder build dan tersembunyi), urut nama.
+fn pdfs_in(cwd: &Path) -> Vec<PathBuf> {
+    const SKIP: [&str; 6] = ["target", "node_modules", "__pycache__", "venv", "dist", "build"];
+    let mut out = vec![];
+    let mut stack = vec![(cwd.to_path_buf(), 0)];
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let n = e.file_name().to_string_lossy().into_owned();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if depth < 3 && !n.starts_with('.') && !SKIP.contains(&n.as_str()) {
+                    stack.push((p, depth + 1));
+                }
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")) {
+                out.push(p);
+            }
+            if out.len() >= 200 {
+                break;
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 pub struct Output {
     /// Untuk model.
     pub text: String,
@@ -1186,6 +1229,31 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         fs::canonicalize(d).unwrap()
+    }
+
+    #[test]
+    fn pdf_path_karangan_diarahkan_ke_pdf_bernama_sama() {
+        let d = dir("pdf-path");
+        fs::write(d.join("artikel.pdf"), "%PDF-1.4").unwrap();
+        let abs_rusak = format!("{}/artikel.pdf", d.display()).trim_start_matches('/').to_string();
+        // Path absolut tanpa `/` di depan hanya bermakna di Unix (di Windows `C:\...` tetap absolut).
+        let mut raws = vec!["../artikel.pdf", "@../ARTIKEL.PDF", "../26000570-1/Artikel.pdf"];
+        if cfg!(unix) {
+            raws.push(abs_rusak.as_str());
+        }
+        for raw in raws {
+            let p = prepare("pdf", &json!({"path": raw}), &d).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            let Action::Pdf { path, args } = p.action else { panic!() };
+            assert_eq!(path, d.join("artikel.pdf"), "{raw}");
+            assert!(args["_moved"].as_str().unwrap().contains("read artikel.pdf instead"), "{raw}");
+        }
+        let e = prepare("pdf", &json!({"path": "lain.pdf"}), &d).err().unwrap();
+        assert!(e.contains("PDF di folder kerja: artikel.pdf"), "{e}");
+        fs::create_dir_all(d.join("b")).unwrap();
+        fs::write(d.join("b/Artikel.pdf"), "%PDF-1.4").unwrap();
+        assert!(prepare("pdf", &json!({"path": "../ARTIKEL.pdf"}), &d).err().is_some_and(|e| e.contains("artikel.pdf, b/Artikel.pdf")));
+        let p = prepare("pdf", &json!({"path": "artikel.pdf"}), &d).unwrap();
+        assert!(matches!(p.action, Action::Pdf { ref args, .. } if args.get("_moved").is_none()), "path benar tidak diberi catatan");
     }
 
     #[test]

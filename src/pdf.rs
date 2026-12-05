@@ -346,6 +346,14 @@ const TABLE_NOTE: &str = "[llmy: text extracted from the PDF; table rows are kep
     that matter against the page.]";
 
 pub fn run(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
+    let mut o = run_inner(path, a, max, cancel);
+    if let Some(m) = a["_moved"].as_str() {
+        o.text = format!("[llmy: {m}]\n{}", o.text);
+    }
+    o
+}
+
+fn run_inner(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
     if cancel.is_set() {
         return Output::err("dibatalkan");
     }
