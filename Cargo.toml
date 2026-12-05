@@ -17,6 +17,7 @@ tls = ["dep:rustls", "dep:webpki-roots"]
 crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste"] }
 # Pembaca PDF (tool `pdf`, W05b): pustaka PDFium dimuat saat dipakai, tanpa fitur gambar.
 pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_latest", "thread_safe"] }
+jpeg-encoder = "0.7"
 gix = { version = "0.91", default-features = false, features = ["sha1", "dirwalk", "blob-diff"] }
 regex-lite = "0.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }

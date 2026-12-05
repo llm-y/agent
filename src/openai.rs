@@ -11,7 +11,19 @@ pub const BASE: &str = "https://api.openai.com/v1";
 fn convert(msgs: &[Value], echo: bool) -> Vec<Value> {
     let mut out = vec![];
     let mut wait: std::collections::VecDeque<String> = Default::default();
+    // Gambar dari hasil tool (pesan `tool` hanya boleh teks): satu pesan `user` sesudah blok hasil tool.
+    let mut pics: Vec<Value> = vec![];
+    let flush = |out: &mut Vec<Value>, pics: &mut Vec<Value>| {
+        if !pics.is_empty() {
+            let mut c = vec![json!({"type":"text","text":"[llmy: images attached by the tool results above]"})];
+            c.append(pics);
+            out.push(json!({"role":"user","content":c}));
+        }
+    };
     for (i, m) in msgs.iter().enumerate() {
+        if m["role"] != "tool" {
+            flush(&mut out, &mut pics);
+        }
         match m["role"].as_str() {
             Some("assistant") => {
                 let mut o = json!({"role":"assistant","content":m["content"]});
@@ -40,11 +52,15 @@ fn convert(msgs: &[Value], echo: bool) -> Vec<Value> {
             Some("tool") => {
                 if let Some(id) = wait.pop_front() {
                     out.push(json!({"role":"tool","tool_call_id":id,"content":m["content"]}));
+                    for b in m["images"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        pics.push(json!({"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{b}")}}));
+                    }
                 }
             }
             _ => out.push(json!({"role":m["role"],"content":m["content"]})),
         }
     }
+    flush(&mut out, &mut pics);
     out
 }
 
@@ -136,6 +152,24 @@ pub fn chat(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode, cancel: &Ca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gambar_hasil_tool_jadi_pesan_user_sesudah_blok_tool() {
+        let m = vec![
+            json!({"role":"user","content":"baca"}),
+            json!({"role":"assistant","content":"","tool_calls":[{"function":{"name":"pdf","arguments":{"path":"a.pdf"}}},{"function":{"name":"pdf","arguments":{"path":"b.pdf"}}}]}),
+            json!({"role":"tool","content":"satu","images":["QUJD"]}),
+            json!({"role":"tool","content":"dua"}),
+            json!({"role":"assistant","content":"ok"}),
+        ];
+        let o = convert(&m, false);
+        assert_eq!(o[2]["role"], "tool");
+        assert_eq!(o[3]["role"], "tool");
+        assert!(o[2]["content"].is_string() && o[2].get("images").is_none());
+        assert_eq!(o[4]["role"], "user");
+        assert_eq!(o[4]["content"][1]["image_url"]["url"], "data:image/jpeg;base64,QUJD");
+        assert_eq!(o[5]["role"], "assistant");
+    }
 
     #[test]
     fn konversi_memasangkan_tool() {

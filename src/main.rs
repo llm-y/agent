@@ -63,7 +63,7 @@ Pakai:
   llmy [opsi] -p <prompt>  sekali jalan (stdin ikut dibaca bila dipipa)
   llmy api [perintah]      atur API beberapa provider (set, list, use, remove)
   llmy stats               ringkasan metrik lokal per giliran (LLMY_METRICS=off mematikan)
-  llmy pdf [install|status|remove|teks <file> [bagian]]  pembaca PDF llmy (PDFium, ±8 MB, tanpa admin; tool pdf untuk model:
+  llmy pdf [install|status|remove|info <file>|teks <file> [bagian]]  pembaca PDF llmy (PDFium, ±8 MB, tanpa admin; tool pdf untuk model:
                            urutan dua kolom, halaman, bagian menurut judul, find, daftar pustaka + DOI). Di dalam llmy: /pdf
   llmy tectonic [install|status|remove]  mesin LaTeX llmy (Tectonic, binary resmi, tanpa admin). LaTeX diperiksa dengan
                            Tectonic; LLMY_LATEX=pdflatex memakai TeX sistem. Di dalam llmy: /tectonic

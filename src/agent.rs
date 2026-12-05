@@ -469,6 +469,9 @@ impl Agent {
                     let flow = if self.flow == Flow::Bdi { "bdi" } else { "loop" };
                     self.stat.loose_edits = tools::LOOSE.swap(0, std::sync::atomic::Ordering::Relaxed);
                     crate::metrics::write(&self.stat, &self.provider.label(), flow, &end, self.used);
+                    if drop_images(&mut self.msgs) {
+                        strip_thinking(&mut self.msgs);
+                    }
                     self.touched.extend(self.turn_log.keys().cloned());
                     self.touched.extend(self.turn_git.iter().cloned());
                     if !self.turn_log.is_empty() || !self.turn_git.is_empty() {
@@ -1027,6 +1030,8 @@ impl Agent {
             }
             let mut stop = false;
             let mut outs = vec![];
+            // Gambar halaman PDF per hasil tool (JPEG base64), ikut pesan `tool` selama giliran ini.
+            let mut imgs: Vec<Vec<String>> = vec![];
             let mut last_write = None;
             // Beberapa task baca-saja dalam satu jawaban: jalankan bersamaan.
             let mut pre: std::collections::HashMap<usize, Output> = Default::default();
@@ -1113,6 +1118,7 @@ impl Agent {
                 self.stat.steps += 1;
                 self.stat.tool_fail += u32::from(!out.ok);
                 outs.push(out);
+                imgs.push(crate::pdf::take_images());
             }
             // Siklus A,B,A,B dengan hasil yang sama lolos dari penolakan panggilan identik berturut-turut.
             let mut looped = false;
@@ -1141,10 +1147,13 @@ impl Agent {
             {
                 outs[i].text += &note;
             }
-            for (c, out) in r.calls.iter().zip(outs) {
+            for ((c, out), im) in r.calls.iter().zip(outs).zip(imgs.into_iter().chain(std::iter::repeat_with(Vec::new))) {
                 let mut m = json!({"role":"tool","tool_name":c["function"]["name"],"content":out.text});
                 if let Some(id) = c["id"].as_str() {
                     m["tool_call_id"] = json!(id);
+                }
+                if !im.is_empty() {
+                    m["images"] = json!(im);
                 }
                 self.push(m);
             }
@@ -1491,7 +1500,7 @@ impl Agent {
         } else {
             tools::prepare(&name, &args, &self.cwd)
         };
-        let p = match prepared {
+        let mut p = match prepared {
             Ok(p) => p,
             Err(e) => {
                 self.send(Ev::Tool { title: name, detail: vec![] });
@@ -1523,6 +1532,12 @@ impl Agent {
         // PDF butuh PDFium (±8 MB): ditawarkan saat pertama dibutuhkan.
         if matches!(p.action, Action::Pdf { .. }) && crate::pdf::lib().is_none() && !crate::pdf::STATIC {
             self.offer(crate::setup::Need::Pdfium, "membaca PDF butuh PDFium (±8 MB)");
+        }
+        // Gambar halaman hanya untuk model yang bisa melihat gambar.
+        if let Action::Pdf { args, .. } = &mut p.action
+            && args.is_object()
+        {
+            args["_vision"] = json!(self.provider.vision());
         }
         if let Some(e) = self.bib_block(&p) {
             self.send(Ev::Tool { title: p.title.clone(), detail: vec![] });
@@ -2885,9 +2900,30 @@ const SUB_RULE: &str = "\n- You are a sub-agent. The main agent gave you one tas
 
 /// Ukuran pesan tanpa salinan `blocks`/`parts` (isinya sama dengan content dan tool_calls) dan
 /// `reasoning` (umumnya tidak dikirim).
+/// Perkiraan byte setara satu gambar halaman (±1.300 token pada model vision), pengganti panjang base64-nya.
+const IMAGE_BYTES: usize = 4000;
+
 fn size(m: &Value) -> usize {
     let skip = |k: &str| m.get(k).map_or(0, |b| b.to_string().len() + k.len() + 4);
-    m.to_string().len() - skip("blocks") - skip("parts") - skip("reasoning")
+    let pics = m["images"].as_array().map_or(0, Vec::len);
+    m.to_string().len() - skip("blocks") - skip("parts") - skip("reasoning") - skip("images") + pics * IMAGE_BYTES
+}
+
+/// Gambar halaman hanya untuk giliran yang memintanya: sesudahnya dibuang dari riwayat (context dan biaya), dengan catatan.
+/// Riwayat lama berubah -> thinking Claude/Gemini dibuang (aturan riwayat). true bila ada yang dibuang.
+fn drop_images(msgs: &mut [Value]) -> bool {
+    let mut any = false;
+    for m in msgs.iter_mut() {
+        if let Some(o) = m.as_object_mut()
+            && let Some(v) = o.shift_remove("images")
+        {
+            let n = v.as_array().map_or(0, Vec::len);
+            let t = o.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+            o.insert("content".into(), json!(format!("{t}\n[llmy: {n} page image(s) were shown in an earlier turn and are no longer attached; call pdf with image again if needed]")));
+            any = true;
+        }
+    }
+    any
 }
 
 pub(crate) fn strip_thinking(msgs: &mut [Value]) {
@@ -3105,6 +3141,16 @@ fn detail(p: &Prepared) -> Detail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gambar_dihitung_tetap_dan_dibuang_sesudah_giliran() {
+        let big = "A".repeat(300_000);
+        let mut m = vec![json!({"role":"tool","content":"hal 1","images":[big]}), json!({"role":"user","content":"x"})];
+        assert!(size(&m[0]) < IMAGE_BYTES + 200, "base64 tidak dihitung sebagai teks");
+        assert!(drop_images(&mut m));
+        assert!(m[0].get("images").is_none() && m[0]["content"].as_str().unwrap().contains("no longer attached"));
+        assert!(!drop_images(&mut m));
+    }
 
     #[test]
     fn diff_baris_hanya_yang_berubah() {

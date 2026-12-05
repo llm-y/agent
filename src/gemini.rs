@@ -22,6 +22,7 @@ fn convert(msgs: &[Value]) -> (String, Vec<Value>) {
     let mut system = String::new();
     let mut out: Vec<(&str, Vec<Value>)> = vec![];
     let mut wait: VecDeque<String> = VecDeque::new();
+    let mut pics: Vec<Value> = vec![];
     for m in msgs {
         let text = m["content"].as_str().unwrap_or("");
         let (role, parts) = match m["role"].as_str() {
@@ -66,6 +67,7 @@ fn convert(msgs: &[Value]) -> (String, Vec<Value>) {
                 } else {
                     json!({"result": text})
                 };
+                pics.extend(m["images"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|d| json!({"inlineData": {"mimeType": "image/jpeg", "data": d}})));
                 ("user", vec![json!({"functionResponse": {"name": name, "response": resp}})])
             }
             _ if text.trim().is_empty() => continue,
@@ -74,10 +76,17 @@ fn convert(msgs: &[Value]) -> (String, Vec<Value>) {
         if parts.is_empty() {
             continue;
         }
+        // Gambar dari hasil tool ditaruh sesudah semua functionResponse di pesan yang sama.
+        if m["role"] != "tool" && !pics.is_empty() && let Some((_, p)) = out.last_mut() {
+            p.append(&mut pics);
+        }
         match out.last_mut() {
             Some((r, p)) if *r == role => p.extend(parts),
             _ => out.push((role, parts)),
         }
+    }
+    if let Some((_, p)) = out.last_mut() {
+        p.append(&mut pics);
     }
     let contents = out.into_iter().map(|(r, p)| json!({"role": r, "parts": p})).collect();
     (system, contents)
@@ -246,6 +255,22 @@ pub fn models(p: &Provider, cancel: &Cancel) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gambar_sesudah_semua_function_response() {
+        let m = vec![
+            json!({"role":"user","content":"baca"}),
+            json!({"role":"assistant","content":"","tool_calls":[{"function":{"name":"pdf","arguments":{"path":"a.pdf"}}},{"function":{"name":"pdf","arguments":{"path":"b.pdf"}}}]}),
+            json!({"role":"tool","content":"satu","images":["QUJD"]}),
+            json!({"role":"tool","content":"dua"}),
+            json!({"role":"user","content":"lanjut"}),
+        ];
+        let (_, c) = convert(&m);
+        let p = &c[2]["parts"];
+        assert!(p[0]["functionResponse"].is_object() && p[1]["functionResponse"].is_object(), "{p}");
+        assert_eq!(p[2]["inlineData"]["data"], "QUJD");
+        assert_eq!(p[3]["text"], "lanjut");
+    }
 
     #[test]
     fn konversi_dan_gabung_tool() {

@@ -37,6 +37,15 @@ fn slug(cwd: &Path) -> String {
     format!("{name}-{h:016x}")
 }
 
+/// Pesan tanpa gambar halaman (base64 ratusan KB): gambar hanya berlaku untuk giliran yang memintanya.
+fn plain(m: &Value) -> Value {
+    let mut m = m.clone();
+    if let Some(o) = m.as_object_mut() {
+        o.shift_remove("images");
+    }
+    m
+}
+
 impl Session {
     pub fn new(root: &Path, cwd: &Path) -> Session {
         Session { dir: root.join(slug(cwd)), cwd: cwd.into(), file: None, id: None }
@@ -122,11 +131,11 @@ impl Session {
     }
 
     pub fn push(&mut self, m: &Value) -> Result<(), String> {
-        self.line(json!({"m": m}))
+        self.line(json!({"m": plain(m)}))
     }
 
     pub fn set(&mut self, msgs: &[Value]) -> Result<(), String> {
-        self.line(json!({"set": msgs}))
+        self.line(json!({"set": msgs.iter().map(plain).collect::<Vec<_>>()}))
     }
 }
 
@@ -197,6 +206,12 @@ pub fn repair(msgs: &mut Vec<Value>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sesi_tanpa_gambar() {
+        let m = plain(&json!({"role":"tool","content":"x","images":["QUJD"]}));
+        assert_eq!(m, json!({"role":"tool","content":"x"}));
+    }
 
     fn dir(n: &str) -> PathBuf {
         let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test").join(n);

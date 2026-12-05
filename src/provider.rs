@@ -632,6 +632,39 @@ impl Provider {
         serde_json::from_str(&raw).map_err(|e| e.to_string())
     }
 
+    /// Model bisa melihat gambar (halaman PDF dari tool `pdf`). `LLMY_VISION=on|off` menimpa. Ollama: `/api/show` memuat
+    /// kemampuan "vision" (di-cache per server+model); Claude dan Gemini selalu; server lain menurut nama model.
+    pub fn vision(&self) -> bool {
+        if let Some(v) = env("LLMY_VISION") {
+            return v == "on";
+        }
+        match self.kind {
+            Kind::Anthropic | Kind::Gemini => true,
+            Kind::OpenAi => vision_name(&self.model),
+            Kind::Ollama => {
+                static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, bool>>> = std::sync::Mutex::new(None);
+                let key = format!("{}\n{}", self.base, self.model);
+                if let Some(v) = SEEN.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&key).copied())) {
+                    return v;
+                }
+                let mut raw = String::new();
+                let body = serde_json::json!({"model": self.model}).to_string();
+                let headers = self.headers().unwrap_or_default();
+                let req = Req { base: &self.base, method: "POST", path: "/api/show", headers: &headers, body: &body };
+                let ok = http::request(&req, &Cancel::default(), &mut |l| {
+                    raw.push_str(l);
+                    Ok(())
+                });
+                let v = ok.is_ok()
+                    && serde_json::from_str::<Value>(&raw).ok().is_some_and(|j| j["capabilities"].as_array().is_some_and(|c| c.iter().any(|x| x == "vision")));
+                if let Ok(mut m) = SEEN.lock() {
+                    m.get_or_insert_with(std::collections::HashMap::new).insert(key, v);
+                }
+                v
+            }
+        }
+    }
+
     /// Daftar model dari provider ini. Dukungan tool tidak dilaporkan, jadi semua ditampilkan.
     pub fn models(&self, cancel: &Cancel) -> Result<Vec<String>, String> {
         if self.kind == Kind::Gemini {
@@ -649,6 +682,14 @@ impl Provider {
     }
 }
 
+/// Model lewat protokol OpenAI yang dikenal bisa melihat gambar, menurut namanya.
+pub fn vision_name(model: &str) -> bool {
+    let m = model.to_lowercase();
+    ["vision", "-vl", "vl-", "4.6v", "4.5v", "glm-4v", "gpt-4o", "gpt-4.1", "gpt-5", "gemini", "claude", "llava", "pixtral", "llama-4",
+     "gemma-3", "gemma3", "gemma4", "gemma-4", "qwen3.5", "qwen2.5-vl", "qwen3-vl", "kimi-k2.5", "nemotron-nano-vl"]
+        .iter().any(|k| m.contains(k))
+}
+
 /// Isi satu baris SSE: `data: {...}`. Baris lain (event, id, komentar) diabaikan.
 pub fn sse(line: &str) -> Option<&str> {
     line.strip_prefix("data:").map(str::trim).filter(|s| !s.is_empty() && *s != "[DONE]")
@@ -657,6 +698,12 @@ pub fn sse(line: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_vision_dari_nama() {
+        assert!(vision_name("glm-4.6v-flash") && vision_name("ollama/qwen3.5:9b") && vision_name("gpt-4o-mini") && vision_name("Qwen/Qwen2.5-VL-7B"));
+        assert!(!vision_name("glm-4.5-flash") && !vision_name("llama-3.3-70b-versatile") && !vision_name("deepseek-flash"));
+    }
 
     #[test]
     fn kunci_ollama_hanya_lewat_https() {

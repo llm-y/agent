@@ -79,6 +79,11 @@ fn convert(msgs: &[Value]) -> (String, Vec<Value>) {
             Some("tool") => {
                 let Some(id) = wait.pop_front() else { continue };
                 let mut b = json!({"type":"tool_result","tool_use_id":id,"content":text});
+                if let Some(imgs) = m["images"].as_array().filter(|v| !v.is_empty()) {
+                    let mut c = vec![json!({"type":"text","text":text})];
+                    c.extend(imgs.iter().filter_map(Value::as_str).map(|d| json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":d}})));
+                    b["content"] = json!(c);
+                }
                 if text.starts_with("Error: ") {
                     b["is_error"] = json!(true);
                 }
@@ -318,6 +323,20 @@ pub fn chat(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode, cancel: &Ca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gambar_di_dalam_tool_result() {
+        let m = vec![
+            json!({"role":"user","content":"baca"}),
+            json!({"role":"assistant","content":"","tool_calls":[{"id":"t1","function":{"name":"pdf","arguments":{"path":"a.pdf"}}}]}),
+            json!({"role":"tool","content":"halaman 1","images":["QUJD"]}),
+        ];
+        let (_, o) = convert(&m);
+        let r = &o[2]["content"][0];
+        assert_eq!(r["type"], "tool_result");
+        assert_eq!(r["content"][0]["text"], "halaman 1");
+        assert_eq!(r["content"][1]["source"], json!({"type":"base64","media_type":"image/jpeg","data":"QUJD"}));
+    }
 
     fn run(ev: &[Value]) -> (Result<(), String>, Stream, String) {
         let (mut s, mut t) = (Stream::default(), String::new());

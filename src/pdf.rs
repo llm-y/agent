@@ -99,14 +99,130 @@ fn pdfium() -> Result<&'static Pdfium, String> {
     Ok(PDFIUM.get_or_init(|| Pdfium::new(b)))
 }
 
+/// Buka PDF; password salah atau tidak diberi -> pesan yang jelas.
+fn load(path: &Path, password: Option<&str>) -> Result<PdfDocument<'static>, String> {
+    pdfium()?.load_pdf_from_file(path, password).map_err(|e| match e {
+        PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) if password.is_some() => "password PDF salah".to_string(),
+        PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) => {
+            "PDF ini dilindungi password; beri password lewat argumen password (tanyakan ke pengguna, jangan menebak)".to_string()
+        }
+        e => format!("{}: {e}", path.display()),
+    })
+}
+
+fn texts(doc: &PdfDocument) -> Vec<String> {
+    doc.pages().iter().map(|p| p.text().map(|t| t.all()).unwrap_or_default()).collect()
+}
+
 /// Teks per halaman.
 pub fn pages(path: &Path) -> Result<Vec<String>, String> {
-    let doc = pdfium()?.load_pdf_from_file(path, None).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut out = vec![];
-    for p in doc.pages().iter() {
-        out.push(p.text().map(|t| t.all()).unwrap_or_default());
+    Ok(texts(&load(path, None)?))
+}
+
+/// Halaman tanpa lapisan teks (hasil scan atau gambar saja).
+const SCAN_CHARS: usize = 40;
+
+/// Halaman hasil scan: teksnya hampir kosong dan memuat gambar (halaman kosong atau judul pendek bukan scan).
+pub fn scanned(page: &str, has_image: bool) -> bool {
+    has_image && page.chars().filter(|c| !c.is_whitespace()).count() < SCAN_CHARS
+}
+
+/// Halaman yang memuat objek gambar.
+fn image_pages(doc: &PdfDocument) -> Vec<bool> {
+    doc.pages().iter().map(|p| p.objects().iter().any(|o| o.object_type() == PdfPageObjectType::Image)).collect()
+}
+
+/// Identitas dokumen: judul dan penulis dari metadata (yang berupa nama file atau "Microsoft Word - ..." dibuang), DOI dari
+/// metadata atau halaman pertama.
+pub struct Meta {
+    pub title: Option<String>,
+    pub authors: Option<String>,
+    pub doi: Option<String>,
+}
+
+fn meta(doc: &PdfDocument, first: &str) -> Meta {
+    let get = |t| {
+        doc.metadata().get(t).map(|m| m.value().trim().to_string()).filter(|v| {
+            let l = v.to_lowercase();
+            v.chars().count() >= 4 && !l.starts_with("microsoft word") && l != "untitled"
+                && ![".doc", ".docx", ".pdf", ".tex", ".dvi"].iter().any(|x| l.ends_with(x))
+        })
+    };
+    let (title, authors) = (get(PdfDocumentMetadataTagType::Title), get(PdfDocumentMetadataTagType::Author));
+    let extra = [get(PdfDocumentMetadataTagType::Subject), get(PdfDocumentMetadataTagType::Keywords)].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    // Halaman 1 sebelum daftar pustaka: pada PDF pendek, DOI pertama bisa milik rujukan.
+    let before = references_start(first).map_or(first, |i| &first[..i]);
+    let head: String = before.chars().take(6000).collect();
+    let doi = crate::sumber::dois(&extra).into_iter().next().or_else(|| crate::sumber::dois(&head).into_iter().next());
+    Meta { title, authors, doi }
+}
+
+impl Meta {
+    fn header(&self) -> String {
+        let mut h = String::new();
+        if let Some(t) = &self.title {
+            h += &format!("Title: {t}\n");
+        }
+        if let Some(a) = &self.authors {
+            h += &format!("Authors: {a}\n");
+        }
+        if let Some(d) = &self.doi {
+            h += &format!("DOI: {d} (to cite this document, call bibtex with this DOI)\n");
+        }
+        h
     }
+}
+
+/// Lebar gambar halaman: cukup untuk teks 9 pt dua kolom; maksimal halaman per panggilan.
+const IMG_WIDTH: Pixels = 1100;
+const IMG_MAX: usize = 3;
+
+thread_local! {
+    static IMAGES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Gambar halaman (JPEG base64) dari panggilan `pdf` terakhir di thread ini, untuk ditempel ke hasil tool. Lewat thread-local
+/// agar `Output` tidak berubah; sub-agent paralel memakai thread sendiri.
+pub fn take_images() -> Vec<String> {
+    IMAGES.with(|i| std::mem::take(&mut *i.borrow_mut()))
+}
+
+fn b64(d: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(d.len().div_ceil(3) * 4);
+    for c in d.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            if k <= c.len() {
+                s.push(A[(n >> (18 - 6 * k) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
+}
+
+/// Render satu halaman (1-based) ke JPEG.
+fn render(doc: &PdfDocument, page: usize) -> Result<Vec<u8>, String> {
+    let p = doc.pages().get((page - 1) as PdfPageIndex).map_err(|e| e.to_string())?;
+    let cfg = PdfRenderConfig::new().set_target_width(IMG_WIDTH).set_maximum_height(1600).render_form_data(true);
+    let bmp = p.render_with_config(&cfg).map_err(|e| e.to_string())?;
+    let (w, h) = (bmp.width() as u16, bmp.height() as u16);
+    let mut out = vec![];
+    jpeg_encoder::Encoder::new(&mut out, 70).encode(&bmp.as_rgba_bytes(), w, h, jpeg_encoder::ColorType::Rgba).map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// Tempelkan gambar halaman untuk model yang bisa melihat gambar. Ok(halaman yang ditempel).
+fn attach(doc: &PdfDocument, pages: &[usize]) -> Result<Vec<usize>, String> {
+    let mut done = vec![];
+    for &p in pages.iter().take(IMG_MAX) {
+        let j = render(doc, p)?;
+        IMAGES.with(|i| i.borrow_mut().push(b64(&j)));
+        done.push(p);
+    }
+    Ok(done)
 }
 
 /// Baris dipertahankan (tabel tetap satu baris per baris), tanda hubung di akhir baris disambung, dan baris kosong disisipkan
@@ -156,6 +272,14 @@ pub fn page_list(spec: &str, n: usize) -> Vec<usize> {
 }
 
 /// Bagian daftar pustaka: dari judul References/Bibliography/Daftar Pustaka terakhir sampai akhir.
+/// Awal judul daftar pustaka pertama (indeks byte), bila ada.
+fn references_start(text: &str) -> Option<usize> {
+    // Teks mentah PDFium memakai \r\n.
+    static R: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let r = R.get_or_init(|| regex_lite::Regex::new(r"(?mi)^[ \t]*(references|bibliography|daftar pustaka|referensi)[ \t\r]*$").unwrap());
+    r.find(text).map(|m| m.start())
+}
+
 pub fn references(text: &str) -> Option<&str> {
     let lower = text.to_lowercase();
     ["\nreferences\n", "\nbibliography\n", "\ndaftar pustaka\n", "\nreferensi\n"]
@@ -225,15 +349,56 @@ pub fn run(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
     if cancel.is_set() {
         return Output::err("dibatalkan");
     }
-    let all = match pages(path) {
-        Ok(p) => p,
+    // Diisi llmy: model yang sedang dipakai bisa melihat gambar.
+    let vision = a["_vision"].as_bool() == Some(true);
+    let doc = match load(path, a["password"].as_str().filter(|p| !p.is_empty())) {
+        Ok(d) => d,
         Err(e) => return Output::err(e),
     };
+    let all = texts(&doc);
+    let pics = image_pages(&doc);
+    let scan = |p: usize| scanned(&all[p - 1], pics.get(p - 1).copied().unwrap_or(false));
     let n = all.len();
     let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let info = meta(&doc, all.first().map_or("", String::as_str));
+    let look = |p: usize| if vision { format!("look at it with image=\"{p}\"") } else { "this model cannot see images; a vision model could read it (/model)".into() };
     let body = |sel: &[usize]| -> String {
-        sel.iter().map(|p| format!("## Page {p}\n\n{}", paragraphs(&all[p - 1]))).collect::<Vec<_>>().join("\n\n")
+        sel.iter().map(|&p| {
+            if scan(p) {
+                format!("## Page {p}\n\n[llmy: page {p} has no text layer (scanned or image only); {}. Do not guess its content.]", look(p))
+            } else {
+                format!("## Page {p}\n\n{}", paragraphs(&all[p - 1]))
+            }
+        }).collect::<Vec<_>>().join("\n\n")
     };
+    let spec_of = |k: &str| match &a[k] {
+        Value::String(s) => s.clone(),
+        Value::Number(x) => x.to_string(),
+        _ => String::new(),
+    };
+    // Gambar halaman untuk model yang bisa melihat gambar (tabel rumit, grafik, rumus, halaman scan).
+    let img = spec_of("image");
+    if !img.trim().is_empty() {
+        if !vision {
+            return Output::err("this model cannot see images; read the text with pages/find/section, or switch to a vision model (/model)");
+        }
+        let want = page_list(&img, n);
+        if want.is_empty() {
+            return Output::err(format!("halaman di luar jangkauan: {name} punya {n} halaman"));
+        }
+        return match attach(&doc, &want) {
+            Ok(done) => {
+                let list = done.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+                let more = if want.len() > done.len() { format!(" (at most {IMG_MAX} pages per call)") } else { String::new() };
+                Output {
+                    text: format!("{name}: image of page {list} is attached{more}. Look at the image to answer; its text layer is below.\n\n{}", body(&done)),
+                    summary: format!("gambar halaman {list}"),
+                    ok: true,
+                }
+            }
+            Err(e) => Output::err(format!("render halaman gagal: {e}")),
+        };
+    }
     if a["references"].as_bool() == Some(true) {
         let text = body(&(1..=n).collect::<Vec<_>>());
         let Some(refs) = references(&text) else {
@@ -247,16 +412,30 @@ pub fn run(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
         }
         return Output { summary: format!("daftar pustaka, {} DOI", dois.len()), text: t, ok: true };
     }
-    let spec = match &a["pages"] {
-        Value::String(s) => s.clone(),
-        Value::Number(x) => x.to_string(),
-        _ => String::new(),
-    };
+    let spec = spec_of("pages");
     let sel: Vec<usize> = if spec.trim().is_empty() { (1..=n).collect() } else { page_list(&spec, n) };
     if sel.is_empty() {
         return Output::err(format!("halaman di luar jangkauan: {name} punya {n} halaman"));
     }
     let text = body(&sel);
+    // Seluruh halaman yang diminta tanpa teks (PDF hasil scan): model vision langsung diberi gambar beberapa halaman pertama.
+    let blank: Vec<usize> = sel.iter().copied().filter(|&p| scan(p)).collect();
+    let mut note = String::new();
+    if !blank.is_empty() && blank.len() == sel.len() {
+        note = if vision {
+            match attach(&doc, &blank) {
+                Ok(done) => format!(
+                    "[llmy: these pages have no text layer (scanned PDF). Images of page {} are attached; read them from the images. \
+                     For other pages call pdf with image=\"N\".]\n\n",
+                    done.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
+                ),
+                Err(e) => format!("[llmy: scanned PDF; rendering failed: {e}]\n\n"),
+            }
+        } else {
+            "[llmy: this PDF has no text layer (scanned). Its text cannot be read with this model; tell the user, and suggest a vision \
+             model (/model). Do not guess the content.]\n\n".into()
+        };
+    }
     let outline: Vec<String> = headings(&text.lines().collect::<Vec<_>>()).into_iter().map(|(_, _, h)| h).take(40).collect();
     if let Some(want) = a["section"].as_str().filter(|w| !w.trim().is_empty()) {
         return match section(&text, want) {
@@ -273,8 +452,8 @@ pub fn run(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
     let summary = format!("{n} halaman{}", if sel.len() < n { format!(", halaman {}-{}", sel[0], sel[sel.len() - 1]) } else { String::new() });
     let mut o = crate::web::focus(&text, a, summary, max);
     if o.ok {
-        let sections = if outline.is_empty() { String::new() } else { format!("Sections (read one with section): {}\n\n", outline.join(" | ")) };
-        o.text = format!("{name}: {n} pages\n{sections}\n{}\n\n{TABLE_NOTE}", o.text);
+        let sections = if outline.is_empty() { String::new() } else { format!("Sections (read one with section): {}\n", outline.join(" | ")) };
+        o.text = format!("{name}: {n} pages\n{}{sections}\n{note}{}\n\n{TABLE_NOTE}", info.header(), o.text);
     }
     o
 }
@@ -295,6 +474,17 @@ pub fn cli(args: &[String]) -> i32 {
             None => "PDFium belum dipasang. Pasang: llmy pdf install (atau /pdf di chat).".into(),
         }),
         "remove" => remove().map(|_| "PDFium milik llmy dihapus.".into()),
+        "info" => match args.get(1) {
+            Some(f) => load(Path::new(f), None).map(|doc| {
+                let all = texts(&doc);
+                let pics = image_pages(&doc);
+                let scans: Vec<String> = (1..=all.len()).filter(|&p| scanned(&all[p - 1], pics[p - 1])).map(|p| p.to_string()).collect();
+                let m = meta(&doc, all.first().map_or("", String::as_str));
+                format!("{} halaman{}\n{}", all.len(), if scans.is_empty() { String::new() } else { format!("; tanpa teks (scan): {}", scans.join(", ")) }, m.header())
+                    .trim_end().to_string()
+            }),
+            None => Err("pakai: llmy pdf info <file.pdf>".into()),
+        },
         "teks" | "text" => match args.get(1) {
             Some(f) => pages(Path::new(f)).and_then(|p| {
                 let all = p.iter().enumerate().map(|(i, t)| format!("## Page {}\n\n{}", i + 1, paragraphs(t))).collect::<Vec<_>>().join("\n\n");
@@ -306,7 +496,7 @@ pub fn cli(args: &[String]) -> i32 {
             }),
             None => Err("pakai: llmy pdf teks <file.pdf> [bagian]".into()),
         },
-        _ => Err("pakai: llmy pdf [install|status|remove|teks <file.pdf> [bagian]]".into()),
+        _ => Err("pakai: llmy pdf [install|status|remove|info <file.pdf>|teks <file.pdf> [bagian]]".into()),
     };
     match r {
         Ok(m) => {
@@ -323,6 +513,16 @@ pub fn cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_dan_scan() {
+        assert_eq!(b64(b""), "");
+        assert_eq!(b64(b"f"), "Zg==");
+        assert_eq!(b64(b"fo"), "Zm8=");
+        assert_eq!(b64(b"foobar"), "Zm9vYmFy");
+        assert!(scanned("  \n 1 \n", true) && !scanned("  \n 1 \n", false) && !scanned(&"teks ".repeat(20), true));
+        assert_eq!(references_start("Judul\r\nIsi 10.1/a\r\nReferences\r\n[1] x 10.1/b"), Some(19));
+    }
 
     #[test]
     fn halaman_dan_paragraf() {
