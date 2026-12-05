@@ -105,16 +105,17 @@ pub const FREE: [Free; 11] = [
         label: "Z.ai (GLM Flash)", base: "https://api.z.ai/api/paas/v4", list: None, check: None, public_list: false,
         key_url: "https://z.ai/manage-apikey/apikey-list (Standard API Key, bukan Coding Plan)", key_hint: "",
         // Dicek 2026-12-03 dengan kunci asli: glm-4.5-flash menjawab, glm-4.7-flash 429 (sibuk); keduanya tidak ada di /models.
-        models: &["glm-4.5-flash", "glm-4.7-flash"],
-        only_free: false, unlisted: true, note: "gratis hanya glm-4.5-flash dan glm-4.7-flash (sering sibuk, 429); model lain berbayar",
+        // glm-4.6v-flash (vision, usul pengguna 2026-12-05): ada (429 "overloaded", bukan 1211 "Unknown Model"); tool call belum teruji.
+        models: &["glm-4.5-flash", "glm-4.7-flash", "glm-4.6v-flash"],
+        only_free: false, unlisted: true, note: "gratis hanya glm-4.5-flash, glm-4.7-flash, glm-4.6v-flash (sering sibuk, 429); model lain berbayar",
     },
     Free {
         name: "bigmodel", kind: Kind::OpenAi, env: &["ZHIPU_API_KEY", "BIGMODEL_API_KEY"], keyless: false,
         label: "Zhipu BigModel (Tiongkok)", base: "https://open.bigmodel.cn/api/paas/v4", list: None, check: None, public_list: false,
         key_url: "https://bigmodel.cn/usercenter/proj-mgmt/apikeys", key_hint: "",
         // glm-4-flash-250414 dibuang: "模型不存在" (model tidak ada), dicek 2026-12-03.
-        models: &["glm-4.5-flash", "glm-4.7-flash"],
-        only_free: false, unlisted: true, note: "gratis hanya glm-4.5-flash dan glm-4.7-flash (sering sibuk); model lain berbayar",
+        models: &["glm-4.5-flash", "glm-4.7-flash", "glm-4.6v-flash"],
+        only_free: false, unlisted: true, note: "gratis hanya glm-4.5-flash, glm-4.7-flash, glm-4.6v-flash (sering sibuk); model lain berbayar",
     },
     Free {
         name: "gemini", kind: Kind::Gemini, env: &["GEMINI_API_KEY", "GOOGLE_API_KEY"], keyless: false,
@@ -1385,7 +1386,7 @@ mod tests {
         assert!(!specs.iter().any(|s| s.starts_with("groq/")), "profil tersimpan tidak digandakan");
         assert!(!specs.iter().any(|s| s.starts_with("bigmodel/")), "tanpa kunci tidak tampil");
         let (v, items) = with_unlisted("zai", vec!["glm-5".into(), "glm-4.7-flash".into()]);
-        assert_eq!(v, ["glm-4.5-flash", "glm-5", "glm-4.7-flash"]);
+        assert_eq!(v, ["glm-4.5-flash", "glm-4.6v-flash", "glm-5", "glm-4.7-flash"]);
         assert!(items[0].note.contains("gratis"));
         assert_eq!(with_unlisted("groq", vec!["a".into()]).0, ["a"]);
     }
@@ -1408,7 +1409,7 @@ mod tests {
         for name in ["zai", "bigmodel"] {
             let v = order(find(name).unwrap(), &got);
             let l: Vec<(&str, &str)> = v.iter().map(|i| (i.label.as_str(), i.note.as_str())).collect();
-            assert_eq!(&l[..3], &[("glm-4.5-flash", "★ gratis"), ("glm-4.7-flash", "★ gratis"), ("glm-4.7", "berbayar")], "{name}");
+            assert_eq!(&l[..4], &[("glm-4.5-flash", "★ gratis"), ("glm-4.7-flash", "★ gratis"), ("glm-4.6v-flash", "★ gratis"), ("glm-4.7", "berbayar")], "{name}");
         }
     }
 
