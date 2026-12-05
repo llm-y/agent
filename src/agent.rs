@@ -90,6 +90,13 @@ pub enum Cmd {
     Pdfium,
 }
 
+/// Satu giliran yang bisa dibatalkan: isi lama teks, dan file besar/biner yang diambil dari snapshot git.
+pub(crate) struct Undo {
+    text: BTreeMap<PathBuf, Option<String>>,
+    snap: Option<String>,
+    git: std::collections::BTreeSet<PathBuf>,
+}
+
 pub struct Agent {
     pub provider: Provider,
     pub perm: Perm,
@@ -136,7 +143,12 @@ pub struct Agent {
     pub review_spec: String,
     /// Isi asli file yang diubah di giliran ini, dan giliran-giliran sebelumnya untuk `/undo`.
     turn_log: BTreeMap<PathBuf, Option<String>>,
-    undo: Vec<BTreeMap<PathBuf, Option<String>>>,
+    /// File yang isi lamanya tidak tersimpan (besar/biner) tetapi ada di snapshot git awal giliran (`turn_snap`).
+    turn_git: std::collections::BTreeSet<PathBuf>,
+    turn_snap: Option<String>,
+    /// File yang sudah dilaporkan "isi lama tidak tersimpan" (sekali per sesi: generator yang dijalankan ulang tidak mengulang pesan).
+    lost_told: std::collections::HashSet<PathBuf>,
+    undo: Vec<Undo>,
     /// Catatan untuk model, ikut pesan pengguna berikutnya (mis. setelah `/undo`).
     note: Option<String>,
     /// Pemindaian folder terakhir, untuk melihat file yang diubah `bash`.
@@ -308,7 +320,7 @@ impl Agent {
             used: 0, counted: 0, ratio: 3.0, session: None,
             checks: vec![], verify_ok: false, vmem: verify::Memory::default(),
             flow: Flow::Loop, planner: None, fallback: vec![], snap: None, sub: false,
-            subagent: None, worked: 0, reviewers: vec![], review_spec: String::new(), turn_log: BTreeMap::new(), undo: vec![], note: None, tree: None, gates: vec![], gate_ok: None,
+            subagent: None, worked: 0, reviewers: vec![], review_spec: String::new(), turn_log: BTreeMap::new(), turn_git: Default::default(), turn_snap: None, lost_told: Default::default(), undo: vec![], note: None, tree: None, gates: vec![], gate_ok: None,
             touched: Default::default(), stat: Default::default(), readonly: false,
             gate_mode: match crate::provider::env("LLMY_GATE").as_deref() {
                 Some("off") => GateMode::Off,
@@ -424,6 +436,7 @@ impl Agent {
             match cmd {
                 Cmd::User(s) => {
                     self.turn_log.clear();
+                    self.turn_git.clear();
                     self.web_fail = false;
                     self.stat = crate::metrics::Turn { start: Some(std::time::Instant::now()), ..Default::default() };
                     self.last_request = user_part(&s).chars().take(600).collect();
@@ -457,8 +470,11 @@ impl Agent {
                     self.stat.loose_edits = tools::LOOSE.swap(0, std::sync::atomic::Ordering::Relaxed);
                     crate::metrics::write(&self.stat, &self.provider.label(), flow, &end, self.used);
                     self.touched.extend(self.turn_log.keys().cloned());
-                    if !self.turn_log.is_empty() {
-                        self.undo.push(std::mem::take(&mut self.turn_log));
+                    self.touched.extend(self.turn_git.iter().cloned());
+                    if !self.turn_log.is_empty() || !self.turn_git.is_empty() {
+                        let git = std::mem::take(&mut self.turn_git);
+                        let snap = if git.is_empty() { None } else { self.turn_snap.clone() };
+                        self.undo.push(Undo { text: std::mem::take(&mut self.turn_log), snap, git });
                         if self.undo.len() > UNDO_MAX {
                             self.undo.remove(0);
                         }
@@ -810,7 +826,7 @@ impl Agent {
         let wish = if self.sub { None } else { memory::wish(user_part(&text)) };
         self.push(json!({"role":"user","content":text}));
         if !self.sub && let Some(r) = &mut self.repo {
-            r.snapshot(&format!("giliran: {}", user_part(&text).chars().take(72).collect::<String>().replace('\n', " ")));
+            self.turn_snap = r.snapshot(&format!("giliran: {}", user_part(&text).chars().take(72).collect::<String>().replace('\n', " ")));
         }
         let mut history: Vec<String> = vec![];
         // Jejak (tool, argumen, hasil) untuk deteksi siklus; dan berapa kali siklus sudah diperingatkan.
@@ -1181,7 +1197,7 @@ impl Agent {
         }
         let cur = r.snapshot("sebelum kembali ke versi terbaik")?;
         // Hanya file yang diubah tool llmy (write/edit/bash) di sesi ini; bukan semua yang berbeda di git.
-        let mine: std::collections::BTreeSet<&PathBuf> = self.touched.iter().chain(self.turn_log.keys()).collect();
+        let mine: std::collections::BTreeSet<&PathBuf> = self.touched.iter().chain(self.turn_log.keys()).chain(self.turn_git.iter()).collect();
         let paths: Vec<PathBuf> = r.changed(&best, &cur).into_iter().filter(|p| mine.contains(p)).collect();
         if paths.is_empty() {
             return None;
@@ -1271,11 +1287,29 @@ impl Agent {
     }
 
     fn undo(&mut self) {
-        let Some(log) = self.undo.pop() else {
+        let Some(step) = self.undo.pop() else {
             return self.send(Ev::Info("Tidak ada perubahan file yang bisa dibatalkan.".into()));
         };
         let (mut done, mut fail) = (vec![], vec![]);
-        for (p, old) in &log {
+        // Isi lama yang tidak tersimpan (besar/biner): dari snapshot git awal giliran.
+        if let (Some(r), Some(snap)) = (&self.repo, &step.snap) {
+            for p in &step.git {
+                let rel = p.strip_prefix(&self.cwd).unwrap_or(p).display().to_string();
+                let old = r.bytes(snap, p);
+                if std::fs::read(p).ok() == old {
+                    continue;
+                }
+                let res = match &old {
+                    Some(b) => std::fs::write(p, b),
+                    None => std::fs::remove_file(p),
+                };
+                match res {
+                    Ok(()) => done.push(rel),
+                    Err(e) => fail.push(format!("{rel}: {e}")),
+                }
+            }
+        }
+        for (p, old) in &step.text {
             let rel = p.strip_prefix(&self.cwd).unwrap_or(p).display().to_string();
             if std::fs::read_to_string(p).ok() == *old {
                 continue;
@@ -1715,8 +1749,15 @@ impl Agent {
             }
             if c.known {
                 self.record(&c.path, c.before);
-            } else {
-                lost.push(rel.clone());
+            } else if !self.turn_log.contains_key(&c.path) && !self.turn_git.contains(&c.path) {
+                // Isi lama tidak tersimpan (besar/biner): /undo memakai snapshot git awal giliran bila file ada di sana.
+                let in_snap = !self.sub
+                    && matches!((&self.repo, &self.turn_snap), (Some(r), Some(s)) if r.bytes(s, &c.path).is_some());
+                if in_snap {
+                    self.turn_git.insert(c.path.clone());
+                } else if self.lost_told.insert(c.path.clone()) {
+                    lost.push(rel.clone());
+                }
             }
             if let Some(a) = &c.after {
                 self.vmem.wrote(&c.path, a);
@@ -1749,7 +1790,11 @@ impl Agent {
             o.text += &format!("\n[llmy reverted these files]\n{}", rejected.join("\n"));
         }
         if !lost.is_empty() {
-            self.send(Ev::Info(format!("Isi lama {} tidak tersimpan (terlalu besar); /undo tidak bisa mengembalikannya.", lost.join(", "))));
+            self.send(Ev::Info(format!(
+                "Isi lama {} tidak tersimpan (besar atau biner, dan tidak ada di snapshot git: diabaikan .gitignore atau di folder build); \
+                 /undo tidak bisa mengembalikannya.",
+                lost.join(", ")
+            )));
         }
     }
 
