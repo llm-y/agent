@@ -305,10 +305,18 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
         "pdf" => {
             let raw = str_arg(a, "path")?;
             let mut path = resolve(cwd, &raw)?;
-            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
-                return Err("pdf hanya untuk file .pdf; file teks dibaca dengan read".into());
-            }
             let mut a = a.clone();
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+                // Kunci sitasi (`vaswani2017attention`): PDF-nya dari .bib atau `<kunci>.pdf`.
+                match cite_pdf(cwd, &raw) {
+                    Some(p) => {
+                        a["_moved"] = json!(format!("citation key {raw} is the file {}", show(cwd, &p)));
+                        path = p;
+                    }
+                    None => return Err("pdf hanya untuk file .pdf atau kunci sitasi yang PDF-nya ada (field file di .bib, atau <kunci>.pdf); \
+                                        file teks dibaca dengan read".into()),
+                }
+            }
             if !path.is_file() {
                 // W06: 37/89 panggilan memakai path karangan (`../artikel.pdf`, `@../`, huruf besar, path absolut tanpa `/`) walau nama
                 // filenya disebut; 3/60 jalan berhenti di sana. Satu PDF bernama sama di folder kerja -> dipakai, dengan catatan.
@@ -809,6 +817,48 @@ pub fn diff(old: &str, new: &str) -> Vec<(char, usize, String)> {
 
 /// File PDF di folder kerja (kedalaman 3, tanpa folder build dan tersembunyi), urut nama.
 fn pdfs_in(cwd: &Path) -> Vec<PathBuf> {
+    files_in(cwd, "pdf")
+}
+
+/// Kunci sitasi -> PDF-nya: field `file` entri itu di `.bib` folder kerja (JabRef `:pdfs/x.pdf:PDF`, Zotero `Teks:/path/x.pdf:application/pdf`,
+/// atau path biasa; relatif terhadap folder `.bib`), lalu `<kunci>.pdf` di folder kerja (struktur `pdfs/<kunci>.pdf`).
+fn cite_pdf(cwd: &Path, key: &str) -> Option<PathBuf> {
+    let key = key.trim().trim_start_matches('@');
+    for bib in files_in(cwd, "bib") {
+        let Ok(text) = fs::read_to_string(&bib) else { continue };
+        for e in crate::sumber::bib_entries(&text) {
+            if !crate::bib::parse(&e.text).is_some_and(|f| f.key.eq_ignore_ascii_case(key)) {
+                continue;
+            }
+            static R: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+            let r = R.get_or_init(|| regex_lite::Regex::new(r#"(?is)\bfile\s*=\s*[{"]([^}"]*)[}"]"#).unwrap());
+            let Some(v) = r.captures(&e.text).map(|c| c[1].to_string()) else { continue };
+            let base = bib.parent().unwrap_or(cwd);
+            for part in v.split(';') {
+                let part = part.trim();
+                // Tanpa deskripsi, deskripsi:path:jenis, atau path Windows dengan huruf drive.
+                let mut cand = vec![part.to_string()];
+                let bits: Vec<&str> = part.split(':').collect();
+                if bits.len() >= 2 {
+                    cand.push(bits[1..bits.len() - usize::from(bits.len() > 2)].join(":"));
+                }
+                for c in cand.iter().filter(|c| c.to_lowercase().ends_with(".pdf")) {
+                    let p = Path::new(c.trim());
+                    let p = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    let want = format!("{}.pdf", key.to_lowercase());
+    let same: Vec<PathBuf> = pdfs_in(cwd).into_iter().filter(|p| p.file_name().is_some_and(|f| f.to_string_lossy().to_lowercase() == want)).collect();
+    (same.len() == 1).then(|| same[0].clone())
+}
+
+/// File berakhiran `ext` di folder kerja (kedalaman 3, tanpa folder build dan tersembunyi), urut nama.
+fn files_in(cwd: &Path, ext: &str) -> Vec<PathBuf> {
     const SKIP: [&str; 6] = ["target", "node_modules", "__pycache__", "venv", "dist", "build"];
     let mut out = vec![];
     let mut stack = vec![(cwd.to_path_buf(), 0)];
@@ -821,7 +871,7 @@ fn pdfs_in(cwd: &Path) -> Vec<PathBuf> {
                 if depth < 3 && !n.starts_with('.') && !SKIP.contains(&n.as_str()) {
                     stack.push((p, depth + 1));
                 }
-            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")) {
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case(ext)) {
                 out.push(p);
             }
             if out.len() >= 200 {

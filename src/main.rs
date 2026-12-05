@@ -264,6 +264,9 @@ fn main() {
     sys::close_inherited();
     let raw_args: Vec<String> = std::env::args().collect();
     let sub = |i: usize| raw_args.get(i).map(String::as_str);
+    if matches!(sub(1), Some("pdf" | "bib" | "stats" | "lapor" | "tectonic" | "--help" | "-h" | "--version" | "-V" | "--sessions")) {
+        sys::quiet_sigpipe();
+    }
     if sub(1) == Some("setup") || (sub(1) == Some("api") && sub(2) == Some("setup")) {
         std::process::exit(setup::cli());
     }

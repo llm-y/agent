@@ -116,7 +116,7 @@ fn texts(doc: &PdfDocument) -> Vec<String> {
 
 /// Teks per halaman.
 pub fn pages(path: &Path) -> Result<Vec<String>, String> {
-    Ok(texts(&load(path, None)?))
+    Ok(read(path, None)?.pages)
 }
 
 /// Halaman tanpa lapisan teks (hasil scan atau gambar saja).
@@ -134,10 +134,86 @@ fn image_pages(doc: &PdfDocument) -> Vec<bool> {
 
 /// Identitas dokumen: judul dan penulis dari metadata (yang berupa nama file atau "Microsoft Word - ..." dibuang), DOI dari
 /// metadata atau halaman pertama.
+#[derive(Clone, Default)]
 pub struct Meta {
     pub title: Option<String>,
     pub authors: Option<String>,
     pub doi: Option<String>,
+}
+
+/// Isi PDF yang sudah diekstrak: teks per halaman, halaman yang memuat gambar, identitas.
+pub struct Parsed {
+    pub pages: Vec<String>,
+    pub images: Vec<bool>,
+    pub meta: Meta,
+}
+
+fn parse_doc(doc: &PdfDocument) -> Parsed {
+    let pages = texts(doc);
+    let meta = meta(doc, pages.first().map_or("", String::as_str));
+    Parsed { images: image_pages(doc), pages, meta }
+}
+
+/// Cache ekstraksi di folder state (2026-12-05, usul pengguna): `<state>/pdf-cache/<hash isi>-<ukuran>-<versi>.json`. Kunci dari isi
+/// file, jadi PDF yang berubah tidak memakai cache lama; tidak di folder proyek (tidak ikut git, tidak menyalin teks berhak cipta ke
+/// sana). PDF berpassword tidak di-cache (teks hasil dekripsi tidak ditulis ke disk). Maksimal `CACHE_MAX` dokumen, yang lama dibuang.
+const CACHE_V: u32 = 1;
+const CACHE_MAX: usize = 300;
+
+pub fn cache_dir() -> Option<PathBuf> {
+    crate::sys::state_dir().map(|d| d.join("pdf-cache"))
+}
+
+fn cache_get(f: &Path) -> Option<Parsed> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(f).ok()?).ok()?;
+    let strs = |k: &str| v[k].as_array().map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect::<Vec<_>>());
+    let opt = |k: &str| v["meta"][k].as_str().map(String::from);
+    let pages = strs("pages")?;
+    let images: Vec<bool> = v["images"].as_array()?.iter().map(|x| x.as_bool().unwrap_or(false)).collect();
+    if images.len() != pages.len() {
+        return None;
+    }
+    // Dipakai lagi: tanggal diperbarui agar tidak dibuang lebih dulu.
+    let _ = std::fs::File::options().append(true).open(f).and_then(|h| h.set_modified(std::time::SystemTime::now()));
+    Some(Parsed { pages, images, meta: Meta { title: opt("title"), authors: opt("authors"), doi: opt("doi") } })
+}
+
+fn cache_put(dir: &Path, f: &Path, p: &Parsed) {
+    let v = serde_json::json!({"pages": p.pages, "images": p.images,
+        "meta": {"title": p.meta.title, "authors": p.meta.authors, "doi": p.meta.doi}});
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let tmp = f.with_extension("part");
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, f);
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut all: Vec<(std::time::SystemTime, PathBuf)> =
+        rd.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+    if all.len() > CACHE_MAX {
+        all.sort();
+        for (_, old) in &all[..all.len() - CACHE_MAX] {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+}
+
+/// Isi PDF, dari cache bila ada.
+pub fn read(path: &Path, password: Option<&str>) -> Result<Parsed, String> {
+    if password.is_none()
+        && let Some(dir) = cache_dir()
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        let f = dir.join(format!("{:016x}-{}-{CACHE_V}-{}.json", crate::sys::fnv(&bytes), bytes.len(), TAG.replace('/', "_")));
+        if let Some(p) = cache_get(&f) {
+            return Ok(p);
+        }
+        let p = parse_doc(&load(path, None)?);
+        cache_put(&dir, &f, &p);
+        return Ok(p);
+    }
+    Ok(parse_doc(&load(path, password)?))
 }
 
 fn meta(doc: &PdfDocument, first: &str) -> Meta {
@@ -215,7 +291,9 @@ fn render(doc: &PdfDocument, page: usize) -> Result<Vec<u8>, String> {
 }
 
 /// Tempelkan gambar halaman untuk model yang bisa melihat gambar. Ok(halaman yang ditempel).
-fn attach(doc: &PdfDocument, pages: &[usize]) -> Result<Vec<usize>, String> {
+fn attach(path: &Path, password: Option<&str>, pages: &[usize]) -> Result<Vec<usize>, String> {
+    let doc = load(path, password)?;
+    let doc = &doc;
     let mut done = vec![];
     for &p in pages.iter().take(IMG_MAX) {
         let j = render(doc, p)?;
@@ -359,16 +437,16 @@ fn run_inner(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
     }
     // Diisi llmy: model yang sedang dipakai bisa melihat gambar.
     let vision = a["_vision"].as_bool() == Some(true);
-    let doc = match load(path, a["password"].as_str().filter(|p| !p.is_empty())) {
-        Ok(d) => d,
+    let pw = a["password"].as_str().filter(|p| !p.is_empty());
+    let parsed = match read(path, pw) {
+        Ok(p) => p,
         Err(e) => return Output::err(e),
     };
-    let all = texts(&doc);
-    let pics = image_pages(&doc);
+    let (all, pics) = (&parsed.pages, &parsed.images);
     let scan = |p: usize| scanned(&all[p - 1], pics.get(p - 1).copied().unwrap_or(false));
     let n = all.len();
     let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-    let info = meta(&doc, all.first().map_or("", String::as_str));
+    let info = &parsed.meta;
     let look = |p: usize| if vision { format!("look at it with image=\"{p}\"") } else { "this model cannot see images; a vision model could read it (/model)".into() };
     let body = |sel: &[usize]| -> String {
         sel.iter().map(|&p| {
@@ -394,7 +472,7 @@ fn run_inner(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
         if want.is_empty() {
             return Output::err(format!("halaman di luar jangkauan: {name} punya {n} halaman"));
         }
-        return match attach(&doc, &want) {
+        return match attach(path, pw, &want) {
             Ok(done) => {
                 let list = done.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
                 let more = if want.len() > done.len() { format!(" (at most {IMG_MAX} pages per call)") } else { String::new() };
@@ -431,7 +509,7 @@ fn run_inner(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
     let mut note = String::new();
     if !blank.is_empty() && blank.len() == sel.len() {
         note = if vision {
-            match attach(&doc, &blank) {
+            match attach(path, pw, &blank) {
                 Ok(done) => format!(
                     "[llmy: these pages have no text layer (scanned PDF). Images of page {} are attached; read them from the images. \
                      For other pages call pdf with image=\"N\".]\n\n",
@@ -483,11 +561,9 @@ pub fn cli(args: &[String]) -> i32 {
         }),
         "remove" => remove().map(|_| "PDFium milik llmy dihapus.".into()),
         "info" => match args.get(1) {
-            Some(f) => load(Path::new(f), None).map(|doc| {
-                let all = texts(&doc);
-                let pics = image_pages(&doc);
+            Some(f) => read(Path::new(f), None).map(|d| {
+                let (all, pics, m) = (&d.pages, &d.images, &d.meta);
                 let scans: Vec<String> = (1..=all.len()).filter(|&p| scanned(&all[p - 1], pics[p - 1])).map(|p| p.to_string()).collect();
-                let m = meta(&doc, all.first().map_or("", String::as_str));
                 format!("{} halaman{}\n{}", all.len(), if scans.is_empty() { String::new() } else { format!("; tanpa teks (scan): {}", scans.join(", ")) }, m.header())
                     .trim_end().to_string()
             }),

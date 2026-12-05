@@ -7,6 +7,16 @@ fn abs(k: &str) -> Option<PathBuf> {
     std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
+/// Subperintah yang hanya mencetak (`pdf`, `bib`, `stats`, daftar sesi): keluaran ke pipa yang ditutup (`| head`) mengakhiri llmy
+/// diam-diam seperti `cat`, bukan panic "Broken pipe". Tidak untuk mode agent: di sana llmy menulis ke stdin proses anak.
+pub fn quiet_sigpipe() {
+    #[cfg(unix)]
+    // SAFETY: mengembalikan aksi bawaan sinyal sebelum thread lain dibuat.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 /// Program di PATH.
 pub fn which(name: &str) -> Option<PathBuf> {
     crate::tectonic::on_path(name)
