@@ -19,9 +19,14 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
+      - uses: actions/checkout@v7
       - run: |
           curl -fsSL https://ll.my.id/install.sh | sh
           ~/.local/bin/llmy --version
+      # Versi yang dipasang pengguna harus bisa membaca PDF (2026-12-05).
+      - run: |
+          ~/.local/bin/llmy pdf install
+          ~/.local/bin/llmy pdf teks tests/fixtures/dua-kolom.pdf | grep -q "Qwen 0.5B 0.42 31.5"
 
   windows:
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'

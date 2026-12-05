@@ -72,6 +72,9 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          # glibc 2.17 lewat cargo-zigbuild: bisa memuat pustaka (PDFium); musl statis tidak bisa (2026-12-05).
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, glibc: "2.17" }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, glibc: "2.17" }
           - { os: macos-latest, target: aarch64-apple-darwin }
           - { os: macos-latest, target: x86_64-apple-darwin }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
@@ -90,16 +93,27 @@ jobs:
           rustup target add "$TARGET"
       # Kripto TLS (ring) memuat kode C, jadi target musl butuh compiler musl.
       - name: Compiler musl
-        if: runner.os == 'Linux'
+        if: contains(matrix.target, 'musl')
         run: |
           sudo apt-get update -q && sudo apt-get install -yq musl-tools
           echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+      - name: Zig
+        if: matrix.glibc
+        run: |
+          python3 -m venv ~/zig
+          ~/zig/bin/pip install -q cargo-zigbuild ziglang
+          echo "$HOME/zig/bin" >> "$GITHUB_PATH"
       - name: Uji
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
       - name: Bangun
-        run: cargo build --locked --release --target "$TARGET"
+        run: |
+          if [ -n "${{ matrix.glibc }}" ]; then
+            cargo zigbuild --locked --release --target "$TARGET.${{ matrix.glibc }}"
+          else
+            cargo build --locked --release --target "$TARGET"
+          fi
       - name: Kemas
         run: |
           set -euo pipefail
@@ -116,6 +130,19 @@ jobs:
         # macOS Intel dijalankan di runner ARM lewat Rosetta, yang belum tentu ada.
         if: matrix.target != 'x86_64-apple-darwin'
         run: test "$(./dist/llmy --version)" = "llmy $LLMY_VERSION"
+      # Binary rilis sendiri harus bisa membaca PDF (laporan 2026-12-05: musl statis tidak bisa memuat PDFium).
+      - name: Cek PDF
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          set -euo pipefail
+          b=./dist/llmy; [ "$RUNNER_OS" = Windows ] && b=./dist/llmy.exe
+          if [[ "$TARGET" == *musl ]]; then
+            ! "$b" pdf install 2> err.txt
+            grep -q "binary musl statis" err.txt
+          else
+            "$b" pdf install
+            "$b" pdf teks tests/fixtures/dua-kolom.pdf | grep -q "Qwen 0.5B 0.42 31.5"
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: llmy-${{ matrix.target }}
