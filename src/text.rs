@@ -26,8 +26,10 @@ Available tools:
 
 /// Riwayat netral -> system/user/assistant berisi teks saja. Role beruntun digabung.
 pub fn convert(msgs: &[Value], tools: &Value, mode: Mode) -> Vec<Value> {
-    let mut out: Vec<(&str, String)> = vec![];
+    // Gambar (halaman PDF, file gambar) ikut pesan user hasil konversi: mode teks hanya mengubah cara tool dipanggil.
+    let mut out: Vec<(&str, String, Vec<Value>)> = vec![];
     for m in msgs {
+        let imgs: Vec<Value> = m["images"].as_array().cloned().unwrap_or_default();
         let text = m["content"].as_str().unwrap_or("");
         let (role, text) = match m["role"].as_str() {
             Some("system") => {
@@ -63,19 +65,20 @@ pub fn convert(msgs: &[Value], tools: &Value, mode: Mode) -> Vec<Value> {
             continue;
         }
         match out.last_mut() {
-            Some((r, s)) if *r == role => {
+            Some((r, s, i)) if *r == role => {
                 s.push_str("\n\n");
                 s.push_str(&text);
+                i.extend(imgs);
             }
-            _ => out.push((role, text)),
+            _ => out.push((role, text, imgs)),
         }
     }
     if mode == Mode::Summary
-        && let Some((_, s)) = out.last_mut()
+        && let Some((_, s, _)) = out.last_mut()
     {
         s.push_str(" Do not write <use_tool>.");
     }
-    out.into_iter().map(|(r, t)| json!({"role":r,"content":t})).collect()
+    out.into_iter().map(|(r, t, i)| if i.is_empty() { json!({"role":r,"content":t}) } else { json!({"role":r,"content":t,"images":i}) }).collect()
 }
 
 /// Menahan blok tool agar tidak tampil di layar selagi jawaban mengalir.
@@ -248,6 +251,14 @@ fn one(s: &str) -> Option<(Value, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mode_teks_mempertahankan_gambar() {
+        let m = vec![json!({"role":"system","content":"s"}), json!({"role":"user","content":"salin","images":["QUJD"]}),
+                     json!({"role":"tool","tool_name":"pdf","content":"hal 1","images":["REVG"]})];
+        let o = convert(&m, &Value::Null, Mode::Summary);
+        assert_eq!(o[1]["images"], json!(["QUJD", "REVG"]), "{o:?}");
+    }
 
     fn run(chunks: &[&str], done: &str) -> (String, Reply) {
         let mut shown = String::new();

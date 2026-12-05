@@ -99,6 +99,8 @@ pub enum Action {
     Essence { text: String },
     /// Baca PDF (`pdf.rs`); `args`: pages, find, part, references.
     Pdf { path: PathBuf, args: Value },
+    /// File gambar (png/jpg/webp/gif) untuk model vision, atau disalin model vision pembantu; `args` diisi llmy (`_vision`, `_eyes`).
+    Look { path: PathBuf, args: Value },
     /// Pantau job latar (`job.rs`): wait, tail, stop, list.
     Job { op: String, id: u32, secs: u64 },
     /// Kirim ke Telegram pemilik (`tele::run_tool`); `lines` ditampilkan saat meminta izin.
@@ -262,6 +264,14 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
             if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
                 return Err("this is a PDF: read it with the pdf tool (pages, find, references)".into());
             }
+            if path.extension().is_some_and(|e| IMAGE_EXT.iter().any(|x| e.eq_ignore_ascii_case(x))) {
+                return Ok(Prepared {
+                    title: format!("lihat {}", show(cwd, &path)),
+                    guarded: is_secret_path(cwd, &path),
+                    memory: false,
+                    action: Action::Look { path, args: json!({}) },
+                });
+            }
             Ok(Prepared {
                 title: format!("read {}", show(cwd, &path)),
                 guarded: is_secret_path(cwd, &path),
@@ -361,6 +371,23 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
             let path = resolve(cwd, if at.trim().is_empty() { "." } else { &at })?;
             if !path.exists() {
                 return Err(format!("{} tidak ada. Pakai path relatif terhadap folder kerja", show(cwd, &path)));
+            }
+            // Mencari teks di PDF atau gambar dengan grep tidak menemukan apa pun (biner): arahkan ke tool yang membacanya.
+            // Model kecil tidak mengikuti arahan ke tool lain (2026-12-05: qwen2.5:3b), jadi llmy menjalankannya sendiri.
+            if path.is_file() && let Some(e) = path.extension().map(|e| e.to_string_lossy().to_lowercase()) {
+                if e == "pdf" {
+                    let title = format!("pdf {} (cari: {}; dari grep)", show(cwd, &path), pattern.chars().take(40).collect::<String>());
+                    let args = json!({"path": show(cwd, &path), "find": pattern});
+                    return Ok(Prepared { title, guarded: guarded(cwd, &path), memory: false, action: Action::Pdf { path, args } });
+                }
+                if IMAGE_EXT.contains(&e.as_str()) {
+                    return Ok(Prepared {
+                        title: format!("lihat {} (dari grep)", show(cwd, &path)),
+                        guarded: is_secret_path(cwd, &path),
+                        memory: false,
+                        action: Action::Look { path, args: json!({}) },
+                    });
+                }
             }
             let icase = a["ignore_case"].as_bool().unwrap_or(false) || a["ignore_case"] == "true";
             let what: String = [pattern.trim(), glob.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ");
@@ -815,6 +842,31 @@ pub fn diff(old: &str, new: &str) -> Vec<(char, usize, String)> {
     v
 }
 
+const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
+/// File gambar lebih besar tidak dikirim (base64 membengkak sepertiga; batas umum API gambar 5-20 MB).
+const IMAGE_MAX: u64 = 8 << 20;
+
+/// File gambar untuk model: ditempel (model bisa melihat) atau disalin model vision pembantu.
+fn look(path: &Path, a: &Value) -> Output {
+    let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    if a["_vision"].as_bool() != Some(true) {
+        return Output::err("this model cannot see images; set a vision helper (/vision) or switch to a vision model (/model). Do not guess the content");
+    }
+    match fs::metadata(path) {
+        Ok(m) if m.len() > IMAGE_MAX => return Output::err(format!("{name} terlalu besar ({} MB > 8 MB)", m.len() >> 20)),
+        Err(e) => return Output::err(e.to_string()),
+        _ => {}
+    }
+    let Ok(b) = fs::read(path) else { return Output::err(format!("{name} tidak bisa dibaca")) };
+    crate::pdf::push_image(format!("Image file {name}"), crate::pdf::b64_of(&b));
+    let text = if a["_eyes"].as_bool() == Some(true) {
+        format!("{name}: transcribed by a vision model (below); numbers and small text can be misread.")
+    } else {
+        format!("{name}: the image is attached; look at it to answer.")
+    };
+    Output { summary: format!("gambar {} KB", b.len() >> 10), text, ok: true }
+}
+
 /// File PDF di folder kerja (kedalaman 3, tanpa folder build dan tersembunyi), urut nama.
 fn pdfs_in(cwd: &Path) -> Vec<PathBuf> {
     files_in(cwd, "pdf")
@@ -922,6 +974,7 @@ pub fn run(p: Prepared, cwd: &Path, ctx: u64, cancel: &Cancel) -> Output {
         Action::Essence { text } => web::essence(&text),
         Action::Job { op, id, secs } => crate::job::run(&op, id, secs, cancel),
         Action::Pdf { path, args } => crate::pdf::run(&path, &args, cap(READ_MAX, ctx), cancel),
+        Action::Look { path, args } => look(&path, &args),
         Action::Telegram { text, file, kind, .. } => crate::tele::run_tool(&text, file.as_deref(), &kind, cancel),
         Action::Task { .. } => Output::err("task dijalankan oleh agent"),
     }

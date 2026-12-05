@@ -37,6 +37,10 @@ fn valid_id(s: &str) -> bool {
 
 /// Riwayat netral -> (system, messages). Pesan berurutan dengan role sama digabung,
 /// hasil tool dipasangkan menurut urutan.
+fn image(d: &str) -> Value {
+    json!({"type":"image","source":{"type":"base64","media_type":crate::provider::image_mime(d),"data":d}})
+}
+
 fn convert(msgs: &[Value]) -> (String, Vec<Value>) {
     let mut system = String::new();
     let mut out: Vec<(&str, Vec<Value>)> = vec![];
@@ -81,7 +85,7 @@ fn convert(msgs: &[Value]) -> (String, Vec<Value>) {
                 let mut b = json!({"type":"tool_result","tool_use_id":id,"content":text});
                 if let Some(imgs) = m["images"].as_array().filter(|v| !v.is_empty()) {
                     let mut c = vec![json!({"type":"text","text":text})];
-                    c.extend(imgs.iter().filter_map(Value::as_str).map(|d| json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":d}})));
+                    c.extend(imgs.iter().filter_map(Value::as_str).map(image));
                     b["content"] = json!(c);
                 }
                 if text.starts_with("Error: ") {
@@ -90,7 +94,11 @@ fn convert(msgs: &[Value]) -> (String, Vec<Value>) {
                 ("user", vec![b])
             }
             _ if text.trim().is_empty() => continue,
-            _ => ("user", vec![json!({"type":"text","text":text})]),
+            _ => {
+                let mut v = vec![json!({"type":"text","text":text})];
+                v.extend(m["images"].as_array().into_iter().flatten().filter_map(Value::as_str).map(image));
+                ("user", v)
+            }
         };
         if blocks.is_empty() {
             continue;
@@ -323,6 +331,13 @@ pub fn chat(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode, cancel: &Ca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gambar_di_pesan_user() {
+        let (_, o) = convert(&[json!({"role":"user","content":"salin","images":["/9j/4AAQ"]})]);
+        assert_eq!(o[0]["content"][1]["source"]["media_type"], "image/jpeg");
+        assert_eq!(o[0]["content"][1]["source"]["data"], "/9j/4AAQ");
+    }
 
     #[test]
     fn gambar_di_dalam_tool_result() {

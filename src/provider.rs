@@ -64,6 +64,8 @@ pub struct Provider {
     pub model: String,
     pub ctx: u64,
     pub max_out: u64,
+    /// Batas token keluaran untuk panggilan tanpa tool (salinan model vision: tabel Markdown panjang). None = bawaan per protokol.
+    pub out_cap: Option<u64>,
     pub think: bool,
     pub effort: Option<String>,
     pub tools: Tools,
@@ -297,6 +299,7 @@ impl Provider {
                 Kind::OpenAi => 128_000,
             }),
             max_out: 32_000,
+            out_cap: None,
             think: false,
             effort: None,
             tools: Tools::Auto,
@@ -679,6 +682,16 @@ impl Provider {
         let v = self.get_json(path, cancel)?;
         let list = v[list].as_array().cloned().unwrap_or_default();
         Ok(list.iter().filter_map(|m| m[name].as_str().map(String::from)).collect())
+    }
+}
+
+/// Jenis gambar dari awal base64-nya (riwayat netral menyimpan base64 saja, seperti Ollama).
+pub fn image_mime(b64: &str) -> &'static str {
+    match b64.get(..6).unwrap_or("") {
+        s if s.starts_with("iVBOR") => "image/png",
+        s if s.starts_with("R0lGOD") => "image/gif",
+        s if s.starts_with("UklGR") => "image/webp",
+        _ => "image/jpeg",
     }
 }
 

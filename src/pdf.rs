@@ -254,13 +254,40 @@ const IMG_WIDTH: Pixels = 1100;
 const IMG_MAX: usize = 3;
 
 thread_local! {
-    static IMAGES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static IMAGES: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Gambar halaman (JPEG base64) dari panggilan `pdf` terakhir di thread ini, untuk ditempel ke hasil tool. Lewat thread-local
-/// agar `Output` tidak berubah; sub-agent paralel memakai thread sendiri.
-pub fn take_images() -> Vec<String> {
+/// Gambar (base64) dari panggilan tool terakhir di thread ini, dengan keterangan asalnya ("Page 3 of a.pdf"), untuk ditempel ke
+/// hasil tool atau disalin model vision pembantu. Lewat thread-local agar `Output` tidak berubah; sub-agent paralel memakai thread
+/// sendiri.
+pub fn take_images() -> Vec<(String, String)> {
     IMAGES.with(|i| std::mem::take(&mut *i.borrow_mut()))
+}
+
+thread_local! {
+    /// Panggilan `pdf` terakhir di thread ini (path, argumen, batas), untuk diulang dengan salinan model vision pembantu.
+    static LAST: std::cell::RefCell<Option<(PathBuf, Value, usize)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Ulangi panggilan `pdf` terakhir dengan salinan halaman (nomor halaman -> teks) dari model vision pembantu: salinan menjadi isi
+/// halaman itu, jadi `find`/`section`/`references` bekerja di atasnya dan penanda "tanpa lapisan teks" tidak muncul untuknya.
+pub fn rerun_with(transcripts: &[(usize, String)], cancel: &Cancel) -> Option<Output> {
+    let (path, mut a, max) = LAST.with(|l| l.borrow().clone())?;
+    a["_transcripts"] = Value::Object(transcripts.iter().map(|(p, t)| (p.to_string(), Value::String(t.clone()))).collect());
+    Some(run(&path, &a, max, cancel))
+}
+
+/// Nomor halaman dari keterangan gambar ("Page 3 of a.pdf").
+pub fn page_of(what: &str) -> Option<usize> {
+    what.strip_prefix("Page ")?.split_whitespace().next()?.parse().ok()
+}
+
+pub fn push_image(what: String, b64: String) {
+    IMAGES.with(|i| i.borrow_mut().push((what, b64)));
+}
+
+pub fn b64_of(d: &[u8]) -> String {
+    b64(d)
 }
 
 fn b64(d: &[u8]) -> String {
@@ -294,10 +321,11 @@ fn render(doc: &PdfDocument, page: usize) -> Result<Vec<u8>, String> {
 fn attach(path: &Path, password: Option<&str>, pages: &[usize]) -> Result<Vec<usize>, String> {
     let doc = load(path, password)?;
     let doc = &doc;
+    let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
     let mut done = vec![];
     for &p in pages.iter().take(IMG_MAX) {
         let j = render(doc, p)?;
-        IMAGES.with(|i| i.borrow_mut().push(b64(&j)));
+        push_image(format!("Page {p} of {name}"), b64(&j));
         done.push(p);
     }
     Ok(done)
@@ -424,6 +452,7 @@ const TABLE_NOTE: &str = "[llmy: text extracted from the PDF; table rows are kep
     that matter against the page.]";
 
 pub fn run(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
+    LAST.with(|l| *l.borrow_mut() = Some((path.to_path_buf(), a.clone(), max)));
     let mut o = run_inner(path, a, max, cancel);
     if let Some(m) = a["_moved"].as_str() {
         o.text = format!("[llmy: {m}]\n{}", o.text);
@@ -435,19 +464,31 @@ fn run_inner(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
     if cancel.is_set() {
         return Output::err("dibatalkan");
     }
-    // Diisi llmy: model yang sedang dipakai bisa melihat gambar.
+    // Diisi llmy: gambar bisa dipakai (model utama bisa melihat, atau ada model vision pembantu `_eyes` yang menyalinnya).
     let vision = a["_vision"].as_bool() == Some(true);
+    let eyes = a["_eyes"].as_bool() == Some(true);
     let pw = a["password"].as_str().filter(|p| !p.is_empty());
     let parsed = match read(path, pw) {
         Ok(p) => p,
         Err(e) => return Output::err(e),
     };
-    let (all, pics) = (&parsed.pages, &parsed.images);
-    let scan = |p: usize| scanned(&all[p - 1], pics.get(p - 1).copied().unwrap_or(false));
+    // Salinan model vision pembantu menggantikan teks halaman yang tidak punya lapisan teks (`rerun_with`).
+    let mut pages = parsed.pages.clone();
+    let mut copied = std::collections::BTreeSet::new();
+    for (k, v) in a["_transcripts"].as_object().into_iter().flatten() {
+        if let (Ok(p), Some(t)) = (k.parse::<usize>(), v.as_str())
+            && (1..=pages.len()).contains(&p)
+        {
+            pages[p - 1] = t.to_string();
+            copied.insert(p);
+        }
+    }
+    let (all, pics) = (&pages, &parsed.images);
+    let scan = |p: usize| !copied.contains(&p) && scanned(&all[p - 1], pics.get(p - 1).copied().unwrap_or(false));
     let n = all.len();
     let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
     let info = &parsed.meta;
-    let look = |p: usize| if vision { format!("look at it with image=\"{p}\"") } else { "this model cannot see images; a vision model could read it (/model)".into() };
+    let look = |p: usize| if vision { format!("look at it with image=\"{p}\"") } else { "this model cannot see images; a vision model could read it (/model, or a vision helper with /vision)".into() };
     let body = |sel: &[usize]| -> String {
         sel.iter().map(|&p| {
             if scan(p) {
@@ -466,18 +507,29 @@ fn run_inner(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
     let img = spec_of("image");
     if !img.trim().is_empty() {
         if !vision {
-            return Output::err("this model cannot see images; read the text with pages/find/section, or switch to a vision model (/model)");
+            return Output::err("this model cannot see images; read the text with pages/find/section, or switch to a vision model (/model) or set a vision helper (/vision)");
         }
         let want = page_list(&img, n);
         if want.is_empty() {
             return Output::err(format!("halaman di luar jangkauan: {name} punya {n} halaman"));
         }
+        // Sudah disalin model pembantu: salinannya adalah isi halaman.
+        if eyes && want.iter().all(|p| copied.contains(p)) {
+            let list = want.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+            return Output { text: format!("{name}: page {list}, transcribed from the image by a vision model.\n\n{}", body(&want)),
+                            summary: format!("salinan halaman {list}"), ok: true };
+        }
         return match attach(path, pw, &want) {
             Ok(done) => {
                 let list = done.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
                 let more = if want.len() > done.len() { format!(" (at most {IMG_MAX} pages per call)") } else { String::new() };
+                let how = if eyes {
+                    format!("page {list} was transcribed from its image by a vision model (transcript below the text layer){more}. Numbers can be misread; check those that matter")
+                } else {
+                    format!("image of page {list} is attached{more}. Look at the image to answer; its text layer is below")
+                };
                 Output {
-                    text: format!("{name}: image of page {list} is attached{more}. Look at the image to answer; its text layer is below.\n\n{}", body(&done)),
+                    text: format!("{name}: {how}.\n\n{}", body(&done)),
                     summary: format!("gambar halaman {list}"),
                     ok: true,
                 }
@@ -485,11 +537,13 @@ fn run_inner(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
             Err(e) => Output::err(format!("render halaman gagal: {e}")),
         };
     }
-    if a["references"].as_bool() == Some(true) {
-        let text = body(&(1..=n).collect::<Vec<_>>());
-        let Some(refs) = references(&text) else {
-            return Output { text: format!("{name}: {n} pages; no References section found. Use find to search."), summary: "tanpa daftar pustaka".into(), ok: true };
-        };
+    let mut no_refs = String::new();
+    let refs_text = if a["references"].as_bool() == Some(true) { body(&(1..=n).collect::<Vec<_>>()) } else { String::new() };
+    match references(&refs_text) {
+        // Tanpa daftar pustaka (PDF scan, model kecil yang asal mengisi references=true): lanjut ke jalur biasa dengan catatan.
+        None if a["references"].as_bool() == Some(true) => no_refs = "[no References section found; the document text follows]\n".into(),
+        None => {}
+        Some(refs) => {
         let dois = crate::sumber::dois(refs);
         let mut t = format!("{name}: reference list ({} DOIs found)\n\n{}", dois.len(), crate::web::cut(refs, max * 3 / 4).0);
         if !dois.is_empty() {
@@ -497,6 +551,7 @@ fn run_inner(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
                            with openalex by title and added by OpenAlex id.", dois.join(", "));
         }
         return Output { summary: format!("daftar pustaka, {} DOI", dois.len()), text: t, ok: true };
+        }
     }
     let spec = spec_of("pages");
     let sel: Vec<usize> = if spec.trim().is_empty() { (1..=n).collect() } else { page_list(&spec, n) };
@@ -510,6 +565,11 @@ fn run_inner(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
     if !blank.is_empty() && blank.len() == sel.len() {
         note = if vision {
             match attach(path, pw, &blank) {
+                Ok(done) if eyes => format!(
+                    "[llmy: these pages have no text layer (scanned PDF). Page {} was transcribed from its image by a vision model (transcript at \
+                     the end); numbers can be misread. For other pages call pdf with image=\"N\".]\n\n",
+                    done.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
+                ),
                 Ok(done) => format!(
                     "[llmy: these pages have no text layer (scanned PDF). Images of page {} are attached; read them from the images. \
                      For other pages call pdf with image=\"N\".]\n\n",
@@ -518,8 +578,8 @@ fn run_inner(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
                 Err(e) => format!("[llmy: scanned PDF; rendering failed: {e}]\n\n"),
             }
         } else {
-            "[llmy: this PDF has no text layer (scanned). Its text cannot be read with this model; tell the user, and suggest a vision \
-             model (/model). Do not guess the content.]\n\n".into()
+            "[llmy: this PDF has no text layer (scanned). Its text cannot be read with this model; tell the user, and suggest a vision model (/model) or a vision helper (/vision). \
+             Do not guess the content.]\n\n".into()
         };
     }
     let outline: Vec<String> = headings(&text.lines().collect::<Vec<_>>()).into_iter().map(|(_, _, h)| h).take(40).collect();
@@ -539,7 +599,7 @@ fn run_inner(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
     let mut o = crate::web::focus(&text, a, summary, max);
     if o.ok {
         let sections = if outline.is_empty() { String::new() } else { format!("Sections (read one with section): {}\n", outline.join(" | ")) };
-        o.text = format!("{name}: {n} pages\n{}{sections}\n{note}{}\n\n{TABLE_NOTE}", info.header(), o.text);
+        o.text = format!("{name}: {n} pages\n{}{sections}\n{no_refs}{note}{}\n\n{TABLE_NOTE}", info.header(), o.text);
     }
     o
 }
@@ -560,6 +620,25 @@ pub fn cli(args: &[String]) -> i32 {
             None => "PDFium belum dipasang. Pasang: llmy pdf install (atau /pdf di chat).".into(),
         }),
         "remove" => remove().map(|_| "PDFium milik llmy dihapus.".into()),
+        // Salinan satu halaman oleh model vision (jalur yang sama dengan model pembantu `--vision`): untuk mencoba model, dan W07.
+        "salin" => match (args.get(1), args.get(2).and_then(|p| p.parse::<usize>().ok())) {
+            (Some(f), Some(page)) => {
+                let path = Path::new(f);
+                let spec = args.get(3).cloned().or_else(|| crate::vision::specs("lokal", None).into_iter().next());
+                match spec {
+                    None => Err("tidak ada model vision lokal; beri model: llmy pdf salin <file> <halaman> <profil/model>".into()),
+                    Some(spec) => attach(path, None, &[page]).and_then(|_| {
+                        let (what, img) = take_images().into_iter().next().ok_or("render gagal")?;
+                        let mut p = crate::provider::Provider::with_options(&spec, None, None, None, Default::default())?;
+                        let t0 = std::time::Instant::now();
+                        let (t, _) = crate::vision::transcribe(&mut p, &img, &what, &cancel)?;
+                        eprintln!("{} · {:.1} dtk", p.label(), t0.elapsed().as_secs_f32());
+                        Ok(t)
+                    }),
+                }
+            }
+            _ => Err("pakai: llmy pdf salin <file.pdf> <halaman> [profil/model]".into()),
+        },
         "info" => match args.get(1) {
             Some(f) => read(Path::new(f), None).map(|d| {
                 let (all, pics, m) = (&d.pages, &d.images, &d.meta);
@@ -580,7 +659,7 @@ pub fn cli(args: &[String]) -> i32 {
             }),
             None => Err("pakai: llmy pdf teks <file.pdf> [bagian]".into()),
         },
-        _ => Err("pakai: llmy pdf [install|status|remove|info <file.pdf>|teks <file.pdf> [bagian]]".into()),
+        _ => Err("pakai: llmy pdf [install|status|remove|info <file.pdf>|teks <file.pdf> [bagian]|salin <file.pdf> <halaman> [model]]".into()),
     };
     match r {
         Ok(m) => {

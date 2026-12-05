@@ -28,7 +28,7 @@ const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'
 /// berjalan tidak ikut menyetujui.
 const ASK_GUARD: Duration = Duration::from_millis(500);
 
-const COMMANDS: [(&str, &str); 19] = [
+const COMMANDS: [(&str, &str); 20] = [
     ("/help", "bantuan"),
     ("/model", "pilih model dari menu, atau /model <nama>"),
     ("/api", "atur atau pilih API provider"),
@@ -40,6 +40,7 @@ const COMMANDS: [(&str, &str); 19] = [
     ("/auto", "mode auto: setujui semua tanpa tanya (juga Shift+Tab)"),
     ("/mode", "alur kerja: loop (satu model) atau bdi (perencana + pekerja)"),
     ("/review", "peninjau: model lain memeriksa jawaban; /review auto, /review <model,...>, /review off"),
+    ("/vision", "model vision pembantu untuk model teks: lokal, auto, <model,...>, off"),
     ("/undo", "kembalikan file yang diubah giliran terakhir"),
     ("/compact", "ringkas percakapan untuk menghemat context"),
     ("/remember", "simpan fakta: /remember <fakta> atau /remember all <fakta>"),
@@ -1119,6 +1120,10 @@ impl Ui {
             "/review" => {
                 let a = arg.trim();
                 self.start(Cmd::Review((!a.is_empty()).then(|| a.to_string())));
+            }
+            "/vision" => {
+                let a = arg.trim();
+                self.start(Cmd::Vision((!a.is_empty()).then(|| a.to_string())));
             }
             "/mode" => {
                 let a = arg.trim();

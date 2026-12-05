@@ -53,11 +53,21 @@ fn convert(msgs: &[Value], echo: bool) -> Vec<Value> {
                 if let Some(id) = wait.pop_front() {
                     out.push(json!({"role":"tool","tool_call_id":id,"content":m["content"]}));
                     for b in m["images"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                        pics.push(json!({"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{b}")}}));
+                        pics.push(json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{b}", crate::provider::image_mime(b))}}));
                     }
                 }
             }
-            _ => out.push(json!({"role":m["role"],"content":m["content"]})),
+            _ => match m["images"].as_array().filter(|v| !v.is_empty()) {
+                // Gambar di pesan pengguna (model vision pembantu): bagian teks + image_url.
+                Some(imgs) => {
+                    let mut c = vec![json!({"type":"text","text":m["content"]})];
+                    c.extend(imgs.iter().filter_map(Value::as_str).map(|b| {
+                        json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{b}", crate::provider::image_mime(b))}})
+                    }));
+                    out.push(json!({"role":m["role"],"content":c}));
+                }
+                None => out.push(json!({"role":m["role"],"content":m["content"]})),
+            },
         }
     }
     flush(&mut out, &mut pics);
@@ -75,6 +85,9 @@ pub fn chat(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode, cancel: &Ca
     }
     if let Some(t) = p.temperature {
         body["temperature"] = json!(t);
+    }
+    if let Some(n) = p.out_cap.filter(|_| !with_tools) {
+        body["max_tokens"] = json!(n);
     }
     if let Some(e) = &p.effort {
         body["reasoning_effort"] = json!(e);
@@ -111,7 +124,9 @@ pub fn chat(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode, cancel: &Ca
                 on(Delta::Think);
             }
         }
-        if let Some(s) = m["content"].as_str().filter(|s| !s.is_empty()) {
+        // Cloudflare Workers AI mengirim token angka sebagai angka JSON (`"content":735`), bukan string (2026-12-05).
+        let num = m["content"].is_number().then(|| m["content"].to_string());
+        if let Some(s) = m["content"].as_str().or(num.as_deref()).filter(|s| !s.is_empty()) {
             out.content.push_str(s);
             on(Delta::Text(s));
         }
@@ -152,6 +167,13 @@ pub fn chat(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode, cancel: &Ca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gambar_di_pesan_user_dengan_jenisnya() {
+        let o = convert(&[json!({"role":"user","content":"salin","images":["iVBORw0KGgo"]})], false);
+        assert_eq!(o[0]["content"][0]["text"], "salin");
+        assert_eq!(o[0]["content"][1]["image_url"]["url"], "data:image/png;base64,iVBORw0KGgo");
+    }
 
     #[test]
     fn gambar_hasil_tool_jadi_pesan_user_sesudah_blok_tool() {

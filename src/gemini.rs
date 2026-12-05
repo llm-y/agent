@@ -17,6 +17,10 @@ pub fn strip_thinking(msgs: &mut [Value]) {
     }
 }
 
+fn inline(d: &str) -> Value {
+    json!({"inlineData": {"mimeType": crate::provider::image_mime(d), "data": d}})
+}
+
 /// Riwayat netral -> (systemInstruction text, contents).
 fn convert(msgs: &[Value]) -> (String, Vec<Value>) {
     let mut system = String::new();
@@ -67,11 +71,15 @@ fn convert(msgs: &[Value]) -> (String, Vec<Value>) {
                 } else {
                     json!({"result": text})
                 };
-                pics.extend(m["images"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|d| json!({"inlineData": {"mimeType": "image/jpeg", "data": d}})));
+                pics.extend(m["images"].as_array().into_iter().flatten().filter_map(Value::as_str).map(inline));
                 ("user", vec![json!({"functionResponse": {"name": name, "response": resp}})])
             }
             _ if text.trim().is_empty() => continue,
-            _ => ("user", vec![json!({"text": text})]),
+            _ => {
+                let mut v = vec![json!({"text": text})];
+                v.extend(m["images"].as_array().into_iter().flatten().filter_map(Value::as_str).map(inline));
+                ("user", v)
+            }
         };
         if parts.is_empty() {
             continue;
@@ -255,6 +263,12 @@ pub fn models(p: &Provider, cancel: &Cancel) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gambar_di_pesan_user() {
+        let (_, c) = convert(&[json!({"role":"user","content":"salin","images":["UklGRiQ"]})]);
+        assert_eq!(c[0]["parts"][1]["inlineData"]["mimeType"], "image/webp");
+    }
 
     #[test]
     fn gambar_sesudah_semua_function_response() {

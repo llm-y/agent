@@ -38,7 +38,7 @@ fn once(
         body["tools"] = tools.clone();
     }
     if mode == Mode::Summary {
-        body["options"]["num_predict"] = json!(1200);
+        body["options"]["num_predict"] = json!(p.out_cap.unwrap_or(1200));
     }
     if let Some(t) = p.temperature {
         body["options"]["temperature"] = json!(t);

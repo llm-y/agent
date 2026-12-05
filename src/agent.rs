@@ -82,6 +82,7 @@ pub enum Cmd {
     Searxng,
     /// `/review [auto|model,...|off]`: None = tampilkan.
     Review(Option<String>),
+    Vision(Option<String>),
     /// `/exit`: perbarui memori proyek dari sesi ini (`memory::apply_exit`), lalu UI keluar.
     Exit,
     /// `/tectonic`: pasang Tectonic (mesin LaTeX) sekarang.
@@ -141,6 +142,12 @@ pub struct Agent {
     worked: u32,
     pub reviewers: Vec<Provider>,
     pub review_spec: String,
+    /// Model vision pembantu (`vision.rs`), dicoba berurutan; dipakai bila model utama tidak bisa melihat gambar.
+    pub eyes: Vec<Provider>,
+    pub eyes_spec: String,
+    eyes_warned: bool,
+    /// `eyes` sudah dicari dari `eyes_spec`.
+    eyes_ready: bool,
     /// Isi asli file yang diubah di giliran ini, dan giliran-giliran sebelumnya untuk `/undo`.
     turn_log: BTreeMap<PathBuf, Option<String>>,
     /// File yang isi lamanya tidak tersimpan (besar/biner) tetapi ada di snapshot git awal giliran (`turn_snap`).
@@ -320,7 +327,7 @@ impl Agent {
             used: 0, counted: 0, ratio: 3.0, session: None,
             checks: vec![], verify_ok: false, vmem: verify::Memory::default(),
             flow: Flow::Loop, planner: None, fallback: vec![], snap: None, sub: false,
-            subagent: None, worked: 0, reviewers: vec![], review_spec: String::new(), turn_log: BTreeMap::new(), turn_git: Default::default(), turn_snap: None, lost_told: Default::default(), undo: vec![], note: None, tree: None, gates: vec![], gate_ok: None,
+            subagent: None, worked: 0, reviewers: vec![], review_spec: String::new(), eyes: vec![], eyes_spec: String::new(), eyes_warned: false, eyes_ready: false, turn_log: BTreeMap::new(), turn_git: Default::default(), turn_snap: None, lost_told: Default::default(), undo: vec![], note: None, tree: None, gates: vec![], gate_ok: None,
             touched: Default::default(), stat: Default::default(), readonly: false,
             gate_mode: match crate::provider::env("LLMY_GATE").as_deref() {
                 Some("off") => GateMode::Off,
@@ -496,6 +503,7 @@ impl Agent {
                 Cmd::Lapor(note) => self.report(note, true),
                 Cmd::Searxng => self.install_searxng(),
                 Cmd::Review(r) => self.set_review(r),
+                Cmd::Vision(r) => self.set_vision(r),
                 Cmd::Exit => self.exit_memory(),
                 Cmd::Tectonic => self.install_tectonic(),
                 Cmd::Pdfium => match crate::pdf::lib() {
@@ -591,6 +599,123 @@ impl Agent {
         };
         self.send(Ev::Info(msg));
         self.warn_remote_reviewers();
+    }
+
+    /// Gambar dari tool: ditempel untuk model yang bisa melihat, atau disalin model vision pembantu menjadi teks hasil tool.
+    fn see(&mut self, mut out: Output) -> (Output, Vec<String>) {
+        let taken = crate::pdf::take_images();
+        if taken.is_empty() {
+            return (out, vec![]);
+        }
+        if self.provider.vision() {
+            return (out, taken.into_iter().map(|t| t.1).collect());
+        }
+        let mut pages = vec![];
+        for (what, img) in taken {
+            let t = self.transcribe(&what, &img);
+            if self.turn_seen.len() < 400_000 {
+                self.turn_seen.push('\n');
+                self.turn_seen.push_str(&t);
+            }
+            match crate::pdf::page_of(&what) {
+                Some(p) => pages.push((p, t)),
+                None => out.text += &format!("\n\n{t}"),
+            }
+        }
+        // Halaman PDF: salinan menjadi isi halamannya (cari/bagian/pustaka bekerja di atasnya, tanpa pesan yang bertentangan).
+        if !pages.is_empty() {
+            match crate::pdf::rerun_with(&pages, &self.cancel) {
+                Some(o) if o.ok => out = o,
+                _ => out.text += &pages.iter().map(|(_, t)| format!("\n\n{t}")).collect::<String>(),
+            }
+        }
+        (out, vec![])
+    }
+
+    /// Cari model vision pembantu dari pilihan pengguna, sekali per proses.
+    fn ensure_eyes(&mut self) {
+        if std::mem::replace(&mut self.eyes_ready, true) {
+            return;
+        }
+        for sp in crate::vision::specs(&self.eyes_spec, Some(&self.provider)) {
+            match self.provider.switch(&sp) {
+                Ok(p) => self.eyes.push(p),
+                Err(e) => self.send(Ev::Info(format!("Model vision {sp} dilewati: {e}"))),
+            }
+        }
+    }
+
+    /// Salinan satu gambar oleh model pembantu (cache di folder state; yang gagal/429 -> model berikutnya).
+    fn transcribe(&mut self, what: &str, img: &str) -> String {
+        let mut errs = vec![];
+        for i in 0..self.eyes.len() {
+            let label = self.eyes[i].label();
+            let head = format!("### {what}, transcribed from the image by {label} (numbers and small text can be misread)");
+            let file = crate::vision::cache_file(img, &label);
+            if let Some(t) = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
+                return format!("{head}\n{t}");
+            }
+            if !self.eyes_warned && let Some(host) = self.eyes[i].remote() {
+                self.eyes_warned = true;
+                self.send(Ev::Info(format!("Model vision {label}: gambar dikirim ke {host} untuk disalin.")));
+            }
+            self.send(Ev::Tool { title: format!("salin {what} ({label})"), detail: vec![] });
+            let mut p = self.eyes[i].clone();
+            match crate::vision::transcribe(&mut p, img, what, &self.cancel) {
+                Ok((t, tok)) => {
+                    self.stat.calls += 1;
+                    self.stat.tokens_total += tok;
+                    self.send(Ev::ToolDone { ok: true, summary: format!("{} karakter", t.chars().count()) });
+                    if let Some(f) = &file {
+                        let _ = std::fs::create_dir_all(f.parent().unwrap_or(f));
+                        let _ = std::fs::write(f, &t);
+                    }
+                    return format!("{head}\n{t}");
+                }
+                Err(e) => {
+                    self.send(Ev::ToolDone { ok: false, summary: e.chars().take(120).collect() });
+                    errs.push(format!("{label}: {}", e.chars().take(120).collect::<String>()));
+                    if self.cancel.is_set() {
+                        break;
+                    }
+                }
+            }
+        }
+        format!("### {what}: not transcribed (vision helpers failed: {}). Do not guess its content; tell the user.", errs.join("; "))
+    }
+
+    fn set_vision(&mut self, r: Option<String>) {
+        let Some(spec) = r.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            self.ensure_eyes();
+            let own = if self.provider.vision() { " Model utama bisa melihat gambar sendiri, jadi pembantu tidak dipakai." } else { "" };
+            let now = if self.eyes.is_empty() {
+                "Model vision pembantu mati. /vision lokal (Ollama di komputer ini), /vision auto (juga API gratis berkunci), /vision <profil/model,...>.".to_string()
+            } else {
+                format!("Model vision pembantu ({}): {}.{own}", self.eyes_spec, self.eyes.iter().map(|p| p.label()).collect::<Vec<_>>().join(", "))
+            };
+            return self.send(Ev::Info(now));
+        };
+        let mut ok = vec![];
+        for sp in crate::vision::specs(&spec, Some(&self.provider)) {
+            match self.provider.switch(&sp) {
+                Ok(p) => ok.push(p),
+                Err(e) => self.send(Ev::Info(format!("Model vision {sp} dilewati: {e}"))),
+            }
+        }
+        if spec != "off" && ok.is_empty() {
+            return self.send(Ev::Error("Model vision pembantu tidak diubah: tidak ada model vision yang bisa dipakai (Ollama lokal tanpa model vision, atau tidak ada kunci).".into()));
+        }
+        (self.eyes, self.eyes_spec, self.eyes_warned, self.eyes_ready) = (ok, spec.clone(), false, true);
+        let saved = api::Config::load_strict().and_then(|mut c| {
+            c.vision = Some(spec.clone());
+            c.save()
+        });
+        let l = self.eyes.iter().map(|p| p.label()).collect::<Vec<_>>().join(", ");
+        self.send(Ev::Info(match saved {
+            Err(e) => format!("Model vision pembantu diubah untuk sesi ini; gagal disimpan: {e}"),
+            Ok(_) if self.eyes.is_empty() => "Model vision pembantu dimatikan.".into(),
+            Ok(_) => format!("Model vision pembantu: {l}. Disimpan."),
+        }));
     }
 
     fn warn_remote_reviewers(&self) {
@@ -1117,8 +1242,9 @@ impl Agent {
                 trail.push(crate::sys::fnv(format!("{}{}{}", c["function"]["name"], c["function"]["arguments"], out.text).as_bytes()));
                 self.stat.steps += 1;
                 self.stat.tool_fail += u32::from(!out.ok);
+                let (out, im) = self.see(out);
                 outs.push(out);
-                imgs.push(crate::pdf::take_images());
+                imgs.push(im);
             }
             // Siklus A,B,A,B dengan hasil yang sama lolos dari penolakan panggilan identik berturut-turut.
             let mut looped = false;
@@ -1533,11 +1659,16 @@ impl Agent {
         if matches!(p.action, Action::Pdf { .. }) && crate::pdf::lib().is_none() && !crate::pdf::STATIC {
             self.offer(crate::setup::Need::Pdfium, "membaca PDF butuh PDFium (±8 MB)");
         }
-        // Gambar halaman hanya untuk model yang bisa melihat gambar.
-        if let Action::Pdf { args, .. } = &mut p.action
+        // Gambar untuk model yang bisa melihat, atau untuk model vision pembantu yang menyalinnya bagi model teks.
+        if let Action::Pdf { args, .. } | Action::Look { args, .. } = &mut p.action
             && args.is_object()
         {
-            args["_vision"] = json!(self.provider.vision());
+            let own = self.provider.vision();
+            if !own {
+                self.ensure_eyes();
+            }
+            args["_vision"] = json!(own || !self.eyes.is_empty());
+            args["_eyes"] = json!(!own && !self.eyes.is_empty());
         }
         if let Some(e) = self.bib_block(&p) {
             self.send(Ev::Tool { title: p.title.clone(), detail: vec![] });
@@ -3119,7 +3250,7 @@ fn shrink_inner(msgs: &mut Vec<Value>, limit: usize) -> (usize, usize) {
 
 fn detail(p: &Prepared) -> Detail {
     match &p.action {
-        Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Job { .. } | Action::Pdf { .. } => vec![],
+        Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Job { .. } | Action::Pdf { .. } | Action::Look { .. } => vec![],
         Action::Task { task, .. } => task.lines().map(|l| (' ', 0, l.to_string())).collect(),
         Action::Web { lines, .. } | Action::Telegram { lines, .. } => lines.iter().map(|l| (' ', 0, l.clone())).collect(),
         // Perintah selalu tampil utuh: pengguna menyetujui apa yang ia lihat.

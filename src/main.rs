@@ -38,6 +38,7 @@ mod tools;
 mod track;
 mod ui;
 mod verify;
+mod vision;
 mod web;
 
 use agent::{Agent, Cmd, Ev};
@@ -63,7 +64,7 @@ Pakai:
   llmy [opsi] -p <prompt>  sekali jalan (stdin ikut dibaca bila dipipa)
   llmy api [perintah]      atur API beberapa provider (set, list, use, remove)
   llmy stats               ringkasan metrik lokal per giliran (LLMY_METRICS=off mematikan)
-  llmy pdf [install|status|remove|info <file>|teks <file> [bagian]]  pembaca PDF llmy (PDFium, ±8 MB, tanpa admin; tool pdf untuk model:
+  llmy pdf [install|status|remove|info <file>|teks <file> [bagian]|salin <file> <halaman> [model]]  pembaca PDF llmy (PDFium, ±8 MB, tanpa admin; tool pdf untuk model:
                            urutan dua kolom, halaman, bagian menurut judul, find, daftar pustaka + DOI). Di dalam llmy: /pdf
   llmy tectonic [install|status|remove]  mesin LaTeX llmy (Tectonic, binary resmi, tanpa admin). LaTeX diperiksa dengan
                            Tectonic; LLMY_LATEX=pdflatex memakai TeX sistem. Di dalam llmy: /tectonic
@@ -114,6 +115,10 @@ Opsi:
       --review <model> peninjau: model lain memeriksa jawaban akhir dan diff, masalahnya dikembalikan ke model utama
                        sekali (LLMY_REVIEW_MAX). Beberapa dipisah koma, dicoba berurutan; auto = provider gratis yang
                        kuncinya ada. Env LLMY_REVIEW, simpan: llmy api review <...|off>, di dalam llmy: /review.
+      --vision <model> model vision pembantu untuk model utama yang tidak bisa melihat gambar: halaman PDF scan,
+                       pdf image=N, dan file gambar disalin model ini lalu diberikan sebagai teks. Bawaan lokal (model
+                       vision di Ollama komputer ini); auto juga memakai API gratis berkunci yang teruji; off; atau
+                       profil/model,... Env LLMY_VISION_MODEL, di dalam llmy: /vision.
                        Bawaan: model utama
       --auto           mode auto: setujui semua tanpa tanya (sama dengan --allow all), kecuali
                        path di luar folder kerja, di .git, atau file rahasia. Interaktif:
@@ -160,6 +165,7 @@ struct Opts {
     fallback: Vec<String>,
     sub: Option<String>,
     review: Option<String>,
+    vision: Option<String>,
 }
 
 fn default_model() -> String {
@@ -182,6 +188,7 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
         perm: Perm::default(), prompt: None, resume: None, save: true, list: false, verify: None,
         flow: agent::Flow::Loop, plan: env("LLMY_PLAN").or(cfg.plan), fallback: cfg.fallback, sub: env("LLMY_SUB"),
         review: env("LLMY_REVIEW").or(cfg.review),
+        vision: env("LLMY_VISION_MODEL").or(cfg.vision),
     };
     let mut flow = env("LLMY_MODE").or(cfg.mode).unwrap_or("loop".into());
     if let Some(f) = env("LLMY_FALLBACK") {
@@ -227,6 +234,7 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
             "--plan" => o.plan = Some(val()?),
             "--sub" => o.sub = Some(val()?),
             "--review" => o.review = Some(val()?),
+            "--vision" => o.vision = Some(val()?),
             "--fallback" => o.fallback = api::split_list(&val()?),
             "--auto" => o.perm.all.store(true, std::sync::atomic::Ordering::Relaxed),
             "--allow" => {
@@ -357,6 +365,8 @@ fn main() {
     }
     (agent.flow, agent.planner, agent.fallback, agent.subagent) = (o.flow, planner, o.fallback, subagent);
     (agent.reviewers, agent.review_spec) = (reviewers, review_spec);
+    // Model vision pembantu: dicari saat pertama dibutuhkan (model utama tidak bisa melihat dan tool butuh gambar).
+    agent.eyes_spec = o.vision.clone().unwrap_or_else(|| "lokal".into());
     let (ctx, crx) = channel();
     std::thread::spawn(move || agent.serve(crx));
     match o.prompt {
