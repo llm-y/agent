@@ -1487,7 +1487,7 @@ impl Agent {
             return (Output::err(e), Step::Continue);
         }
         // PDF butuh PDFium (±8 MB): ditawarkan saat pertama dibutuhkan.
-        if matches!(p.action, Action::Pdf { .. }) && crate::pdf::lib().is_none() {
+        if matches!(p.action, Action::Pdf { .. }) && crate::pdf::lib().is_none() && !crate::pdf::STATIC {
             self.offer(crate::setup::Need::Pdfium, "membaca PDF butuh PDFium (±8 MB)");
         }
         if let Some(e) = self.bib_block(&p) {

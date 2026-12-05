@@ -39,6 +39,12 @@ fn lib_dir() -> Option<PathBuf> {
     dir().map(|d| d.join(if cfg!(windows) { "bin" } else { "lib" }))
 }
 
+/// Binary musl statis (rilis Linux untuk Alpine) tidak bisa memuat pustaka dinamis: PDFium tidak bisa dipakai
+/// (laporan pengguna 2026-12-05: "Dynamic loading not supported"). Rilis Linux glibc bisa.
+pub const STATIC: bool = cfg!(all(target_os = "linux", target_env = "musl"));
+pub const STATIC_MSG: &str = "llmy ini binary musl statis, yang tidak bisa memuat PDFium. Di Linux biasa (glibc) pasang ulang llmy: \
+curl -fsSL https://ll.my.id/install.sh | sh (installer memilih versi glibc). Di Alpine/musl, PDF belum didukung.";
+
 /// Pustaka PDFium yang bisa dipakai, bila ada.
 pub fn lib() -> Option<PathBuf> {
     let d = lib_dir()?;
@@ -46,6 +52,9 @@ pub fn lib() -> Option<PathBuf> {
 }
 
 pub fn install(cancel: &Cancel) -> Result<PathBuf, String> {
+    if STATIC {
+        return Err(STATIC_MSG.into());
+    }
     let a = asset().ok_or_else(|| format!("PDFium belum punya binary untuk {} {}", std::env::consts::OS, std::env::consts::ARCH))?;
     let d = dir().ok_or("folder state tidak ditemukan")?;
     std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
@@ -81,6 +90,9 @@ static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
 fn pdfium() -> Result<&'static Pdfium, String> {
     if let Some(p) = PDFIUM.get() {
         return Ok(p);
+    }
+    if STATIC {
+        return Err(STATIC_MSG.into());
     }
     let l = lib().ok_or("PDFium belum dipasang (llmy pdf install)")?;
     let b = Pdfium::bind_to_library(&l).map_err(|e| format!("PDFium {}: {e}", l.display()))?;
@@ -272,9 +284,12 @@ pub fn cli(args: &[String]) -> i32 {
     let cancel = Cancel::default();
     let r = match args.first().map(String::as_str).unwrap_or("status") {
         "install" => {
-            eprintln!("Mengunduh PDFium ({TAG}, {})…", asset().unwrap_or("?"));
+            if !STATIC {
+                eprintln!("Mengunduh PDFium ({TAG}, {})…", asset().unwrap_or("?"));
+            }
             install(&cancel).map(|p| format!("PDFium terpasang: {}", p.display()))
         }
+        "status" if STATIC => Err(STATIC_MSG.into()),
         "status" => Ok(match lib() {
             Some(p) => format!("PDFium: {}", p.display()),
             None => "PDFium belum dipasang. Pasang: llmy pdf install (atau /pdf di chat).".into(),
