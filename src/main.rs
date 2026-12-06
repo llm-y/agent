@@ -10,6 +10,7 @@ mod dasar;
 mod detect;
 mod editor;
 mod gemini;
+mod gambar;
 mod git;
 mod gitx;
 mod grep;
@@ -64,6 +65,7 @@ Pakai:
   llmy [opsi] -p <prompt>  sekali jalan (stdin ikut dibaca bila dipipa)
   llmy api [perintah]      atur API beberapa provider (set, list, use, remove)
   llmy stats               ringkasan metrik lokal per giliran (LLMY_METRICS=off mematikan)
+  llmy lihat <gambar> [model] [pertanyaan]  salinan gambar oleh model vision (png, jpg, webp, gif, tiff, bmp, heic)
   llmy pdf [install|status|remove|info <file>|teks <file> [bagian]|salin <file> <halaman> [model]]  pembaca PDF llmy (PDFium, ±8 MB, tanpa admin; tool pdf untuk model:
                            urutan dua kolom, halaman, bagian menurut judul, find, daftar pustaka + DOI). Di dalam llmy: /pdf
   llmy tectonic [install|status|remove]  mesin LaTeX llmy (Tectonic, binary resmi, tanpa admin). LaTeX diperiksa dengan
@@ -272,7 +274,7 @@ fn main() {
     sys::close_inherited();
     let raw_args: Vec<String> = std::env::args().collect();
     let sub = |i: usize| raw_args.get(i).map(String::as_str);
-    if matches!(sub(1), Some("pdf" | "bib" | "stats" | "lapor" | "tectonic" | "--help" | "-h" | "--version" | "-V" | "--sessions")) {
+    if matches!(sub(1), Some("pdf" | "lihat" | "bib" | "stats" | "lapor" | "tectonic" | "--help" | "-h" | "--version" | "-V" | "--sessions")) {
         sys::quiet_sigpipe();
     }
     if sub(1) == Some("setup") || (sub(1) == Some("api") && sub(2) == Some("setup")) {
@@ -283,6 +285,9 @@ fn main() {
     }
     if sub(1) == Some("lapor") {
         std::process::exit(lapor::cli(&raw_args[2..]));
+    }
+    if sub(1) == Some("lihat") {
+        std::process::exit(vision::cli(&raw_args[2..]));
     }
     if sub(1) == Some("pdf") {
         std::process::exit(pdf::cli(&raw_args[2..]));
@@ -366,7 +371,7 @@ fn main() {
     (agent.flow, agent.planner, agent.fallback, agent.subagent) = (o.flow, planner, o.fallback, subagent);
     (agent.reviewers, agent.review_spec) = (reviewers, review_spec);
     // Model vision pembantu: dicari saat pertama dibutuhkan (model utama tidak bisa melihat dan tool butuh gambar).
-    agent.eyes_spec = o.vision.clone().unwrap_or_else(|| "lokal".into());
+    agent.eyes_spec = o.vision.clone().unwrap_or_default();
     let (ctx, crx) = channel();
     std::thread::spawn(move || agent.serve(crx));
     match o.prompt {

@@ -28,6 +28,29 @@ fn cap(max: usize, ctx: u64) -> usize {
 const FILE_MAX: u64 = 10 << 20;
 
 /// Tool untuk sub-agent baca-saja.
+/// Tool inti untuk provider dengan batas token per menit kecil (Groq gratis 8.000: skema penuh +-15 KB dan system prompt sudah
+/// +-5.000 token): deskripsi dipendekkan ke kalimat pertama, deskripsi argumen ke 80 karakter.
+pub fn lean_schema(full: &Value) -> Value {
+    const CORE: [&str; 9] = ["read", "write", "edit", "bash", "ls", "grep", "pdf", "job", "remember"];
+    let short = |s: &str, n: usize| -> String {
+        let first = s.split(". ").next().unwrap_or(s);
+        first.chars().take(n).collect()
+    };
+    let mut v: Vec<Value> = full.as_array().into_iter().flatten().filter(|t| CORE.contains(&t["function"]["name"].as_str().unwrap_or(""))).cloned().collect();
+    for t in &mut v {
+        let d = short(t["function"]["description"].as_str().unwrap_or(""), 200);
+        t["function"]["description"] = json!(d);
+        if let Some(props) = t["function"]["parameters"]["properties"].as_object_mut() {
+            for p in props.values_mut() {
+                if let Some(d) = p["description"].as_str().map(|d| short(d, 80)) {
+                    p["description"] = json!(d);
+                }
+            }
+        }
+    }
+    json!(v)
+}
+
 pub fn readonly_schema() -> Value {
     Value::Array(schema().as_array().into_iter().flatten()
         .filter(|t| matches!(t["function"]["name"].as_str(), Some("read" | "ls" | "grep" | "head" | "tail"))).cloned().collect())
@@ -45,7 +68,7 @@ pub fn schema() -> Value {
     let i = |d: &str| json!({"type":"integer","description":d});
     let mut v = json!([
         f("read", "Read a text file (with line numbers) or list a directory. With symbol, opens the file at the definition of that function, type, or class (path may then be a directory or omitted).",
-          json!({"path": s("File or directory path, relative to the working directory"), "offset": i("First line, 1-based"), "limit": i("Number of lines"), "symbol": s("Name of a function, method, struct, class, or type; for LaTeX a section title, \\label key, or \\newcommand name; for BibTeX a citation key")}), &[]),
+          json!({"path": s("File or directory path, relative to the working directory"), "offset": i("First line, 1-based"), "limit": i("Number of lines"), "symbol": s("Name of a function, method, struct, class, or type; for LaTeX a section title, \\label key, or \\newcommand name; for BibTeX a citation key"), "question": s("For an image file (png, jpg, webp, gif, tiff, bmp, heic): what you need from the image")}), &[]),
         f("pdf", "Read a PDF file, e.g. a two-column scientific article (column order is kept). Gives the page count and the text; pages: e.g. \"1-2,5\"; find: words or a question, returns the most relevant passages; section: one whole section by heading (e.g. Methodology); part: part N of a long result; references: true lists the reference section and its DOIs; image: pages to look at as pictures (charts, complex tables, scanned pages; only for models that can see images, at most 3); password: for a protected PDF (ask the user). Table rows come one per line without column markers.",
           json!({"path": s("PDF file, relative to the working directory"), "pages": s("Pages, e.g. 1-3,7"), "find": s("What you need, e.g. a question or keywords"), "section": s("One whole section by its heading, e.g. Methodology or 4.2"), "part": i("Part N of a long result"), "references": {"type":"boolean"}, "image": s("Pages to look at as images, e.g. 3"), "password": s("Password of a protected PDF")}), &["path"]),
         f("ls", "List a directory: names, folders ending in /, and file sizes. depth 2-3 shows subfolders as a tree.",
@@ -269,7 +292,7 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
                     title: format!("lihat {}", show(cwd, &path)),
                     guarded: is_secret_path(cwd, &path),
                     memory: false,
-                    action: Action::Look { path, args: json!({}) },
+                    action: Action::Look { path, args: json!({"question": a["question"]}) },
                 });
             }
             Ok(Prepared {
@@ -842,9 +865,7 @@ pub fn diff(old: &str, new: &str) -> Vec<(char, usize, String)> {
     v
 }
 
-const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
-/// File gambar lebih besar tidak dikirim (base64 membengkak sepertiga; batas umum API gambar 5-20 MB).
-const IMAGE_MAX: u64 = 8 << 20;
+const IMAGE_EXT: [&str; 9] = crate::gambar::EXT;
 
 /// File gambar untuk model: ditempel (model bisa melihat) atau disalin model vision pembantu.
 fn look(path: &Path, a: &Value) -> Output {
@@ -852,19 +873,19 @@ fn look(path: &Path, a: &Value) -> Output {
     if a["_vision"].as_bool() != Some(true) {
         return Output::err("this model cannot see images; set a vision helper (/vision) or switch to a vision model (/model). Do not guess the content");
     }
-    match fs::metadata(path) {
-        Ok(m) if m.len() > IMAGE_MAX => return Output::err(format!("{name} terlalu besar ({} MB > 8 MB)", m.len() >> 20)),
-        Err(e) => return Output::err(e.to_string()),
-        _ => {}
-    }
-    let Ok(b) = fs::read(path) else { return Output::err(format!("{name} tidak bisa dibaca")) };
-    crate::pdf::push_image(format!("Image file {name}"), crate::pdf::b64_of(&b));
-    let text = if a["_eyes"].as_bool() == Some(true) {
-        format!("{name}: transcribed by a vision model (below); numbers and small text can be misread.")
-    } else {
-        format!("{name}: the image is attached; look at it to answer.")
+    let (b64, note) = match crate::gambar::from_file(path) {
+        Ok(x) => x,
+        Err(e) => return Output::err(format!("{name}: {e}")),
     };
-    Output { summary: format!("gambar {} KB", b.len() >> 10), text, ok: true }
+    let q = a["question"].as_str().filter(|q| !q.trim().is_empty()).map(|q| format!(". Question about it: {q}")).unwrap_or_default();
+    crate::pdf::push_image(format!("Image file {name}{q}"), b64);
+    let note = if note.is_empty() { String::new() } else { format!(" ({note})") };
+    let text = if a["_eyes"].as_bool() == Some(true) {
+        format!("{name}{note}: transcribed by a vision model (below); numbers and small text can be misread.")
+    } else {
+        format!("{name}{note}: the image is attached; look at it to answer.")
+    };
+    Output { summary: format!("gambar{note}"), text, ok: true }
 }
 
 /// File PDF di folder kerja (kedalaman 3, tanpa folder build dan tersembunyi), urut nama.
@@ -1303,6 +1324,17 @@ fn bash_jobs(cmd: &str, timeout: u64, cwd: &Path, max: usize, cancel: &Cancel, j
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore]
+    fn ukur_skema() {
+        let v = schema();
+        let mut rows: Vec<(usize, String)> = v.as_array().unwrap().iter().map(|t| (t.to_string().len(), t["function"]["name"].as_str().unwrap().to_string())).collect();
+        rows.sort();
+        println!("total {} byte, {} tool: {:?}", v.to_string().len(), rows.len(), rows);
+        let sys = crate::agent::system_prompt(Path::new("."), "", &[]);
+        println!("system prompt {} byte", sys.len());
+    }
 
     #[test]
     fn ls_pohon_ukuran_dan_folder_berat() {

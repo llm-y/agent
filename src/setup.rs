@@ -973,6 +973,10 @@ pub enum Need {
     Pdfium,
     /// Program `git` untuk perintah git dari `bash` (snapshot llmy sendiri tidak memerlukannya).
     Git,
+    /// Kunci provider gratis (`setup::FREE` menurut nama), disimpan di profilnya tanpa mengubah provider bawaan.
+    ProviderKey(&'static str),
+    /// Izin mengirim gambar ke model vision di internet (tidak ada model vision lokal; 2026-12-06, usul pengguna).
+    Vision,
 }
 
 /// Daftar yang tidak ditawarkan lagi ("Jangan tanya lagi"), di bagian `web` api.json.
@@ -987,6 +991,8 @@ impl Need {
             Need::Tectonic => "TECTONIC",
             Need::Pdfium => "PDFIUM",
             Need::Git => "GIT",
+            Need::Vision => "VISION",
+            Need::ProviderKey(p) => p,
         }
     }
 
@@ -998,6 +1004,8 @@ impl Need {
             Need::Tectonic => "LaTeX (Tectonic)".into(),
             Need::Pdfium => "Pembaca PDF (PDFium)".into(),
             Need::Git => "git".into(),
+            Need::Vision => "Membaca gambar".into(),
+            Need::ProviderKey(p) => find(p).map_or(p.to_string(), |f| format!("Kunci {}", f.label)),
         }
     }
 
@@ -1015,12 +1023,36 @@ pub fn need(keys: Keys, n: Need, why: &str) -> Result<(bool, Option<String>), St
 }
 
 fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<String>), String> {
+    if n == Need::Vision {
+        let it = |l: &str, n: &str| Item { label: format!("{l:<26}"), note: n.into() };
+        // Model utama tidak bisa melihat gambar dan tidak ada model vision lokal.
+        let items = [it("Ya, untuk sesi ini", "tidak ada model vision lokal; gambar dikirim selama llmy ini jalan"), it("Ya, selalu", "disimpan; tidak ditanya lagi (/vision off mematikan)"),
+                     it("Tidak, jangan tanya lagi", "gambar tidak dibaca; /vision auto mengubahnya")];
+        return match pick(scr, &format!("{}: {why}", n.label()), "↑↓ atau 1-3 pilih · Enter lanjut · Esc tidak", &items, false)? {
+            Some(0) => Ok((true, Some("Gambar dibaca model vision di internet untuk sesi ini.".into()))),
+            Some(1) => {
+                let mut cfg = Config::load_strict()?;
+                cfg.vision = Some("auto".into());
+                cfg.save()?;
+                Ok((true, Some("Model vision di internet dipakai bila tidak ada model lokal; disimpan (/vision off mematikan).".into())))
+            }
+            Some(2) => {
+                let mut cfg = Config::load_strict()?;
+                cfg.vision = Some("lokal".into());
+                cfg.save()?;
+                Ok((false, Some("Gambar tidak dikirim ke internet; disimpan (/vision auto mengubahnya).".into())))
+            }
+            _ => Ok((false, None)),
+        };
+    }
     let how = match n {
         Need::Key(v) => WEB.iter().find(|w| w.var == v).map_or(String::new(), |w| format!("buat kunci di {}", w.url)),
         Need::Telegram => "token dari @BotFather, lalu kode 6 angka".into(),
         Need::Searxng => "pasang otomatis (±300 MB, tanpa admin) atau isi alamat".into(),
         Need::Tectonic => "unduh Tectonic (±20 MB, tanpa admin); paket LaTeX diunduh saat dipakai".into(),
         Need::Pdfium => "unduh PDFium dari pdfium-binaries (±8 MB, tanpa admin)".into(),
+        Need::Vision => String::new(),
+        Need::ProviderKey(p) => find(p).map_or(String::new(), |f| format!("buat kunci di {}", f.key_url)),
         Need::Git => match crate::git::install_plan() {
             Some((c, root)) => format!("{}{c}", if root && !crate::sys::is_root() { "sudo " } else { "" }),
             None => "tidak ada manajer paket yang dikenal: https://git-scm.com".into(),
@@ -1034,6 +1066,29 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
             let r = match n {
                 Need::Key(v) => match WEB.iter().find(|w| w.var == v) {
                     Some(w) => enter_key(scr, w)?,
+                    None => None,
+                },
+                // Ditangani di awal fungsi.
+                Need::Vision => None,
+                Need::ProviderKey(p) => match find(p) {
+                    Some(f) => {
+                        let head = [(DIM, format!("{}: {}", f.label, f.key_url))];
+                        match input(scr, &head, &format!("{} (kosong = batal): ", f.env.first().unwrap_or(&"KEY")), true)? {
+                            Some(k) if !k.trim().is_empty() => {
+                                let mut cfg = Config::load_strict()?;
+                                let prof = cfg.providers.entry(p.to_string()).or_insert(crate::api::Profile {
+                                    protocol: f.kind,
+                                    url: None,
+                                    key: None,
+                                    model: f.models.first().map(|m| m.to_string()),
+                                });
+                                prof.key = Some(k.trim().to_string());
+                                cfg.save()?;
+                                Some((true, format!("✓ Kunci {} tersimpan (provider bawaan tidak berubah).", f.label)))
+                            }
+                            _ => None,
+                        }
+                    }
                     None => None,
                 },
                 Need::Telegram => telegram(scr, Use::Cli)?,

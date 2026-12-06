@@ -96,7 +96,10 @@ const OLLAMA_CTX: u64 = 32_768;
 /// ID akun di pesan galat provider (`account 'pJBMW6-...'`) tidak ikut ke layar dan laporan bug.
 pub fn redact_account(msg: &str) -> String {
     static R: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
-    R.get_or_init(|| regex_lite::Regex::new(r"(?i)(account\s*'?)[A-Za-z0-9_-]{12,}").unwrap()).replace_all(msg, "${1}…").into_owned()
+    static O: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    let m = R.get_or_init(|| regex_lite::Regex::new(r"(?i)(account\s*'?)[A-Za-z0-9_-]{12,}").unwrap()).replace_all(msg, "${1}…");
+    // ID organisasi Groq/OpenAI (`org_01kr...`, laporan @buglaporbot 2026-12-06).
+    O.get_or_init(|| regex_lite::Regex::new(r"\borg[_-][A-Za-z0-9]{8,}").unwrap()).replace_all(&m, "org_…").into_owned()
 }
 
 pub const RETRIES: u32 = 2;
@@ -738,6 +741,12 @@ mod tests {
         assert_eq!(split("qwen3.5:9b"), (Kind::Ollama, "qwen3.5:9b"));
         assert_eq!(split("hf.co/x/y"), (Kind::Ollama, "hf.co/x/y"));
         assert!(Provider::new("openai/", None, None).is_err());
+    }
+
+    #[test]
+    fn id_organisasi_disamarkan() {
+        let m = redact_account("Request too large in organization org_01kr8chvhtezzsvgvv43wzsejm service tier");
+        assert_eq!(m, "Request too large in organization org_… service tier");
     }
 
     #[test]

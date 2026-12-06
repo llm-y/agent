@@ -126,7 +126,9 @@ pub fn schema() -> Vec<Value> {
         tool("curl", "HTTP request to a URL. Returns the response body; HTML is converted to plain text unless raw is true. Follows redirects. A long page comes back in parts: give find to get the passages you need. Only for a URL you know (from the user or from search results); to find pages, search first instead of guessing URLs.",
              json!({"url": s("Full URL with http:// or https://"), "method": s("GET (default), POST, PUT, PATCH, DELETE"),
                     "headers": s("Optional request headers, one 'Name: value' per line"), "body": s("Optional request body"),
-                    "raw": {"type":"boolean","description":"Return HTML as is"}, "find": s("What you need from the page, e.g. a question or keywords. Returns only the most relevant passages instead of the whole page"), "part": i("Show part N of a long page (the result says how many parts)")}), &["url"]),
+                    "raw": {"type":"boolean","description":"Return HTML as is"}, "find": s("What you need from the page, e.g. a question or keywords. Returns only the most relevant passages instead of the whole page"), "part": i("Show part N of a long page (the result says how many parts)"),
+                    "image": {"type":"boolean","description":"The URL is an image to look at (detected from .png/.jpg/... too)"},
+                    "question": s("For an image: what you need from it")}), &["url"]),
         tool("github", "GitHub REST API (GET, JSON). Use this instead of fetching github.com pages. Examples of path: search/repositories?q=rust+cli, repos/OWNER/REPO, repos/OWNER/REPO/readme, repos/OWNER/REPO/contents/PATH, repos/OWNER/REPO/issues, repos/OWNER/REPO/pulls, repos/OWNER/REPO/releases, repos/OWNER/REPO/contributors, users/NAME.",
              json!({"path": s("API path after https://api.github.com/")}), &["path"]),
         tool("openalex", "Search scholarly works in OpenAlex: title, year, authors, venue, DOI, citations, abstract.",
@@ -622,6 +624,28 @@ fn fetch(method: &str, url: &str, headers: &[(&str, String)], body: &str, follow
     Err("terlalu banyak pengalihan".into())
 }
 
+/// Unduh biner (gambar) dengan GET tanpa header; pengalihan diikuti.
+fn fetch_bytes(url: &str, max: u64, cancel: &Cancel) -> Result<Vec<u8>, String> {
+    let mut url = url.to_string();
+    for _ in 0..6 {
+        let u = split_url(&url)?;
+        let mut buf = vec![];
+        let req = Req { base: &u.base, method: "GET", path: &u.path, headers: &[], body: "" };
+        match http::download(&req, cancel, &mut buf, max) {
+            Ok(_) => return Ok(buf),
+            Err(f) if (300..400).contains(&f.status) && f.location.is_some() => url = join(&u, f.location.as_deref().unwrap_or("")),
+            Err(f) => return Err(f.msg),
+        }
+    }
+    Err("terlalu banyak pengalihan".into())
+}
+
+/// URL yang menunjuk file gambar (menurut ekstensi path, tanpa query).
+fn image_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("").to_lowercase();
+    crate::gambar::EXT.iter().any(|e| path.ends_with(&format!(".{e}")))
+}
+
 /// Pengalihan diikuti (repo GitHub yang berganti nama dialihkan 301 ke `/repositories/<id>`; W02: 8 kali gagal
 /// berturut-turut lalu berhenti). `fetch` tidak membawa header ke host lain atau turun ke http.
 fn get_json(url: &str, headers: &[(&str, String)], cancel: &Cancel) -> Result<Value, String> {
@@ -1021,6 +1045,15 @@ pub fn run(tool: &str, a: &Value, max: usize, cancel: &Cancel) -> Output {
 
 fn curl(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
     let url = j(&a["url"]);
+    // Gambar (2026-12-06): diunduh biner dan diberikan sebagai gambar (model vision melihatnya, model teks mendapat salinan).
+    if (bool_of(a, "image") || image_url(&url)) && matches!(a["method"].as_str(), None | Some("GET")) {
+        let bytes = fetch_bytes(&url, crate::gambar::MAX_INPUT, cancel)?;
+        let (b64, note) = crate::gambar::prepare(&bytes)?;
+        let q = a["question"].as_str().filter(|q| !q.trim().is_empty()).map(|q| format!(". Question about it: {q}")).unwrap_or_default();
+        crate::pdf::push_image(format!("Image from {url}{q}"), b64);
+        let note = if note.is_empty() { String::new() } else { format!(", {note}") };
+        return Ok(Output { text: format!("{url}: image ({}{note}).", kb(bytes.len())), summary: format!("gambar {}{note}", kb(bytes.len())), ok: true });
+    }
     // GET sederhana disimpan: membuka bagian lain atau mencari hal lain tidak mengambil ulang halaman.
     let plain = matches!(a["method"].as_str(), None | Some("GET")) && a["headers"].as_object().is_none_or(|o| o.is_empty())
         && a["body"].as_str().unwrap_or("").is_empty() && !bool_of(a, "raw");

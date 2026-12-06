@@ -115,6 +115,8 @@ pub struct Agent {
     offered: std::collections::HashSet<crate::setup::Need>,
     /// Byte daftar tool, ikut terkirim di setiap permintaan.
     schema_bytes: usize,
+    /// Mode ringkas sesudah provider menolak permintaan karena batas token per menit (413).
+    lean: bool,
     /// Token nyata dari balasan terakhir, dan jumlah pesan yang sudah tercakup.
     pub(crate) used: u64,
     pub(crate) counted: usize,
@@ -323,7 +325,7 @@ pub(crate) fn system_prompt(cwd: &std::path::Path, rules: &str, checks: &[Check]
 impl Agent {
     pub fn new(provider: Provider, perm: Perm, interactive: bool, cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>) -> Self {
         let mut a = Agent {
-            provider, perm, interactive, cwd, cancel, tx, msgs: vec![], tools: tools::schema(), bib_ok: vec![], bib_seen: Default::default(), offered: Default::default(), schema_bytes: 0,
+            provider, perm, interactive, cwd, cancel, tx, msgs: vec![], tools: tools::schema(), bib_ok: vec![], bib_seen: Default::default(), offered: Default::default(), schema_bytes: 0, lean: false,
             used: 0, counted: 0, ratio: 3.0, session: None,
             checks: vec![], verify_ok: false, vmem: verify::Memory::default(),
             flow: Flow::Loop, planner: None, fallback: vec![], snap: None, sub: false,
@@ -610,6 +612,13 @@ impl Agent {
         if self.provider.vision() {
             return (out, taken.into_iter().map(|t| t.1).collect());
         }
+        // Gambar dari tool yang tidak tahu kemampuan model (curl atas URL gambar): tanpa model pembantu, katakan terus terang.
+        self.ensure_eyes();
+        if self.eyes.is_empty() {
+            out.text += "\n[llmy: this model cannot see images and no vision helper is set (/vision), so the image was not read. Do not guess its \
+                         content; tell the user.]";
+            return (out, vec![]);
+        }
         let mut pages = vec![];
         for (what, img) in taken {
             let t = self.transcribe(&what, &img);
@@ -637,7 +646,27 @@ impl Agent {
         if std::mem::replace(&mut self.eyes_ready, true) {
             return;
         }
-        for sp in crate::vision::specs(&self.eyes_spec, Some(&self.provider)) {
+        let mut specs = crate::vision::specs(&self.eyes_spec, Some(&self.provider));
+        // Bawaan (belum dipilih): tanpa model vision lokal, tanya dulu sebelum gambar dikirim ke internet; tanpa kunci, tawarkan kunci
+        // Gemini gratis. Hanya interaktif; `-p` butuh `--vision auto`.
+        if specs.is_empty() && self.eyes_spec.is_empty() && self.interactive && !self.sub {
+            let mut remote = crate::vision::remote_candidates();
+            if remote.is_empty() && self.offer(crate::setup::Need::ProviderKey("gemini"), "membaca gambar butuh model vision; Gemini gratis") {
+                remote = crate::vision::remote_candidates();
+            }
+            if let Some(first) = remote.first() {
+                // Judul menu tidak dibungkus (< 80 kolom): tujuan pengiriman harus terlihat.
+                let host = self.provider.switch(first).ok().and_then(|p| p.remote().map(String::from)).unwrap_or_default();
+                let host = host.split("://").last().unwrap_or("").split('/').next().unwrap_or("").to_string();
+                let model: String = first.rsplit('/').next().unwrap_or(first).chars().take(26).collect();
+                let why = format!("kirim ke {host} ({model})?");
+                if self.offer(crate::setup::Need::Vision, &why) {
+                    specs = remote;
+                    self.eyes_warned = true;
+                }
+            }
+        }
+        for sp in specs {
             match self.provider.switch(&sp) {
                 Ok(p) => self.eyes.push(p),
                 Err(e) => self.send(Ev::Info(format!("Model vision {sp} dilewati: {e}"))),
@@ -651,7 +680,7 @@ impl Agent {
         for i in 0..self.eyes.len() {
             let label = self.eyes[i].label();
             let head = format!("### {what}, transcribed from the image by {label} (numbers and small text can be misread)");
-            let file = crate::vision::cache_file(img, &label);
+            let file = crate::vision::cache_file(img, what, &label);
             if let Some(t) = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
                 return format!("{head}\n{t}");
             }
@@ -1014,7 +1043,7 @@ impl Agent {
                     // Simpan teks yang sudah terlihat agar riwayat sesuai layar.
                     if !partial.trim().is_empty() {
                         self.push(json!({"role":"assistant","content":partial}));
-                    } else if !self.cancel.is_set() && self.next_fallback(&e) {
+                    } else if !self.cancel.is_set() && (self.shrink_for_limit(&e) || self.next_fallback(&e)) {
                         continue;
                     }
                     if self.cancel.is_set() {
@@ -1347,6 +1376,27 @@ impl Agent {
 
     /// Pindah ke model cadangan berikutnya bila kegagalan terakhir berupa kuota/server.
     /// Model yang gagal pindah ke belakang antrean, jadi batas per menit bisa pulih.
+    /// Provider dengan batas token per menit kecil membalas 413 "Request too large ... tokens per minute ... Limit N" (laporan @buglaporbot
+    /// 2026-12-06: Groq gratis gpt-oss-120b, satu permintaan llmy 8.638 > 8.000). Sekali per proses: tool inti saja, context dibatasi 70%
+    /// dari batas itu (riwayat diringkas sebelum menembusnya), lalu permintaan diulang.
+    fn shrink_for_limit(&mut self, e: &str) -> bool {
+        let low = e.to_lowercase();
+        if self.lean || !(low.contains("413") || low.contains("request too large")) || !(low.contains("too large") || low.contains("tokens per minute")) {
+            return false;
+        }
+        self.lean = true;
+        let limit = regex_lite::Regex::new(r"(?i)limit:?\s*(\d{3,7})").ok().and_then(|r| r.captures(e)).and_then(|c| c[1].parse::<u64>().ok());
+        if let Some(l) = limit {
+            self.provider.ctx = self.provider.ctx.min(l * 7 / 10);
+        }
+        self.tools = tools::lean_schema(&self.tools);
+        self.schema_bytes = self.tools.to_string().len() * 11 / 10;
+        strip_thinking(&mut self.msgs);
+        let lim = limit.map(|l| format!(" ({l} token per menit)")).unwrap_or_default();
+        self.send(Ev::Info(format!("{}: permintaan melebihi batas provider{lim}; tool dikurangi ke yang inti dan context diperkecil, lalu diulang.", self.provider.label())));
+        true
+    }
+
     pub(crate) fn next_fallback(&mut self, e: &str) -> bool {
         self.provider.exhausted() && self.use_fallback(e)
     }
