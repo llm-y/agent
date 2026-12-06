@@ -977,6 +977,8 @@ pub enum Need {
     ProviderKey(&'static str),
     /// Izin mengirim gambar ke model vision di internet (tidak ada model vision lokal; 2026-12-06, usul pengguna).
     Vision,
+    /// Versi llmy yang lebih baru (`update.rs`): ditawarkan, tidak dipasang diam-diam.
+    Update,
 }
 
 /// Daftar yang tidak ditawarkan lagi ("Jangan tanya lagi"), di bagian `web` api.json.
@@ -992,6 +994,7 @@ impl Need {
             Need::Pdfium => "PDFIUM",
             Need::Git => "GIT",
             Need::Vision => "VISION",
+            Need::Update => "UPDATE",
             Need::ProviderKey(p) => p,
         }
     }
@@ -1005,6 +1008,7 @@ impl Need {
             Need::Pdfium => "Pembaca PDF (PDFium)".into(),
             Need::Git => "git".into(),
             Need::Vision => "Membaca gambar".into(),
+            Need::Update => "Pembaruan llmy".into(),
             Need::ProviderKey(p) => find(p).map_or(p.to_string(), |f| format!("Kunci {}", f.label)),
         }
     }
@@ -1012,6 +1016,17 @@ impl Need {
     pub fn muted(self) -> bool {
         Config::load().web.get(MUTED).is_some_and(|l| l.split(',').any(|x| x == self.id()))
     }
+}
+
+/// "Jangan tanya lagi": simpan di daftar bungkam api.json.
+fn mute(n: Need) -> Result<(), String> {
+    let mut cfg = Config::load_strict()?;
+    let mut l: Vec<String> = cfg.web.get(MUTED).map(|x| x.split(',').map(str::to_string).collect()).unwrap_or_default();
+    if !l.iter().any(|x| x == n.id()) {
+        l.push(n.id().into());
+    }
+    cfg.web.insert(MUTED.into(), l.join(","));
+    cfg.save()
 }
 
 /// Hasil tawaran: tersimpan (berlaku sekarang), dan pesan untuk layar.
@@ -1023,6 +1038,26 @@ pub fn need(keys: Keys, n: Need, why: &str) -> Result<(bool, Option<String>), St
 }
 
 fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<String>), String> {
+    if n == Need::Update {
+        let it = |l: &str, n: &str| Item { label: format!("{l:<18}"), note: n.into() };
+        let items = [it("Perbarui sekarang", "unduh, periksa checksum, ganti; berlaku saat llmy dibuka lagi"), it("Nanti", "ditanya lagi besok"),
+                     it("Jangan tanya lagi", "tetap bisa lewat /update atau llmy update")];
+        return match pick(scr, &format!("{}: {why}", n.label()), "↑↓ atau 1-3 pilih · Enter lanjut · Esc nanti", &items, false)? {
+            Some(0) => {
+                let tag = crate::update::latest(false)?;
+                scr.draw(&[(DIM, format!("Mengunduh llmy {tag}…"))]);
+                Ok(match crate::update::install(&tag) {
+                    Ok(m) => (true, Some(format!("✓ {m}"))),
+                    Err(e) => (false, Some(format!("✗ Pembaruan gagal: {e}"))),
+                })
+            }
+            Some(2) => {
+                mute(n)?;
+                Ok((false, Some("Pembaruan tidak ditawarkan lagi; /update atau llmy update tetap bisa.".into())))
+            }
+            _ => Ok((false, None)),
+        };
+    }
     if n == Need::Vision {
         let it = |l: &str, n: &str| Item { label: format!("{l:<26}"), note: n.into() };
         // Model utama tidak bisa melihat gambar dan tidak ada model vision lokal.
@@ -1051,7 +1086,7 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
         Need::Searxng => "pasang otomatis (±300 MB, tanpa admin) atau isi alamat".into(),
         Need::Tectonic => "unduh Tectonic (±20 MB, tanpa admin); paket LaTeX diunduh saat dipakai".into(),
         Need::Pdfium => "unduh PDFium dari pdfium-binaries (±8 MB, tanpa admin)".into(),
-        Need::Vision => String::new(),
+        Need::Vision | Need::Update => String::new(),
         Need::ProviderKey(p) => find(p).map_or(String::new(), |f| format!("buat kunci di {}", f.key_url)),
         Need::Git => match crate::git::install_plan() {
             Some((c, root)) => format!("{}{c}", if root && !crate::sys::is_root() { "sudo " } else { "" }),
@@ -1069,7 +1104,7 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
                     None => None,
                 },
                 // Ditangani di awal fungsi.
-                Need::Vision => None,
+                Need::Vision | Need::Update => None,
                 Need::ProviderKey(p) => match find(p) {
                     Some(f) => {
                         let head = [(DIM, format!("{}: {}", f.label, f.key_url))];
@@ -1131,13 +1166,7 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
             })
         }
         Some(2) => {
-            let mut cfg = Config::load_strict()?;
-            let mut l: Vec<String> = cfg.web.get(MUTED).map(|x| x.split(',').map(str::to_string).collect()).unwrap_or_default();
-            if !l.iter().any(|x| x == n.id()) {
-                l.push(n.id().into());
-            }
-            cfg.web.insert(MUTED.into(), l.join(","));
-            cfg.save()?;
+            mute(n)?;
             Ok((false, Some(format!("{} tidak ditawarkan lagi; isi kapan saja lewat /setup.", n.label()))))
         }
         _ => Ok((false, None)),

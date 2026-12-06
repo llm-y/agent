@@ -90,6 +90,8 @@ pub enum Cmd {
     Vision(Option<String>),
     /// `/effort <tingkat|auto|off>`: None = tampilkan.
     Effort(Option<String>),
+    /// Pembaruan llmy: Some(tag) = tawarkan versi itu (pengecekan saat dibuka); None = `/update` (periksa dan pasang).
+    Update(Option<String>),
     /// `/exit`: perbarui memori proyek dari sesi ini (`memory::apply_exit`), lalu UI keluar.
     Exit,
     /// `/tectonic`: pasang Tectonic (mesin LaTeX) sekarang.
@@ -529,6 +531,7 @@ impl Agent {
                 Cmd::Review(r) => self.set_review(r),
                 Cmd::Vision(r) => self.set_vision(r),
                 Cmd::Effort(r) => self.set_effort(r),
+                Cmd::Update(t) => self.update(t),
                 Cmd::Exit => self.exit_memory(),
                 Cmd::Tectonic => self.install_tectonic(),
                 Cmd::Pdfium => match crate::pdf::lib() {
@@ -907,6 +910,41 @@ impl Agent {
                 }
             }
             _ => Pick::Cancel,
+        }
+    }
+
+    /// Pembaruan llmy (`update.rs`): tawaran lewat menu `Need::Update`, atau `/update` langsung memasang (mengetiknya = setuju).
+    fn update(&mut self, offer: Option<String>) {
+        let show = |a: &Self, tag: &str| {
+            let n = crate::update::notes(tag);
+            if !n.is_empty() {
+                a.send(Ev::Info(format!("Baru di {tag}:\n{}", n.iter().map(|l| format!("  • {l}")).collect::<Vec<_>>().join("\n"))));
+            }
+        };
+        match offer {
+            Some(tag) => {
+                if crate::setup::Need::Update.muted() || !self.interactive {
+                    return;
+                }
+                show(self, &tag);
+                self.offer(crate::setup::Need::Update, &format!("{tag} tersedia (terpasang v{})", crate::VERSION));
+            }
+            None => {
+                self.send(Ev::Info("Memeriksa versi terbaru llmy…".into()));
+                let r = crate::update::latest(true).and_then(|t| {
+                    if crate::update::newer(&t, crate::VERSION) {
+                        show(self, &t);
+                        self.send(Ev::Info(format!("Mengunduh {t}…")));
+                        crate::update::install(&t)
+                    } else {
+                        Ok(format!("Sudah versi terbaru (v{}).", crate::VERSION))
+                    }
+                });
+                self.send(match r {
+                    Ok(m) => Ev::Info(m),
+                    Err(e) => Ev::Error(format!("Pembaruan gagal: {e}")),
+                });
+            }
         }
     }
 

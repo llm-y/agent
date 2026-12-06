@@ -38,6 +38,7 @@ mod text;
 mod tools;
 mod track;
 mod ui;
+mod update;
 mod verify;
 mod vision;
 mod web;
@@ -308,6 +309,9 @@ fn main() {
     if sub(1) == Some("bib") {
         std::process::exit(bib::cli(&raw_args[2..]));
     }
+    if sub(1) == Some("update") {
+        std::process::exit(update::cli(&raw_args[2..]));
+    }
     if sub(1) == Some("stats") {
         std::process::exit(metrics::cli());
     }
@@ -387,6 +391,15 @@ fn main() {
     std::thread::spawn(move || agent.serve(crx));
     match o.prompt {
         None => {
+            // Pembaruan: dicek di latar (paling sering sekali sehari), ditawarkan lewat menu; tidak pernah di -p.
+            if update::enabled() {
+                let c = ctx.clone();
+                std::thread::spawn(move || {
+                    if let Some(t) = update::available() {
+                        let _ = c.send(Cmd::Update(Some(t)));
+                    }
+                });
+            }
             let r = ui::run(cwd, cancel, tx, rx, ctx, auto);
             job::stop_all();
             if let Err(e) = r {

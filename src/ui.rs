@@ -28,7 +28,7 @@ const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'
 /// berjalan tidak ikut menyetujui.
 const ASK_GUARD: Duration = Duration::from_millis(500);
 
-const COMMANDS: [(&str, &str); 21] = [
+const COMMANDS: [(&str, &str); 22] = [
     ("/help", "bantuan"),
     ("/model", "pilih model dari menu, atau /model <nama>"),
     ("/api", "pilih, jadikan bawaan, atau hapus profil API provider"),
@@ -48,6 +48,7 @@ const COMMANDS: [(&str, &str); 21] = [
     ("/memory", "lihat memori proyek dan semua proyek"),
     ("/clear", "mulai percakapan baru"),
     ("/copy", "salin jawaban terakhir (OSC 52)"),
+    ("/update", "periksa dan pasang versi terbaru llmy"),
     ("/lapor", "laporan bug giliran terakhir, siap kirim ke @buglaporbot: /lapor [catatan]"),
     ("/exit", "keluar"),
 ];
@@ -1288,6 +1289,7 @@ impl Ui {
             "/undo" => self.start(Cmd::Undo),
             "/lapor" => self.start(Cmd::Lapor(arg.trim().into())),
             "/searxng" => self.start(Cmd::Searxng),
+            "/update" => self.start(Cmd::Update(None)),
             "/tectonic" => self.start(Cmd::Tectonic),
             "/pdf" => self.start(Cmd::Pdfium),
             "/think" => self.start(Cmd::Think),
