@@ -671,11 +671,18 @@ impl Provider {
         }
         match self.kind {
             Kind::Anthropic => Effort::Levels(4),
+            // NVIDIA NIM mengabaikan `reasoning_effort` (W09); saklarnya `enable_thinking` nyala/mati (W09b).
+            Kind::OpenAi if self.nvidia() => Effort::Toggle,
             Kind::OpenAi => Effort::Levels(if self.official() { 3 } else { 2 }),
             Kind::Ollama if self.model.contains("gpt-oss") => Effort::Levels(2),
             Kind::Ollama => Effort::Toggle,
             Kind::Gemini => Effort::Levels(2),
         }
+    }
+
+    /// NVIDIA NIM (profil `nvidia` atau alamatnya).
+    pub fn nvidia(&self) -> bool {
+        self.kind == Kind::OpenAi && (self.profile == "nvidia" || self.base.contains("integrate.api.nvidia.com"))
     }
 
     /// Tingkat effort yang benar-benar dikirim ke server, atau None.

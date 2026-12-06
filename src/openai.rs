@@ -101,6 +101,11 @@ pub fn chat(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode, cancel: &Ca
     if p.no_think {
         body["thinking"] = json!({"type":"disabled"});
     }
+    // NVIDIA (W09b): `/think` atau effort otomatis menyalakan thinking lewat `enable_thinking`; tidak pernah `false`, karena model
+    // penalaran NVIDIA berpikir secara bawaan dan mematikannya menurunkan jawaban benar (8/8 -> 3/8). Nemotron Bolt bawaannya mati.
+    if p.think && !p.no_think && p.nvidia() {
+        body["chat_template_kwargs"] = json!({"enable_thinking": true});
+    }
     let mut out = Reply::default();
     let mut calls: Vec<(String, String)> = vec![];
     let mut finish = String::new();

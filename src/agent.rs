@@ -987,6 +987,7 @@ impl Agent {
                 self.effort_reset();
                 let how = match self.provider.effort_mode() {
                     Effort::Levels(_) => "mulai low tiap pesan, naik ke medium lalu high",
+                    Effort::Toggle if self.provider.nvidia() => "thinking bawaan server tiap pesan, dinyalakan paksa",
                     Effort::Toggle => "thinking mati tiap pesan, dinyalakan",
                     Effort::None => "belum berlaku untuk model ini (tidak menerima effort), berlaku bila pindah model; naik",
                 };
@@ -999,7 +1000,7 @@ impl Agent {
                         format!("Effort {w}; {model} menerima paling tinggi {}, jadi dikirim {0}.", self.provider.effort_sent().unwrap_or("high"))
                     }
                     Effort::Levels(_) => format!("Effort {w}."),
-                    Effort::Toggle => format!("{model} tidak punya tingkat effort; Ollama hanya thinking nyala/mati (/think). Effort {w} dipakai bila pindah model."),
+                    Effort::Toggle => format!("{model} tidak punya tingkat effort, hanya thinking nyala/mati (/think). Effort {w} dipakai bila pindah model."),
                     Effort::None => format!("Server {model} menolak tingkat effort; effort {w} dipakai bila pindah model."),
                 };
                 self.send(Ev::Info(note));
