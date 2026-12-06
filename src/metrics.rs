@@ -118,6 +118,14 @@ pub fn cli() -> i32 {
         println!("{:<34} {:>6} {:>6.0}% {:>7.1} {:>9.1} {:>9.1} {:>8.1}", m.chars().take(34).collect::<String>(), r.len(),
             100.0 * done as f64 / n, sum("steps") / n, sum("tool_fail") / n, sum("check_fail") / n, sum("gate_fail") / n);
     }
+    // Effort otomatis (`--effort auto`): giliran yang naik dan selesainya, dibanding giliran tanpa kenaikan (laporan pemakaian nyata, E19).
+    let up: Vec<&Value> = rows.iter().filter(|r| r["effort_up"].as_u64().unwrap_or(0) > 0).collect();
+    if !up.is_empty() {
+        let done = |v: &[&Value]| if v.is_empty() { 0.0 } else { 100.0 * v.iter().filter(|x| x["end"] == "Done").count() as f64 / v.len() as f64 };
+        let rest: Vec<&Value> = rows.iter().filter(|r| r["effort_up"].as_u64().unwrap_or(0) == 0).collect();
+        let n: u64 = up.iter().map(|r| r["effort_up"].as_u64().unwrap_or(0)).sum();
+        println!("\nEffort otomatis: {} giliran naik ({n} kenaikan), selesai {:.0}%; giliran lain selesai {:.0}%.", up.len(), done(&up), done(&rest));
+    }
     println!("\n{} giliran tercatat di {}", rows.len(), f.display());
     0
 }
