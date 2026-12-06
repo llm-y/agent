@@ -130,8 +130,15 @@ fn body(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode) -> Value {
     }
     if p.no_think {
         cfg["thinkingConfig"] = json!({"thinkingBudget": 0});
-    } else if p.think {
-        cfg["thinkingConfig"] = json!({"includeThoughts": true});
+    } else {
+        if p.think {
+            cfg["thinkingConfig"] = json!({"includeThoughts": true});
+        }
+        // `/effort` (W09, 2026-12-06): `thinkingLevel` diterima Gemini 3.x dan 2.5 Flash, token penalaran naik low < medium < high
+        // (3.5 Flash 326/498/729, 2.5 Flash 561/709/1202). Model yang menolak: 400 -> `Provider::adapt` mengulang tanpa effort.
+        if let Some(e) = p.effort_sent() {
+            cfg["thinkingConfig"]["thinkingLevel"] = json!(e);
+        }
     }
     let mut b = json!({
         "contents": contents,

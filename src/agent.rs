@@ -1000,8 +1000,7 @@ impl Agent {
                     }
                     Effort::Levels(_) => format!("Effort {w}."),
                     Effort::Toggle => format!("{model} tidak punya tingkat effort; Ollama hanya thinking nyala/mati (/think). Effort {w} dipakai bila pindah model."),
-                    Effort::None if self.provider.no_effort => format!("Server {model} menolak tingkat effort; effort {w} dipakai bila pindah model."),
-                    Effort::None => format!("Gemini (API native) tidak menerima tingkat effort dari llmy; thinking lewat /think. Effort {w} dipakai bila pindah model."),
+                    Effort::None => format!("Server {model} menolak tingkat effort; effort {w} dipakai bila pindah model."),
                 };
                 self.send(Ev::Info(note));
             }

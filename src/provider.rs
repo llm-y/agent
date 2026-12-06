@@ -99,11 +99,11 @@ pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Effort {
     /// Tingkat dikirim, dipotong ke indeks tertinggi yang diterima: Claude semua, OpenAI resmi sampai xhigh, server
-    /// OpenAI-kompatibel lain (Groq, OpenRouter, DeepSeek, ...) dan gpt-oss di Ollama sampai high.
+    /// OpenAI-kompatibel lain (Groq, OpenRouter, DeepSeek, ...), Gemini (`thinkingLevel`) dan gpt-oss di Ollama sampai high.
     Levels(usize),
     /// Ollama selain gpt-oss: thinking nyala/mati saja.
     Toggle,
-    /// Gemini API native (thinking diatur `/think`), atau server menolak effort.
+    /// Server menolak effort (400 saat effort terkirim).
     None,
 }
 
@@ -674,7 +674,7 @@ impl Provider {
             Kind::OpenAi => Effort::Levels(if self.official() { 3 } else { 2 }),
             Kind::Ollama if self.model.contains("gpt-oss") => Effort::Levels(2),
             Kind::Ollama => Effort::Toggle,
-            Kind::Gemini => Effort::None,
+            Kind::Gemini => Effort::Levels(2),
         }
     }
 
