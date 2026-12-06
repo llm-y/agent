@@ -50,13 +50,18 @@ pub enum Ev {
     ToolDone { ok: bool, summary: String },
     /// `guarded`: path di luar folder kerja, .git, atau rahasia (tidak bisa dijawab dari Telegram).
     Ask { question: String, always: Option<&'static str>, guarded: bool, reply: Sender<Answer> },
-    Status { tokens: u64, ctx: u64, model: String, think: bool, base: String },
+    Status { tokens: u64, ctx: u64, model: String, think: bool, base: String, effort: String },
     Info(String),
     /// Laporan bug siap kirim (`lapor.rs`): teks, tautan t.me, dan apakah diminta pengguna (`/lapor`) atau tawaran otomatis.
     Report { text: String, url: String, asked: bool },
     Error(String),
     /// Permintaan ini butuh kunci/bot/SearXNG yang belum ada: UI membuka menu `setup::need`; true = tersimpan.
     Need { need: crate::setup::Need, why: String, reply: Sender<bool> },
+    /// Menu pilihan (`Agent::choose`): (label, keterangan); kursor awal `start`. Balasan None = menu tidak bisa ditampilkan
+    /// (pengguna sedang di Telegram), Some(None) = Esc.
+    Choose { title: String, items: Vec<(String, String)>, start: usize, reply: Sender<Option<Option<usize>>> },
+    /// Buka menu `llmy setup` (dari menu `/api`: tambah provider).
+    OpenSetup,
     Done,
     /// Dari bot Telegram (`tele.rs`), hanya mode interaktif.
     Tele(crate::tele::In),
@@ -83,12 +88,22 @@ pub enum Cmd {
     /// `/review [auto|model,...|off]`: None = tampilkan.
     Review(Option<String>),
     Vision(Option<String>),
+    /// `/effort <tingkat|auto|off>`: None = tampilkan.
+    Effort(Option<String>),
     /// `/exit`: perbarui memori proyek dari sesi ini (`memory::apply_exit`), lalu UI keluar.
     Exit,
     /// `/tectonic`: pasang Tectonic (mesin LaTeX) sekarang.
     Tectonic,
     /// `/pdf`: pasang PDFium (pembaca PDF) sekarang.
     Pdfium,
+}
+
+/// Hasil menu pilihan.
+pub(crate) enum Pick<T> {
+    Item(T),
+    Cancel,
+    /// Menu tidak bisa ditampilkan (`-p`, sub-agent, pengguna di Telegram): tampilkan teks seperti dulu.
+    NoMenu,
 }
 
 /// Satu giliran yang bisa dibatalkan: isi lama teks, dan file besar/biner yang diambil dari snapshot git.
@@ -189,6 +204,11 @@ pub struct Agent {
     pub reread: bool,
     /// Deteksi siklus 2–4 panggilan dengan hasil sama (`LLMY_CYCLE=off` mematikan).
     pub cycle: bool,
+    /// Effort otomatis (`--effort auto`, `LLMY_EFFORT=auto`, `/effort auto`): tiap pesan pengguna mulai dari low (Ollama:
+    /// thinking mati), naik saat uji proyek gagal, 3 tool gagal berturut-turut, atau siklus panggilan.
+    pub effort_auto: bool,
+    /// Pemberitahuan file besar yang tidak ikut snapshot sudah ditampilkan.
+    big_told: bool,
     /// Batas waktu proses (`LLMY_BUDGET`, detik): pada 80% model diminta menyelesaikan. Mulai dihitung saat
     /// Agent dibuat; untuk `-p` di benchmark, sama dengan batas waktu pemanggil.
     pub budget: Option<(std::time::Instant, std::time::Duration)>,
@@ -338,7 +358,7 @@ impl Agent {
                 _ => GateMode::On,
             }, map: crate::provider::env("LLMY_MAP").is_some_and(|v| v == "on"),
             iface: crate::provider::env("LLMY_IFACE").is_none_or(|v| v != "off"),
-            cycle: crate::provider::env("LLMY_CYCLE").is_none_or(|v| v != "off"),
+            cycle: crate::provider::env("LLMY_CYCLE").is_none_or(|v| v != "off"), effort_auto: false, big_told: false,
             budget: crate::provider::env("LLMY_BUDGET").and_then(|v| v.parse::<u64>().ok()).filter(|s| *s > 0)
                 .map(|s| (std::time::Instant::now(), std::time::Duration::from_secs(s))),
             wrapped: false, seen: Default::default(), repo: None, views: Default::default(), stubbed: Default::default(),
@@ -434,6 +454,7 @@ impl Agent {
             model: self.provider.label(),
             think: self.provider.think,
             base: self.provider.base.clone(),
+            effort: self.effort_label(),
         });
     }
 
@@ -448,6 +469,7 @@ impl Agent {
                     self.turn_git.clear();
                     self.web_fail = false;
                     self.stat = crate::metrics::Turn { start: Some(std::time::Instant::now()), ..Default::default() };
+                    self.effort_reset();
                     self.last_request = user_part(&s).chars().take(600).collect();
                     let s = self.context(s);
                     let mut failed = false;
@@ -506,6 +528,7 @@ impl Agent {
                 Cmd::Searxng => self.install_searxng(),
                 Cmd::Review(r) => self.set_review(r),
                 Cmd::Vision(r) => self.set_vision(r),
+                Cmd::Effort(r) => self.set_effort(r),
                 Cmd::Exit => self.exit_memory(),
                 Cmd::Tectonic => self.install_tectonic(),
                 Cmd::Pdfium => match crate::pdf::lib() {
@@ -561,6 +584,14 @@ impl Agent {
 
     /// `/review`: tampilkan, atau ganti peninjau dan simpan untuk sesi berikutnya.
     fn set_review(&mut self, r: Option<String>) {
+        let r = match r {
+            None => match self.review_menu() {
+                Pick::Item(spec) => Some(spec),
+                Pick::Cancel => return,
+                Pick::NoMenu => None,
+            },
+            r => r,
+        };
         let Some(spec) = r.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
             let now = if self.reviewers.is_empty() {
                 "Peninjau mati. /review auto memakai provider gratis yang kuncinya ada; /review <profil/model,...> memilih sendiri.".to_string()
@@ -713,7 +744,280 @@ impl Agent {
         format!("### {what}: not transcribed (vision helpers failed: {}). Do not guess its content; tell the user.", errs.join("; "))
     }
 
+    /// Menu pilihan di UI. Hanya interaktif dan di tingkat atas.
+    pub(crate) fn choose(&self, title: &str, items: Vec<(String, String)>, start: usize) -> Pick<usize> {
+        if !self.interactive || self.sub {
+            return Pick::NoMenu;
+        }
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.send(Ev::Choose { title: title.into(), items, start, reply });
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(Some(Some(i))) => return Pick::Item(i),
+                Ok(Some(None)) => return Pick::Cancel,
+                Ok(None) => return Pick::NoMenu,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !self.cancel.is_set() => {}
+                Err(_) => return Pick::Cancel,
+            }
+        }
+    }
+
+    /// Menu dari pilihan tetap (kunci, keterangan); `now` = kunci yang aktif. Hasil: kunci terpilih.
+    fn choose_key(&self, title: &str, ops: &[(&str, String)], labels: &[&str], now: &str) -> Pick<String> {
+        let at = ops.iter().position(|(k, _)| *k == now);
+        let items = ops
+            .iter()
+            .zip(labels)
+            .enumerate()
+            .map(|(i, ((_, n), l))| (l.to_string(), if Some(i) == at { format!("● aktif · {n}") } else { n.clone() }))
+            .collect();
+        match self.choose(title, items, at.unwrap_or(0)) {
+            Pick::Item(i) => Pick::Item(ops[i].0.to_string()),
+            Pick::Cancel => Pick::Cancel,
+            Pick::NoMenu => Pick::NoMenu,
+        }
+    }
+
+    /// `/vision` tanpa argumen: lokal, auto, satu model, off.
+    fn vision_menu(&self) -> Pick<String> {
+        let local = crate::vision::specs("lokal", Some(&self.provider));
+        let remote = crate::vision::remote_candidates();
+        // Keterangan pendek: lebar 80 kolom termasuk label dan tanda "● aktif" (tujuan pengiriman harus terlihat).
+        let short = |v: &[String]| v.first().map(|s| s.rsplit('/').next().unwrap_or(s).chars().take(22).collect::<String>());
+        let custom = !matches!(self.eyes_spec.as_str(), "" | "lokal" | "local" | "auto" | "off");
+        let ops = [
+            ("lokal", match short(&local) {
+                Some(m) if self.eyes_spec.is_empty() => format!("bawaan · {m} di komputer ini"),
+                Some(m) => format!("{m} di komputer ini"),
+                None if self.eyes_spec.is_empty() => "bawaan · tanpa model lokal, ditanya dulu".into(),
+                None => "tidak ada model vision di komputer ini".into(),
+            }),
+            ("auto", match short(&remote) {
+                Some(m) => format!("lokal, lalu internet ({m})"),
+                None => "lokal; belum ada kunci API vision".into(),
+            }),
+            ("pilih", if custom { self.eyes_spec.chars().take(50).collect() } else { "satu model vision tertentu".into() }),
+            ("off", "gambar tidak dibaca model teks".into()),
+        ];
+        let now = if self.eyes_spec.is_empty() { "lokal" } else if custom { "pilih" } else { self.eyes_spec.as_str() };
+        let title = if self.provider.vision() { "Model vision pembantu (model utama bisa melihat sendiri)" } else { "Model vision pembantu" };
+        match self.choose_key(title, &ops, &["lokal", "auto", "pilih model…", "off"], now) {
+            Pick::Item(k) if k == "pilih" => {
+                let mut all: Vec<(String, &str)> = local.into_iter().map(|s| (s, "lokal; gambar tidak keluar")).collect();
+                for s in remote {
+                    if !all.iter().any(|(x, _)| *x == s) {
+                        all.push((s, "internet; gambar dikirim ke provider"));
+                    }
+                }
+                if all.is_empty() {
+                    self.send(Ev::Error("Tidak ada model vision: pasang model vision di Ollama (mis. qwen3.5:9b) atau isi kunci API gratis (/setup).".into()));
+                    return Pick::Cancel;
+                }
+                let at = all.iter().position(|(s, _)| *s == self.eyes_spec).unwrap_or(0);
+                let items = all.iter().map(|(s, n)| (s.clone(), if *s == self.eyes_spec { format!("● aktif · {n}") } else { n.to_string() })).collect();
+                match self.choose("Pilih model vision", items, at) {
+                    Pick::Item(i) => Pick::Item(all[i].0.clone()),
+                    _ => Pick::Cancel,
+                }
+            }
+            p => p,
+        }
+    }
+
+    /// `/review` tanpa argumen: auto, satu model, off.
+    fn review_menu(&self) -> Pick<String> {
+        let all = crate::review::candidates(&self.provider.profile);
+        let auto: Vec<String> = all.iter().take(3).cloned().collect();
+        let custom = !matches!(self.review_spec.as_str(), "" | "auto" | "off");
+        let ops = [
+            ("auto", if auto.is_empty() { "belum ada provider gratis berkunci (/setup)".into() } else { format!("bergiliran: {}", auto.join(", ")).chars().take(60).collect() }),
+            ("pilih", if custom { self.review_spec.chars().take(50).collect() } else { "satu model peninjau tertentu".into() }),
+            ("off", "jawaban tidak ditinjau model lain (bawaan)".into()),
+        ];
+        let now = if self.review_spec.is_empty() { "off" } else if custom { "pilih" } else { self.review_spec.as_str() };
+        match self.choose_key("Peninjau jawaban", &ops, &["auto", "pilih model…", "off"], now) {
+            Pick::Item(k) if k == "pilih" => {
+                if all.is_empty() {
+                    self.send(Ev::Error("Tidak ada provider gratis berkunci untuk peninjau: isi kunci lewat /setup.".into()));
+                    return Pick::Cancel;
+                }
+                let at = all.iter().position(|s| *s == self.review_spec).unwrap_or(0);
+                let items = all.iter().map(|s| (s.clone(), if *s == self.review_spec { "● aktif".into() } else { String::new() })).collect();
+                match self.choose("Pilih model peninjau", items, at) {
+                    Pick::Item(i) => Pick::Item(all[i].clone()),
+                    _ => Pick::Cancel,
+                }
+            }
+            p => p,
+        }
+    }
+
+    /// `/api` tanpa argumen: profil -> pakai / jadikan bawaan / hapus; tambah provider (menu setup); daftar lengkap.
+    /// Hasil: argumen `/api`, atau None (batal, atau menu setup dibuka).
+    fn api_menu(&self) -> Pick<String> {
+        let cfg = api::Config::load();
+        let mut names: Vec<String> = cfg.providers.keys().cloned().collect();
+        names.extend(self.provider.session_apis.keys().filter(|n| !cfg.providers.contains_key(*n)).cloned());
+        if !names.iter().any(|n| n == "ollama") {
+            names.insert(0, "ollama".into());
+        }
+        let mut items: Vec<(String, String)> = names
+            .iter()
+            .map(|n| {
+                let p = cfg.providers.get(n).or_else(|| self.provider.session_apis.get(n));
+                let mut note = p.and_then(|p| p.model.clone()).unwrap_or_else(|| if n == "ollama" { "Ollama lokal".into() } else { "-".into() });
+                if cfg.default.as_deref() == Some(n.as_str()) {
+                    note += " · bawaan";
+                }
+                if self.provider.session_apis.contains_key(n) {
+                    note += " · sesi ini";
+                }
+                (n.clone(), if *n == self.provider.profile { format!("● aktif · {note}") } else { note })
+            })
+            .collect();
+        items.push(("Tambah provider…".into(), "menu setup: provider gratis, kunci, server sendiri".into()));
+        items.push(("Daftar lengkap".into(), "semua profil beserta alamat dan kuncinya (tersamar)".into()));
+        let at = names.iter().position(|n| *n == self.provider.profile).unwrap_or(0);
+        let i = match self.choose("API provider", items, at) {
+            Pick::Item(i) => i,
+            Pick::Cancel => return Pick::Cancel,
+            Pick::NoMenu => return Pick::NoMenu,
+        };
+        if i == names.len() {
+            self.send(Ev::OpenSetup);
+            return Pick::Cancel;
+        }
+        if i == names.len() + 1 {
+            return Pick::Item("list".into());
+        }
+        let name = &names[i];
+        let acts = vec![
+            ("Pakai sekarang".to_string(), "untuk sesi ini".to_string()),
+            ("Jadikan bawaan".to_string(), "dipakai saat llmy dijalankan berikutnya".to_string()),
+            ("Hapus".to_string(), "hapus profil ini dari api.json".to_string()),
+        ];
+        match self.choose(&format!("Profil {name}"), acts, 0) {
+            Pick::Item(0) => Pick::Item(format!("use {name}")),
+            Pick::Item(1) => Pick::Item(format!("default {name}")),
+            Pick::Item(2) => {
+                let yes = vec![("Tidak".to_string(), String::new()), ("Ya, hapus".to_string(), format!("profil {name} dan kuncinya dihapus"))];
+                match self.choose(&format!("Hapus profil {name}?"), yes, 0) {
+                    Pick::Item(1) => Pick::Item(format!("remove {name}")),
+                    _ => Pick::Cancel,
+                }
+            }
+            _ => Pick::Cancel,
+        }
+    }
+
+    /// Label effort untuk baris status: "" = bawaan server.
+    fn effort_label(&self) -> String {
+        use crate::provider::Effort;
+        let now = match self.provider.effort_mode() {
+            Effort::Levels(_) => self.provider.effort_sent().unwrap_or("").to_string(),
+            Effort::Toggle if self.effort_auto => (if self.provider.think { "thinking" } else { "low" }).to_string(),
+            _ => String::new(),
+        };
+        match (self.effort_auto, now.is_empty()) {
+            (true, true) => "auto".into(),
+            (true, false) => format!("auto:{now}"),
+            (false, _) => now,
+        }
+    }
+
+    /// Effort otomatis: setiap pesan pengguna mulai dari tingkat terendah.
+    fn effort_reset(&mut self) {
+        use crate::provider::Effort;
+        if !self.effort_auto {
+            return;
+        }
+        match self.provider.effort_mode() {
+            Effort::Levels(_) => self.provider.effort = Some("low".into()),
+            Effort::Toggle => self.provider.think = false,
+            Effort::None => {}
+        }
+    }
+
+    /// Effort otomatis naik satu tingkat (low -> medium -> high; xhigh/max hanya pilihan manual). Ollama tanpa tingkat:
+    /// thinking dinyalakan. Claude: hanya effort, thinking tidak dinyalakan di tengah giliran (blok tool_use lama tanpa
+    /// thinking ditolak).
+    fn escalate(&mut self, why: &str) {
+        use crate::provider::{EFFORTS, Effort};
+        if !self.effort_auto || self.sub {
+            return;
+        }
+        let to = match self.provider.effort_mode() {
+            Effort::Levels(top) => {
+                let i = EFFORTS.iter().position(|e| Some(*e) == self.provider.effort.as_deref()).unwrap_or(0);
+                let n = (i + 1).min(top.min(2));
+                if n <= i {
+                    return;
+                }
+                self.provider.effort = Some(EFFORTS[n].into());
+                format!("effort {}", EFFORTS[n])
+            }
+            Effort::Toggle if !self.provider.think && !self.provider.no_think => {
+                self.provider.think = true;
+                "thinking dinyalakan".into()
+            }
+            _ => return,
+        };
+        self.stat.effort_up += 1;
+        self.send(Ev::Info(format!("Effort otomatis: {to} ({why}).")));
+        self.status();
+    }
+
+    fn set_effort(&mut self, r: Option<String>) {
+        use crate::provider::{EFFORTS, Effort};
+        let model = self.provider.label();
+        let Some(want) = r.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) else {
+            let now = match self.effort_label() {
+                l if l.is_empty() => "bawaan server".to_string(),
+                l => l,
+            };
+            return self.send(Ev::Info(format!("Effort: {now}. /effort low|medium|high|xhigh|max, /effort auto (mulai low, naik saat uji gagal, tool gagal, atau berputar), /effort off.")));
+        };
+        match want.as_str() {
+            "off" => {
+                (self.effort_auto, self.provider.effort) = (false, None);
+                self.send(Ev::Info("Effort: bawaan server.".into()));
+            }
+            "auto" => {
+                self.effort_auto = true;
+                self.effort_reset();
+                let how = match self.provider.effort_mode() {
+                    Effort::Levels(_) => "mulai low tiap pesan, naik ke medium lalu high",
+                    Effort::Toggle => "thinking mati tiap pesan, dinyalakan",
+                    Effort::None => "belum berlaku untuk model ini (tidak menerima effort), berlaku bila pindah model; naik",
+                };
+                self.send(Ev::Info(format!("Effort otomatis: {how} saat uji proyek gagal, 3 tool gagal berturut-turut, atau panggilan berputar. Belum terbukti lebih baik (E19).")));
+            }
+            w if EFFORTS.contains(&w) => {
+                (self.effort_auto, self.provider.effort) = (false, Some(w.to_string()));
+                let note = match self.provider.effort_mode() {
+                    Effort::Levels(_) if self.provider.effort_sent() != Some(EFFORTS.iter().find(|e| **e == w).copied().unwrap_or("")) => {
+                        format!("Effort {w}; {model} menerima paling tinggi {}, jadi dikirim {0}.", self.provider.effort_sent().unwrap_or("high"))
+                    }
+                    Effort::Levels(_) => format!("Effort {w}."),
+                    Effort::Toggle => format!("{model} tidak punya tingkat effort; Ollama hanya thinking nyala/mati (/think). Effort {w} dipakai bila pindah model."),
+                    Effort::None if self.provider.no_effort => format!("Server {model} menolak tingkat effort; effort {w} dipakai bila pindah model."),
+                    Effort::None => format!("Gemini (API native) tidak menerima tingkat effort dari llmy; thinking lewat /think. Effort {w} dipakai bila pindah model."),
+                };
+                self.send(Ev::Info(note));
+            }
+            _ => self.send(Ev::Error(format!("/effort tidak mengenal `{want}`: low, medium, high, xhigh, max, auto, off"))),
+        }
+    }
+
     fn set_vision(&mut self, r: Option<String>) {
+        let r = match r {
+            None => match self.vision_menu() {
+                Pick::Item(spec) => Some(spec),
+                Pick::Cancel => return,
+                Pick::NoMenu => None,
+            },
+            r => r,
+        };
         let Some(spec) = r.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
             self.ensure_eyes();
             let own = if self.provider.vision() { " Model utama bisa melihat gambar sendiri, jadi pembantu tidak dipakai." } else { "" };
@@ -822,6 +1126,13 @@ impl Agent {
     }
 
     fn api(&mut self, raw: &str) {
+        if raw.trim().is_empty() {
+            match self.api_menu() {
+                Pick::Item(a) => return self.api(&a),
+                Pick::Cancel => return,
+                Pick::NoMenu => {}
+            }
+        }
         let words = match api::split_words(raw) {
             Ok(w) => w,
             Err(e) => return self.send(Ev::Error(e)),
@@ -985,11 +1296,20 @@ impl Agent {
         if !self.sub && let Some(r) = &mut self.repo {
             self.turn_snap = r.snapshot(&format!("giliran: {}", user_part(&text).chars().take(72).collect::<String>().replace('\n', " ")));
         }
+        // File besar tidak ikut snapshot: diberi tahu sekali per proses (undo tidak bisa mengembalikannya).
+        if !self.sub && !self.big_told && let Some((n, b)) = self.repo.as_ref().and_then(|r| r.big) {
+            self.big_told = true;
+            self.send(Ev::Info(format!(
+                "{n} file besar ({} MB) tidak disalin ke snapshot git agar disk tidak cepat penuh (batas {} MB per file, LLMY_SNAP_MAX); /undo tidak bisa mengembalikannya.",
+                b >> 20, crate::git::file_max() >> 20
+            )));
+        }
         let mut history: Vec<String> = vec![];
         // Jejak (tool, argumen, hasil) untuk deteksi siklus; dan berapa kali siklus sudah diperingatkan.
         let mut trail: Vec<u64> = vec![];
         let mut cycles = 0;
         let mut fails = 0;
+        let mut fail_mark = 0;
         // Uji yang gagal dikembalikan ke model paling banyak dua kali per giliran; DOI yang gagal sekali.
         let mut gate_left = 2;
         let mut source_left = 1;
@@ -1120,6 +1440,7 @@ impl Agent {
                     match self.gate() {
                         GateEnd::Fail(fb) if gate_left > 0 => {
                             gate_left -= 1;
+                            self.escalate("uji proyek gagal");
                             self.push(json!({"role":"user","content":fb}));
                             continue;
                         }
@@ -1281,6 +1602,7 @@ impl Agent {
                 cycles += 1;
                 trail.clear();
                 self.stat.cycles += 1;
+                self.escalate("panggilan berputar");
                 looped = cycles >= 2;
                 if let Some(o) = outs.last_mut() {
                     o.text += &format!("\n\n[llmy: the last {} calls repeat the same {p}-call sequence with identical results. This is a loop. Stop repeating it: change approach, or explain what is blocking you.]", 3 * p);
@@ -1316,6 +1638,13 @@ impl Agent {
                 let n = self.vmem.streak;
                 self.vmem.streak = 0;
                 return self.stuck(format!("Berhenti: verifikasi gagal {n} kali berturut-turut tanpa kemajuan. Ketik \"lanjutkan\" atau beri arahan lain."));
+            }
+            // 3 dan 6 tool gagal berturut-turut (MAX_FAILS 8 menghentikan giliran).
+            if fails == 0 {
+                fail_mark = 0;
+            } else if fails / 3 > fail_mark && !stop {
+                fail_mark = fails / 3;
+                self.escalate("tool gagal berturut-turut");
             }
             if looped && !stop {
                 return self.stuck("Berhenti: model mengulang urutan panggilan yang sama setelah diperingatkan. Ketik \"lanjutkan\" atau beri arahan lain.".into());
@@ -1631,6 +1960,17 @@ impl Agent {
     }
 
     fn set_flow(&mut self, want: Option<String>) {
+        let want = match want {
+            None => {
+                let ops = [("loop", "satu loop, satu model (bawaan)".to_string()), ("bdi", "perencana memecah tugas; tiap tujuan pekerja dengan context baru".to_string())];
+                match self.choose_key("Alur kerja", &ops, &["loop", "bdi"], if self.flow == Flow::Bdi { "bdi" } else { "loop" }) {
+                    Pick::Item(k) => Some(k),
+                    Pick::Cancel => return,
+                    Pick::NoMenu => None,
+                }
+            }
+            w => w,
+        };
         let Some(w) = want else {
             let plan = self.planner.as_ref().map_or("model utama".into(), Provider::label);
             let fb = if self.fallback.is_empty() { "-".into() } else { self.fallback.join(", ") };
@@ -3343,6 +3683,52 @@ mod tests {
         assert_eq!(keep_lf(None, Some("b\r\n")), None);
         let s = script_diff("p.py", None, Some("y\n"));
         assert_eq!(s, "--- p.py (new)\n+1: y\n");
+    }
+
+    #[test]
+    fn effort_otomatis_naik_lalu_kembali_low_tiap_pesan() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mk = |spec: &str, auto: bool| {
+            let p = Provider::with_options(spec, Some("http://127.0.0.1:1".into()), None, None, Default::default()).unwrap();
+            let mut a = Agent::new(p, Perm::default(), false, PathBuf::from(env!("CARGO_MANIFEST_DIR")), Arc::new(Default::default()), tx.clone());
+            a.effort_auto = auto;
+            a
+        };
+        let mut a = mk("openai/uji", true);
+        a.effort_reset();
+        assert_eq!(a.provider.effort_sent(), Some("low"));
+        for _ in 0..4 {
+            a.escalate("uji");
+        }
+        // xhigh/max hanya pilihan manual.
+        assert_eq!((a.provider.effort_sent(), a.stat.effort_up), (Some("high"), 2));
+        a.effort_reset();
+        assert_eq!(a.provider.effort_sent(), Some("low"));
+        // Claude menerima sampai max, tetapi auto berhenti di high (xhigh/max hanya pilihan manual).
+        let mut c = mk("anthropic/claude-uji", true);
+        c.effort_reset();
+        for _ in 0..4 {
+            c.escalate("uji");
+        }
+        assert_eq!(c.provider.effort_sent(), Some("high"));
+        let mut o = mk("ollama/qwen3.5:9b", true);
+        o.provider.think = true;
+        o.effort_reset();
+        assert!(!o.provider.think);
+        o.escalate("uji");
+        o.escalate("uji");
+        assert!(o.provider.think && o.stat.effort_up == 1);
+        let mut m = mk("openai/uji", false);
+        m.provider.effort = Some("low".into());
+        m.effort_reset();
+        m.escalate("uji");
+        assert_eq!((m.provider.effort_sent(), m.stat.effort_up), (Some("low"), 0));
+        let mut g = mk("ollama/gpt-oss:20b", true);
+        g.provider.effort = Some("max".into());
+        assert_eq!(g.provider.effort_sent(), Some("high"));
+        g.effort_reset();
+        g.escalate("uji");
+        assert_eq!(g.provider.effort_sent(), Some("medium"));
     }
 
     #[test]

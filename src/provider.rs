@@ -68,6 +68,8 @@ pub struct Provider {
     pub out_cap: Option<u64>,
     pub think: bool,
     pub effort: Option<String>,
+    /// Server menolak tingkat effort (400 yang menyebut effort): tidak dikirim lagi untuk model ini.
+    pub no_effort: bool,
     pub tools: Tools,
     /// Tool lewat teks, untuk server yang tidak meneruskan `tools`.
     pub text_tools: bool,
@@ -90,6 +92,21 @@ pub struct Provider {
     probed: bool,
 }
 
+/// Tingkat `--effort`/`/effort`, urut naik.
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Cara model menerima effort.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Effort {
+    /// Tingkat dikirim, dipotong ke indeks tertinggi yang diterima: Claude semua, OpenAI resmi sampai xhigh, server
+    /// OpenAI-kompatibel lain (Groq, OpenRouter, DeepSeek, ...) dan gpt-oss di Ollama sampai high.
+    Levels(usize),
+    /// Ollama selain gpt-oss: thinking nyala/mati saja.
+    Toggle,
+    /// Gemini API native (thinking diatur `/think`), atau server menolak effort.
+    None,
+}
+
 /// Context cloud dibatasi agar biaya tidak melonjak; `--ctx` menaikkannya.
 const CLOUD_CTX: u64 = 200_000;
 const OLLAMA_CTX: u64 = 32_768;
@@ -98,7 +115,7 @@ pub fn redact_account(msg: &str) -> String {
     static R: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
     static O: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
     let m = R.get_or_init(|| regex_lite::Regex::new(r"(?i)(account\s*'?)[A-Za-z0-9_-]{12,}").unwrap()).replace_all(msg, "${1}…");
-    // ID organisasi Groq/OpenAI (`org_01kr...`, laporan @buglaporbot 2026-12-06).
+    // ID organisasi Groq/OpenAI (`org_01...`, laporan @buglaporbot 2026-12-06).
     O.get_or_init(|| regex_lite::Regex::new(r"\borg[_-][A-Za-z0-9]{8,}").unwrap()).replace_all(&m, "org_…").into_owned()
 }
 
@@ -305,6 +322,7 @@ impl Provider {
             out_cap: None,
             think: false,
             effort: None,
+            no_effort: false,
             tools: Tools::Auto,
             text_tools: false,
             echo: false,
@@ -533,6 +551,15 @@ impl Provider {
     /// Server kompatibel (DeepSeek, Kimi) bisa mewajibkan thinking dikirim balik. Kirim; bila
     /// masih ditolak (mis. bagian riwayat tanpa thinking), matikan thinking.
     fn adapt(&mut self, e: &Fail, on: &mut dyn FnMut(Delta)) -> bool {
+        // Model tanpa reasoning menolak `reasoning_effort` (Groq llama: "not supported with this model"), server lain dengan
+        // pesan apa saja ("unrecognized argument"); gpt-oss lama di Ollama bisa menolak `think` berupa teks. 400 apa pun
+        // selagi effort terkirim -> diulang sekali tanpa effort; kecuali yang jelas soal riwayat thinking.
+        let other = e.msg.contains("reasoning_content") || self.kind == Kind::Anthropic && e.msg.contains("thinking");
+        if matches!(e.status, 400 | 422) && self.effort_sent().is_some() && !other {
+            self.no_effort = true;
+            on(Delta::Note("Server menolak tingkat effort; effort tidak dikirim untuk model ini."));
+            return true;
+        }
         let about = match self.kind {
             Kind::OpenAi => e.msg.contains("reasoning_content"),
             Kind::Anthropic => !self.official() && e.msg.contains("thinking"),
@@ -636,6 +663,26 @@ impl Provider {
         })
         .map_err(|e| self.explain(e))?;
         serde_json::from_str(&raw).map_err(|e| e.to_string())
+    }
+
+    pub fn effort_mode(&self) -> Effort {
+        if self.no_effort {
+            return Effort::None;
+        }
+        match self.kind {
+            Kind::Anthropic => Effort::Levels(4),
+            Kind::OpenAi => Effort::Levels(if self.official() { 3 } else { 2 }),
+            Kind::Ollama if self.model.contains("gpt-oss") => Effort::Levels(2),
+            Kind::Ollama => Effort::Toggle,
+            Kind::Gemini => Effort::None,
+        }
+    }
+
+    /// Tingkat effort yang benar-benar dikirim ke server, atau None.
+    pub fn effort_sent(&self) -> Option<&'static str> {
+        let Effort::Levels(top) = self.effort_mode() else { return None };
+        let i = EFFORTS.iter().position(|e| Some(*e) == self.effort.as_deref())?;
+        Some(EFFORTS[i.min(top)])
     }
 
     /// Model bisa melihat gambar (halaman PDF dari tool `pdf`). `LLMY_VISION=on|off` menimpa. Ollama: `/api/show` memuat
@@ -745,7 +792,7 @@ mod tests {
 
     #[test]
     fn id_organisasi_disamarkan() {
-        let m = redact_account("Request too large in organization org_01kr8chvhtezzsvgvv43wzsejm service tier");
+        let m = redact_account("Request too large in organization org_01aa1bbccddeeffgghhiijjkkl service tier");
         assert_eq!(m, "Request too large in organization org_… service tier");
     }
 

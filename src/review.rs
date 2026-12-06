@@ -105,6 +105,11 @@ pub fn feedback(who: &str, items: &[String]) -> String {
 /// `auto`: provider gratis yang kuncinya ada (env atau api.json), urut seperti menu setup, selain provider model utama;
 /// model yang tersimpan di profilnya, atau saran pertama. Paling banyak 3. DeepSeek (berbayar) tidak dipilih.
 pub fn auto_specs(main_profile: &str) -> Vec<String> {
+    candidates(main_profile).into_iter().take(3).collect()
+}
+
+/// Semua calon peninjau (menu `/review`): provider gratis berkunci selain provider utama, urut seperti `auto`.
+pub fn candidates(main_profile: &str) -> Vec<String> {
     let cfg = crate::api::Config::load();
     crate::setup::FREE
         .iter()
@@ -118,7 +123,6 @@ pub fn auto_specs(main_profile: &str) -> Vec<String> {
             let model = saved.and_then(|p| p.model.clone()).or_else(|| f.models.first().map(|m| m.to_string()))?;
             Some(format!("{}/{model}", f.name))
         })
-        .take(3)
         .collect()
 }
 

@@ -28,19 +28,20 @@ const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'
 /// berjalan tidak ikut menyetujui.
 const ASK_GUARD: Duration = Duration::from_millis(500);
 
-const COMMANDS: [(&str, &str); 20] = [
+const COMMANDS: [(&str, &str); 21] = [
     ("/help", "bantuan"),
     ("/model", "pilih model dari menu, atau /model <nama>"),
-    ("/api", "atur atau pilih API provider"),
+    ("/api", "pilih, jadikan bawaan, atau hapus profil API provider"),
     ("/setup", "menu: pasang provider dan kunci tool internet"),
     ("/searxng", "pasang pencarian web SearXNG sekarang (gratis, tanpa kunci, tanpa admin)"),
     ("/tectonic", "pasang Tectonic (LaTeX ringan) sekarang, tanpa admin"),
     ("/pdf", "pasang pembaca PDF (PDFium, ±8 MB) sekarang, tanpa admin"),
     ("/think", "aktif/nonaktifkan thinking"),
+    ("/effort", "tingkat usaha model: low…max, atau auto (naik saat kesulitan)"),
     ("/auto", "mode auto: setujui semua tanpa tanya (juga Shift+Tab)"),
     ("/mode", "alur kerja: loop (satu model) atau bdi (perencana + pekerja)"),
-    ("/review", "peninjau: model lain memeriksa jawaban; /review auto, /review <model,...>, /review off"),
-    ("/vision", "model vision pembantu untuk model teks: lokal, auto, <model,...>, off"),
+    ("/review", "peninjau: model lain memeriksa jawaban akhir"),
+    ("/vision", "model vision pembantu untuk model teks"),
     ("/undo", "kembalikan file yang diubah giliran terakhir"),
     ("/compact", "ringkas percakapan untuk menghemat context"),
     ("/remember", "simpan fakta: /remember <fakta> atau /remember all <fakta>"),
@@ -313,6 +314,12 @@ struct Ui {
     title: Option<String>,
     /// `/model` tanpa argumen: menu dibuka oleh `main_loop`.
     model_menu: bool,
+    effort_menu: bool,
+    /// Menu pilihan dari agent (`Agent::choose`).
+    #[allow(clippy::type_complexity)]
+    choose: Option<(String, Vec<(String, String)>, usize, std::sync::mpsc::Sender<Option<Option<usize>>>)>,
+    /// Effort dari agent ("" = bawaan server, "auto:low", "high").
+    effort: String,
     /// Alamat server model yang sedang dipakai (untuk daftar Ollama di menu `/model`).
     base: String,
     tele: Option<Tele>,
@@ -424,7 +431,7 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
         partial: String::new(), in_text: false, in_code: false, answer: String::new(), last_answer: String::new(),
         thought: 0, tool: None, status: (0, 1, String::new(), false),
         cwd, cancel: cancel.clone(), cmd, auto, quit: false, setup: false, task: String::new(),
-        title: title_on().then(String::new), model_menu: false, base: String::new(), tele, need: None, exiting: false, asked: false,
+        title: title_on().then(String::new), model_menu: false, effort_menu: false, choose: None, effort: String::new(), base: String::new(), tele, need: None, exiting: false, asked: false,
     };
     if ui.title.is_some() && !cfg!(windows) {
         // Simpan judul asli (XTWINOPS push) agar bisa dipulihkan saat keluar.
@@ -470,8 +477,14 @@ impl Ui {
             if std::mem::take(&mut self.model_menu) {
                 self.run_model_menu(&rx)?;
             }
+            if std::mem::take(&mut self.effort_menu) {
+                self.run_effort_menu(&rx)?;
+            }
             if let Some(n) = self.need.take() {
                 self.run_need(&rx, n)?;
+            }
+            if let Some(c) = self.choose.take() {
+                self.run_choose(&rx, c)?;
             }
             if self.exit_hint.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
                 self.exit_hint = None;
@@ -738,7 +751,13 @@ impl Ui {
         }
         let k = |n: u64| if n < 1000 { n.to_string() } else { format!("{:.1}k", n as f64 / 1000.0) };
         let (t, c, m, th) = &self.status;
-        let th = if *th { " · thinking" } else { "" };
+        let th = match (*th, self.effort.as_str()) {
+            (_, e) if e.starts_with("auto") => format!(" · effort {e}"),
+            (true, "") => " · thinking".to_string(),
+            (true, e) => format!(" · thinking · effort {e}"),
+            (false, "") => String::new(),
+            (false, e) => format!(" · effort {e}"),
+        };
         if self.auto.load(Ordering::Relaxed) {
             return Row::new(YELLOW, &sanitize(&format!("  {m}{th} · {}/{} · auto (Shift+Tab) · /help", k(*t), k(*c))), w);
         }
@@ -973,9 +992,9 @@ impl Ui {
                 });
                 self.ask = Some(Ask { question, always, reply, sel: 0, since: Instant::now(), n, guarded });
             }
-            Ev::Status { tokens, ctx, model, think, base } => {
+            Ev::Status { tokens, ctx, model, think, base, effort } => {
                 self.status = (tokens, ctx, model, think);
-                self.base = base;
+                (self.base, self.effort) = (base, effort);
             }
             Ev::Info(s) => {
                 self.end_text();
@@ -1015,6 +1034,8 @@ impl Ui {
                 self.lines(RED, "✗ ", &s);
             }
             Ev::Need { need, why, reply } => self.need = Some((need, why, reply)),
+            Ev::Choose { title, items, start, reply } => self.choose = Some((title, items, start, reply)),
+            Ev::OpenSetup => self.setup = true,
             Ev::Tele(i) => self.tele_event(i),
             Ev::Done if self.exiting => {
                 self.end_text();
@@ -1114,6 +1135,8 @@ impl Ui {
             "/remember" => self.start(Cmd::Remember(arg.trim().into())),
             "/memory" => self.start(Cmd::Memory),
             "/model" if arg.trim().is_empty() => self.model_menu = true,
+            "/effort" if arg.trim().is_empty() => self.effort_menu = true,
+            "/effort" => self.start(Cmd::Effort(Some(arg.trim().to_string()))),
             "/model" => self.start(Cmd::Model(Some(arg.trim().to_string()))),
             "/api" => self.start(Cmd::Api(arg.trim().into())),
             "/setup" => self.setup = true,
@@ -1161,6 +1184,51 @@ impl Ui {
             Ok(None) => {}
             Err(e) => self.lines(RED, "✗ ", &e),
         }
+        for e in later {
+            self.event(e);
+        }
+        Ok(())
+    }
+
+    /// `/effort` tanpa argumen: menu tingkat effort.
+    fn run_effort_menu(&mut self, rx: &Receiver<Ev>) -> io::Result<()> {
+        self.erase();
+        self.flush()?;
+        let mut later = vec![];
+        let now = if self.effort.starts_with("auto") { "auto" } else if self.effort.is_empty() { "off" } else { self.effort.as_str() };
+        let r = crate::setup::effort_menu(menu_keys(rx, &mut later), now);
+        (self.w, self.h) = size(terminal::size().unwrap_or((0, 0)));
+        match r {
+            Ok(Some(e)) => self.start(Cmd::Effort(Some(e))),
+            Ok(None) => {}
+            Err(e) => self.lines(RED, "✗ ", &e),
+        }
+        for e in later {
+            self.event(e);
+        }
+        Ok(())
+    }
+
+    /// Menu pilihan dari agent. Pengguna yang sedang di Telegram: tanpa menu (agent menampilkan teks seperti dulu).
+    #[allow(clippy::type_complexity)]
+    fn run_choose(&mut self, rx: &Receiver<Ev>, (title, items, start, reply): (String, Vec<(String, String)>, usize, std::sync::mpsc::Sender<Option<Option<usize>>>)) -> io::Result<()> {
+        self.end_text();
+        if self.tele.as_ref().is_some_and(|t| t.active) {
+            let _ = reply.send(None);
+            return Ok(());
+        }
+        self.erase();
+        self.flush()?;
+        let mut later = vec![];
+        let r = crate::setup::choose_menu(menu_keys(rx, &mut later), &title, &items, start);
+        (self.w, self.h) = size(terminal::size().unwrap_or((0, 0)));
+        let _ = reply.send(Some(match r {
+            Ok(i) => i,
+            Err(e) => {
+                self.lines(RED, "✗ ", &e);
+                None
+            }
+        }));
         for e in later {
             self.event(e);
         }
@@ -1330,11 +1398,16 @@ impl Ui {
             }
             KeyCode::Tab if popup => self.accept(),
             KeyCode::BackTab => self.toggle_auto(),
+            // Teks persis nama perintah: perintah itu yang dijalankan, bukan item pertama popup (`/mode` vs `/model`).
+            KeyCode::Enter if popup && !alt && self.ed.text() != "/remember" && COMMANDS.iter().any(|(k, _)| *k == self.ed.text()) => {
+                let s = self.ed.take();
+                self.submit(s);
+            }
             KeyCode::Enter if popup && !alt => {
                 let (pick, whole) = (self.popup[self.popup_sel].0.clone(), self.ed.text());
                 self.accept();
                 // Perintah tanpa argumen langsung dijalankan.
-                if pick.starts_with('/') && !matches!(pick.as_str(), "/model" | "/api") || whole == pick {
+                if pick.starts_with('/') && pick != "/remember" || whole == pick {
                     let s = self.ed.take();
                     self.submit(s);
                 }
@@ -1375,7 +1448,7 @@ impl Ui {
 
     fn accept(&mut self) {
         let pick = self.popup[self.popup_sel].0.clone();
-        let tail = if pick.starts_with('@') || matches!(pick.as_str(), "/model" | "/api") { " " } else { "" };
+        let tail = if pick.starts_with('@') || pick == "/remember" { " " } else { "" };
         self.ed.replace_token(&format!("{pick}{tail}"));
         self.popup.clear();
     }

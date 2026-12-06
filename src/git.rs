@@ -6,6 +6,41 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// Batas file baru/berubah per snapshot (laporan pengguna 2026-12-06: snapshot menyalin semua file yang tidak di-ignore ke `.git`;
+/// folder 268 MB -> `.git` 268 MB pada giliran pertama, video 200 MB yang dibuat ulang +191 MB per giliran). `LLMY_SNAP_MAX` (MB).
+pub fn file_max() -> u64 {
+    crate::provider::env("LLMY_SNAP_MAX").and_then(|v| v.parse::<u64>().ok()).unwrap_or(10) << 20
+}
+
+/// File yang tidak ikut snapshot dari calon (path, ukuran): lebih besar dari `max`, atau melewati anggaran isi baru 10x `max`
+/// (file terkecil didahulukan). Hasil: path yang dibuang dan jumlah bytenya.
+pub fn too_big(mut c: Vec<(PathBuf, u64)>, max: u64) -> (Vec<PathBuf>, u64) {
+    c.sort();
+    c.dedup();
+    c.sort_by_key(|x| x.1);
+    let (mut used, mut out, mut bytes) = (0u64, vec![], 0u64);
+    for (p, n) in c {
+        if n > max || used + n > max * 10 {
+            bytes += n;
+            out.push(p);
+        } else {
+            used += n;
+        }
+    }
+    (out, bytes)
+}
+
+/// Snapshot sesi lain yang lebih tua dari ini dihapus saat repo dibuka; paling banyak `KEEP` sesi disimpan.
+const KEEP_DAYS: u64 = 14;
+const KEEP: usize = 30;
+
+/// Ref sesi lama yang dihapus: (nama, waktu commit ujung). Yang lebih tua dari `KEEP_DAYS`, dan di luar `KEEP` terbaru.
+fn stale(mut refs: Vec<(String, u64)>, current: &str, now: u64) -> Vec<String> {
+    refs.retain(|r| r.0 != current);
+    refs.sort_by_key(|r| std::cmp::Reverse(r.1));
+    refs.into_iter().enumerate().filter(|(i, r)| *i + 1 >= KEEP || now.saturating_sub(r.1) > KEEP_DAYS * 86_400).map(|(_, r)| r.0).collect()
+}
+
 /// Folder build yang tidak ikut snapshot walau tidak ada di `.gitignore`.
 const SKIP: [&str; 8] = ["target", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".pytest_cache"];
 
@@ -26,6 +61,8 @@ pub struct Repo {
     /// Mesin gitoxide (tanpa program `git`), bukan git CLI.
     pub gix: bool,
     cache: crate::gitx::Cache,
+    /// File yang tidak ikut snapshot terakhir karena besar: (jumlah, byte).
+    pub big: Option<(usize, u64)>,
 }
 
 /// Mesin git: `LLMY_GIT_ENGINE=gix|cli`; bawaan git CLI bila terpasang, selain itu gitoxide di dalam llmy.
@@ -49,6 +86,22 @@ fn git(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String, String
     } else {
         Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
     }
+}
+
+/// `git` dengan masukan stdin.
+fn git_in(dir: &Path, args: &[&str], env: &[(&str, &str)], input: &[u8]) -> Result<String, String> {
+    use std::io::Write;
+    let mut c = Command::new("git");
+    c.args(["-c", "core.quotepath=off"]).args(args).current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let mut ch = c.spawn().map_err(|e| format!("git tidak bisa dijalankan: {e}"))?;
+    if let Some(mut i) = ch.stdin.take() {
+        let _ = i.write_all(input);
+    }
+    let o = ch.wait_with_output().map_err(|e| e.to_string())?;
+    if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).trim_end().to_string()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
 }
 
 /// Pesan bila git tidak ada, dengan cara memasangnya.
@@ -207,12 +260,13 @@ pub fn open_with(cwd: &Path, session: &str, gix: bool) -> Result<Open, String> {
     let skip = crate::sys::state_dir().and_then(|s| std::fs::canonicalize(s).ok())
         .and_then(|s| s.strip_prefix(&root).ok().map(|p| p.to_string_lossy().replace('\\', "/")))
         .filter(|s| !s.is_empty());
-    let mut r = Repo { root, git_dir, reff, base: None, last: None, best: None, now: None, skip, gix: false, cache: Default::default() };
+    let mut r = Repo { root, git_dir, reff, base: None, last: None, best: None, now: None, skip, gix: false, cache: Default::default(), big: None };
     // Sesi yang dilanjutkan: snapshot pertama tetap isi asli.
     if let Ok(tip) = r.git(&["rev-parse", "--verify", "-q", &r.reff], &[]) {
         r.base = r.git(&["rev-list", "--max-parents=0", &tip], &[]).ok().and_then(|s| s.lines().last().map(String::from));
         r.last = Some(tip);
     }
+    r.prune();
     Ok(Open::Repo(r))
 }
 
@@ -260,15 +314,45 @@ fn open_gix(cwd: &Path, session: &str) -> Result<Open, String> {
     let git_dir = crate::gitx::git_dir(&root)?;
     let reff = session_ref(session);
     let skip = state_skip(&root);
-    let mut r = Repo { root, git_dir, reff, base: None, last: None, best: None, now: None, skip, gix: true, cache: Default::default() };
+    let mut r = Repo { root, git_dir, reff, base: None, last: None, best: None, now: None, skip, gix: true, cache: Default::default(), big: None };
     if let Some(tip) = crate::gitx::tip(&r.root, &r.reff) {
         r.base = crate::gitx::first(&r.root, &tip);
         r.last = Some(tip);
     }
+    r.prune();
     Ok(Open::Repo(r))
 }
 
 impl Repo {
+    /// Hapus ref sesi lama (`stale`). Git CLI: objeknya dibuang `git prune` di latar dengan batas umur yang sama (objek tak terjangkau
+    /// yang lebih muda, termasuk milik pengguna, tidak tersentuh). Gitoxide: hanya ref; ruangnya kembali saat `git gc`.
+    fn prune(&self) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let refs = if self.gix {
+            crate::gitx::session_refs(&self.root)
+        } else {
+            self.git(&["for-each-ref", "--format=%(refname) %(committerdate:unix)", "refs/llmy/"], &[])
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.rsplit_once(' ').and_then(|(n, t)| Some((n.to_string(), t.parse().ok()?))))
+                .collect()
+        };
+        let old = stale(refs, &self.reff, now);
+        if old.is_empty() {
+            return;
+        }
+        for r in &old {
+            let _ = if self.gix { crate::gitx::delete_ref(&self.root, r) } else { self.git(&["update-ref", "-d", r], &[]).map(|_| ()) };
+        }
+        if !self.gix {
+            let mut c = Command::new("git");
+            c.args(["prune", &format!("--expire={KEEP_DAYS}.days.ago")]).current_dir(&self.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            std::thread::spawn(move || {
+                let _ = c.status();
+            });
+        }
+    }
+
     fn git(&self, args: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
         git(&self.root, args, env)
     }
@@ -276,7 +360,7 @@ impl Repo {
     /// Simpan keadaan folder kerja sebagai commit di ref sesi. Hanya membaca index pengguna (disalin).
     pub fn snapshot(&mut self, msg: &str) -> Option<String> {
         if self.gix {
-            let c = crate::gitx::snapshot(&self.root, &self.reff, self.last.as_deref(), msg, &SKIP, self.skip.as_deref(), &mut self.cache).ok()?;
+            let c = crate::gitx::snapshot(&self.root, &self.reff, self.last.as_deref(), msg, &SKIP, self.skip.as_deref(), &mut self.cache, &mut self.big).ok()?;
             self.last = Some(c.clone());
             if self.base.is_none() {
                 self.base = Some(c.clone());
@@ -297,8 +381,27 @@ impl Repo {
         if let Some(s) = &self.skip {
             args.push(format!(":(exclude){s}"));
         }
-        let a: Vec<&str> = args.iter().map(String::as_str).collect();
-        let tree = self.git(&a, &env).and_then(|_| self.git(&["write-tree"], &env));
+        // File baru/berubah (tidak di-ignore) yang terlalu besar tidak disalin ke .git: dikecualikan lewat stdin (bisa ribuan path).
+        let mut ls: Vec<String> = ["ls-files", "-z", "-o", "-m", "--exclude-standard"].iter().map(|s| s.to_string()).collect();
+        ls.extend(args[2..].iter().cloned());
+        let l: Vec<&str> = ls.iter().map(String::as_str).collect();
+        let cand: Vec<(PathBuf, u64)> = self.git(&l, &env).unwrap_or_default().split('\0').filter(|p| !p.is_empty())
+            .filter_map(|p| std::fs::symlink_metadata(self.root.join(p)).ok().filter(|m| m.is_file()).map(|m| (PathBuf::from(p), m.len())))
+            .collect();
+        let (drop, bytes) = too_big(cand, file_max());
+        self.big = (!drop.is_empty()).then_some((drop.len(), bytes));
+        let added = if drop.is_empty() {
+            let a: Vec<&str> = args.iter().map(String::as_str).collect();
+            self.git(&a, &env)
+        } else {
+            let mut spec = String::new();
+            for a in args[3..].iter().map(String::from).chain(drop.iter().map(|p| format!(":(exclude,literal){}", p.to_string_lossy().replace('\\', "/")))) {
+                spec.push_str(&a);
+                spec.push('\0');
+            }
+            git_in(&self.root, &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], &env, spec.as_bytes())
+        };
+        let tree = added.and_then(|_| self.git(&["write-tree"], &env));
         let _ = std::fs::remove_file(&tmp);
         let tree = tree.ok()?;
         let who = [("GIT_AUTHOR_NAME", "llmy"), ("GIT_AUTHOR_EMAIL", "llmy@localhost"), ("GIT_COMMITTER_NAME", "llmy"), ("GIT_COMMITTER_EMAIL", "llmy@localhost")];
@@ -505,6 +608,47 @@ mod tests {
     }
 
     /// Snapshot gitoxide = snapshot git CLI: tree hash sama persis untuk folder yang sama, juga sesudah berubah.
+    #[test]
+    fn file_besar_dan_anggaran_snapshot() {
+        let p = |n: &str, s: u64| (PathBuf::from(n), s);
+        // Lebih dari batas per file selalu dibuang; sisanya terkecil dulu sampai 10x batas.
+        let (out, bytes) = too_big(vec![p("video", 50), p("a", 30), p("b", 40), p("c", 40), p("kecil", 1)], 40);
+        assert_eq!((out, bytes), (vec![PathBuf::from("video")], 50));
+        let (out, _) = too_big((0..12).map(|i| p(&format!("f{i:02}"), 9 + (i % 2))).collect(), 10);
+        assert_eq!(out.len(), 2, "{out:?}");
+        let day = 86_400;
+        let refs = vec![("refs/llmy/ini".to_string(), 0), ("refs/llmy/baru".into(), 100 * day), ("refs/llmy/lama".into(), 80 * day)];
+        assert_eq!(stale(refs, "refs/llmy/ini", 100 * day), vec!["refs/llmy/lama".to_string()]);
+        let many: Vec<(String, u64)> = (0..40).map(|i| (format!("refs/llmy/s{i}"), 100 * day - i)).collect();
+        assert_eq!(stale(many, "x", 100 * day).len(), 40 - KEEP + 1);
+    }
+
+    #[test]
+    fn snapshot_file_besar_tidak_disalin() {
+        if git(Path::new("."), &["--version"], &[]).is_err() {
+            return;
+        }
+        let d = repo("git-besar");
+        git(&d, &["init", "-q"], &[]).unwrap();
+        std::fs::write(d.join("a.py"), "A = 1\n").unwrap();
+        std::fs::write(d.join("data.bin"), "kecil").unwrap();
+        git(&d, &["add", "data.bin"], &[]).unwrap();
+        // Data acak (tidak termampatkan), di atas batas 10 MB: baru, dan berkas dilacak yang membesar.
+        let acak = |n: usize, s: u64| (0..n).map(|i| (crate::sys::fnv(format!("{s}{i}").as_bytes()) & 0xff) as u8).collect::<Vec<u8>>();
+        std::fs::write(d.join("video.mp4"), acak(11 << 20, 1)).unwrap();
+        std::fs::write(d.join("data.bin"), acak(11 << 20, 2)).unwrap();
+        let tree = |r: &Repo, c: &str| git(&r.root, &["rev-parse", &format!("{c}^{{tree}}")], &[]).unwrap();
+        let Open::Repo(mut cli) = open_with(&d, "cli", false).unwrap() else { panic!() };
+        let Open::Repo(mut gx) = open_with(&d, "gix", true).unwrap() else { panic!() };
+        let (c1, g1) = (cli.snapshot("awal").unwrap(), gx.snapshot("awal").unwrap());
+        assert_eq!(tree(&cli, &c1), tree(&gx, &g1), "{}", git(&d, &["ls-tree", "-r", &g1], &[]).unwrap());
+        assert!(gx.show(&g1, &d.join("a.py")).is_some() && gx.bytes(&g1, &d.join("video.mp4")).is_none());
+        assert_eq!(gx.bytes(&g1, &d.join("data.bin")).as_deref(), Some(&b"kecil"[..]), "versi index, bukan isi besar");
+        assert_eq!((cli.big.map(|b| b.0), gx.big.map(|b| b.0)), (Some(2), Some(2)));
+        let kb: u64 = git(&d, &["count-objects", "-v"], &[]).unwrap().lines().filter_map(|l| l.strip_prefix("size: ")).map(|v| v.parse::<u64>().unwrap()).sum();
+        assert!(kb < 1024, ".git membengkak: {kb} KiB");
+    }
+
     #[test]
     fn snapshot_gix_sama_dengan_git_cli() {
         if git(Path::new("."), &["--version"], &[]).is_err() {

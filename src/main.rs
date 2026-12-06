@@ -98,7 +98,9 @@ Opsi:
       --tools <cara>   auto (bawaan), native, atau text: tool lewat teks, untuk server
                        tanpa tool calling. auto mencoba native dulu (env LLMY_TOOLS)
       --think          tampilkan/aktifkan thinking
-      --effort <e>     usaha model cloud: low, medium, high, xhigh, max
+      --effort <e>     usaha model: low, medium, high, xhigh, max (Ollama: gpt-oss saja),
+                       atau auto: mulai low, naik saat uji/tool gagal atau berputar
+                       (Ollama: thinking dinyalakan). env LLMY_EFFORT
   -c, --continue       lanjutkan sesi terakhir di folder ini
   -r, --resume <id>    lanjutkan sesi tertentu
       --sessions       daftar sesi di folder ini
@@ -168,6 +170,8 @@ struct Opts {
     sub: Option<String>,
     review: Option<String>,
     vision: Option<String>,
+    /// `--effort auto` / `LLMY_EFFORT=auto`.
+    effort_auto: bool,
 }
 
 fn default_model() -> String {
@@ -191,6 +195,7 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
         flow: agent::Flow::Loop, plan: env("LLMY_PLAN").or(cfg.plan), fallback: cfg.fallback, sub: env("LLMY_SUB"),
         review: env("LLMY_REVIEW").or(cfg.review),
         vision: env("LLMY_VISION_MODEL").or(cfg.vision),
+        effort_auto: false,
     };
     let mut flow = env("LLMY_MODE").or(cfg.mode).unwrap_or("loop".into());
     if let Some(f) = env("LLMY_FALLBACK") {
@@ -200,7 +205,7 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
     let mut ctx = env("LLMY_CTX");
     let mut tools = env("LLMY_TOOLS").unwrap_or("auto".into());
     o.verify = env("LLMY_VERIFY");
-    let (mut url, mut api_key, mut think, mut effort) = (None, None, false, None);
+    let (mut url, mut api_key, mut think, mut effort) = (None, None, false, env("LLMY_EFFORT"));
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or(format!("{a} butuh nilai"));
@@ -225,7 +230,7 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
             "--think" => think = true,
             "--effort" => {
                 let e = val()?;
-                if !["low", "medium", "high", "xhigh", "max"].contains(&e.as_str()) {
+                if !["low", "medium", "high", "xhigh", "max", "auto"].contains(&e.as_str()) {
                     return Err(format!("--effort tidak mengenal `{e}`"));
                 }
                 effort = Some(e);
@@ -255,6 +260,11 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
             _ => return Err(format!("opsi tidak dikenal: {a} (lihat --help)")),
         }
     }
+    if let Some(e) = effort.as_deref().filter(|e| !["low", "medium", "high", "xhigh", "max", "auto", "off"].contains(e)) {
+        return Err(format!("LLMY_EFFORT tidak mengenal `{e}`"));
+    }
+    effort = effort.filter(|e| e != "off");
+    o.effort_auto = effort.as_deref() == Some("auto");
     o.flow = agent::Flow::parse(&flow).ok_or(format!("--mode tidak mengenal `{flow}` (loop atau bdi)"))?;
     if o.plan.as_deref() == Some("off") {
         o.plan = None;
@@ -264,7 +274,7 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
     // Dibuat belakangan: `--sessions` tidak butuh kunci API.
     Ok((o, move || {
         let mut p = Provider::with_options(&model, url, api_key, ctx, Default::default())?;
-        (p.think, p.effort) = (think, effort);
+        (p.think, p.effort) = (think, effort.filter(|e| e != "auto"));
         p.set_tools(tools);
         Ok(p)
     }))
@@ -372,6 +382,7 @@ fn main() {
     (agent.reviewers, agent.review_spec) = (reviewers, review_spec);
     // Model vision pembantu: dicari saat pertama dibutuhkan (model utama tidak bisa melihat dan tool butuh gambar).
     agent.eyes_spec = o.vision.clone().unwrap_or_default();
+    agent.effort_auto = o.effort_auto;
     let (ctx, crx) = channel();
     std::thread::spawn(move || agent.serve(crx));
     match o.prompt {

@@ -143,7 +143,7 @@ fn body(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode) -> Value {
             b["tool_choice"] = json!({"type":"none"});
         }
     }
-    if let Some(e) = &p.effort {
+    if let Some(e) = p.effort_sent() {
         b["output_config"] = json!({"effort": e});
     }
     if p.think {

@@ -46,8 +46,11 @@ fn once(
     if p.json {
         body["format"] = json!("json");
     }
-    if let Some(t) = think {
-        body["think"] = json!(t);
+    // gpt-oss: thinking bertingkat ("low"/"medium"/"high") alih-alih nyala/mati.
+    match (think, p.effort_sent()) {
+        (Some(_), Some(e)) => body["think"] = json!(e),
+        (Some(t), None) => body["think"] = json!(t),
+        (None, _) => {}
     }
     let mut out = Reply::default();
     let mut done = false;

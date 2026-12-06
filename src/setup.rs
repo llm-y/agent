@@ -1348,6 +1348,38 @@ fn with_unlisted(name: &str, fetched: Vec<String>) -> (Vec<String>, Vec<Item>) {
     (v, items)
 }
 
+/// Menu pilihan umum dari agent (`/vision`, `/review`, `/mode`, `/api`): (label, keterangan), kursor awal `start`. None = Esc.
+pub fn choose_menu(keys: Keys, title: &str, items: &[(String, String)], start: usize) -> Result<Option<usize>, String> {
+    let w = items.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0);
+    let items: Vec<Item> = items.iter().map(|(l, n)| Item { label: format!("{l:<w$}"), note: n.clone() }).collect();
+    let mut scr = Screen { out: std::io::stderr(), drawn: 0, keys };
+    let r = pick_at(&mut scr, title, "↑↓ pilih · Enter pakai · Esc batal", &items, items.len() > 12, start);
+    scr.draw(&[]);
+    r
+}
+
+/// `/effort` tanpa argumen: tingkat effort. Hasil: argumen untuk `/effort`.
+pub fn effort_menu(keys: Keys, current: &str) -> Result<Option<String>, String> {
+    const OPS: [(&str, &str); 7] = [
+        ("low", "cepat, hemat token"),
+        ("medium", "seimbang"),
+        ("high", "berpikir lebih lama"),
+        ("xhigh", "Claude dan OpenAI resmi; server lain = high"),
+        ("max", "Claude saja; lainnya = tertinggi yang diterima"),
+        ("auto", "mulai low, naik saat uji/tool gagal atau berputar"),
+        ("off", "bawaan server"),
+    ];
+    let mut scr = Screen { out: std::io::stderr(), drawn: 0, keys };
+    let items: Vec<Item> = OPS
+        .iter()
+        .map(|(l, n)| Item { label: format!("{l:<6}"), note: if *l == current { format!("● aktif · {n}") } else { n.to_string() } })
+        .collect();
+    let at = OPS.iter().position(|(l, _)| *l == current).unwrap_or(0);
+    let r = pick_at(&mut scr, "Tingkat effort", "↑↓ pilih · Enter pakai · Esc batal", &items, false, at);
+    scr.draw(&[]);
+    Ok(r?.map(|i| OPS[i].0.to_string()))
+}
+
 /// Pilihan model dari semua provider yang terpasang: model aktif, Ollama lokal, profil tersimpan (model tersimpan,
 /// saran untuk provider gratis, dan "muat daftar lengkap"), serta API resmi yang kuncinya ada di env. Daftar lengkap
 /// dari server hanya diambil bila dipilih, agar menu cepat dan tidak memakan kuota. Hasil: spesifikasi untuk `/model`.

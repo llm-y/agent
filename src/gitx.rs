@@ -130,7 +130,11 @@ fn exec(_: &std::fs::Metadata) -> bool {
 
 /// Snapshot folder kerja: tree baru, commit beridentitas llmy di atas `parent`, lalu `reff` menunjuk ke sana.
 /// Mengembalikan (commit, sama-dengan-parent). `skip_dirs`: nama folder build; `skip`: path relatif folder state llmy.
-pub fn snapshot(root: &Path, reff: &str, parent: Option<&str>, msg: &str, skip_dirs: &[&str], skip: Option<&str>, cache: &mut Cache) -> R<String> {
+/// File yang isinya belum jadi objek: (path, mode, ukuran, mtime ns, symlink, entri index).
+type Pending = (PathBuf, u32, u64, u128, bool, Option<(u32, ObjectId)>);
+
+#[allow(clippy::too_many_arguments)]
+pub fn snapshot(root: &Path, reff: &str, parent: Option<&str>, msg: &str, skip_dirs: &[&str], skip: Option<&str>, cache: &mut Cache, big: &mut Option<(usize, u64)>) -> R<String> {
     let repo = open(root)?;
     let index = repo.index_or_empty().map_err(e)?;
     let index_mtime = std::fs::metadata(repo.git_dir().join("index")).ok().map_or(0, |m| mtime_ns(&m));
@@ -158,6 +162,8 @@ pub fn snapshot(root: &Path, reff: &str, parent: Option<&str>, msg: &str, skip_d
     // Folder yang dilewati tanpa ditelusuri: file yang dilacak di dalamnya tetap ikut seperti di index (seperti
     // `git add -A` dengan pathspec exclude atas index salinan).
     let mut skipped: Vec<PathBuf> = vec![];
+    // Isi yang belum ada di objek: diputuskan sesudah penelusuran (`git::too_big`), baru ditulis.
+    let mut pending: Vec<Pending> = vec![];
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(root.join(&rel)) else { continue };
@@ -214,19 +220,33 @@ pub fn snapshot(root: &Path, reff: &str, parent: Option<&str>, msg: &str, skip_d
                 cache.insert(r, (size, ns, mode, t.1));
                 continue;
             }
-            let data = if ft.is_symlink() {
-                let l = std::fs::read_link(root.join(&r)).map_err(e)?;
-                l.to_string_lossy().replace('\\', "/").into_bytes()
-            } else {
-                match std::fs::read(root.join(&r)) {
-                    Ok(d) => d,
-                    Err(_) => continue,
-                }
-            };
-            let id = repo.write_blob(&data).map_err(e)?.detach();
-            files.insert(r.clone(), (mode, id));
-            cache.insert(r, (size, ns, mode, id));
+            pending.push((r, mode, size, ns, ft.is_symlink(), t.map(|t| (t.0, t.1))));
         }
+    }
+    let cand = pending.iter().filter(|p| !p.4).map(|p| (p.0.clone(), p.2)).collect();
+    let (drop, bytes) = crate::git::too_big(cand, crate::git::file_max());
+    *big = (!drop.is_empty()).then_some((drop.len(), bytes));
+    let drop: std::collections::HashSet<PathBuf> = drop.into_iter().collect();
+    for (r, mode, size, ns, link, t) in pending {
+        if drop.contains(&r) {
+            // Terlalu besar: yang dilacak tetap versi index (seperti pathspec exclude), yang baru tidak ikut.
+            if let Some(t) = t {
+                files.insert(r, t);
+            }
+            continue;
+        }
+        let data = if link {
+            let l = std::fs::read_link(root.join(&r)).map_err(e)?;
+            l.to_string_lossy().replace('\\', "/").into_bytes()
+        } else {
+            match std::fs::read(root.join(&r)) {
+                Ok(d) => d,
+                Err(_) => continue,
+            }
+        };
+        let id = repo.write_blob(&data).map_err(e)?.detach();
+        files.insert(r.clone(), (mode, id));
+        cache.insert(r, (size, ns, mode, id));
     }
     if !skipped.is_empty() {
         let skipped: std::collections::HashSet<PathBuf> = skipped.into_iter().collect();
@@ -387,4 +407,24 @@ pub fn stat(root: &Path, a: &str, b: &str) -> R<String> {
     let n = rows.len();
     s.push(format!(" {n} file{} changed, {ins} insertion{}(+), {del} deletion{}(-)", if n == 1 { "" } else { "s" }, if ins == 1 { "" } else { "s" }, if del == 1 { "" } else { "s" }));
     Ok(s.join("\n"))
+}
+
+/// Ref sesi llmy (`refs/llmy/*`) dengan waktu commit ujungnya (detik Unix).
+pub fn session_refs(root: &Path) -> Vec<(String, u64)> {
+    let Ok(repo) = open(root) else { return vec![] };
+    let Ok(plat) = repo.references() else { return vec![] };
+    let Ok(it) = plat.prefixed("refs/llmy/") else { return vec![] };
+    it.flatten()
+        .filter_map(|mut r| {
+            let name = r.name().as_bstr().to_string();
+            let t = r.peel_to_commit().ok()?.time().ok()?.seconds;
+            Some((name, t.max(0) as u64))
+        })
+        .collect()
+}
+
+/// Hapus satu ref.
+pub fn delete_ref(root: &Path, name: &str) -> R<()> {
+    let repo = open(root)?;
+    repo.find_reference(name).map_err(e)?.delete().map_err(e)
 }

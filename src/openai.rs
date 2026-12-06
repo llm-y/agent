@@ -89,7 +89,7 @@ pub fn chat(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode, cancel: &Ca
     if let Some(n) = p.out_cap.filter(|_| !with_tools) {
         body["max_tokens"] = json!(n);
     }
-    if let Some(e) = &p.effort {
+    if let Some(e) = p.effort_sent() {
         body["reasoning_effort"] = json!(e);
     }
     if p.no_think {
