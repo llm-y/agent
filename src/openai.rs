@@ -5,6 +5,9 @@ use crate::http::{self, Fail, Req};
 use crate::provider::{Delta, Mode, Provider, Reply, sse};
 use serde_json::{Value, json};
 
+/// `max_tokens` untuk Cloudflare (diterima semua model Text Generation di W09).
+const CLOUDFLARE_MAX: u64 = 8192;
+
 pub const BASE: &str = "https://api.openai.com/v1";
 
 /// Riwayat netral -> format OpenAI. Hasil tool dipasangkan menurut urutan.
@@ -86,7 +89,10 @@ pub fn chat(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode, cancel: &Ca
     if let Some(t) = p.temperature {
         body["temperature"] = json!(t);
     }
-    if let Some(n) = p.out_cap.filter(|_| !with_tools) {
+    // Cloudflare Workers AI memotong keluaran di 256 token bila `max_tokens` tidak dikirim (W09, 2026-12-06): `write` file panjang
+    // berakhir "Jawaban terpotong" di setiap percobaan. Dikenali dari alamatnya (`/accounts/<id>/ai/v1`).
+    let cloudflare = p.base.contains("/accounts/") && p.base.ends_with("/ai/v1");
+    if let Some(n) = p.out_cap.filter(|_| !with_tools).or(cloudflare.then_some(CLOUDFLARE_MAX)) {
         body["max_tokens"] = json!(n);
     }
     if let Some(e) = p.effort_sent() {

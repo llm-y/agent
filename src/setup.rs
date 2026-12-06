@@ -110,7 +110,7 @@ pub const FREE: [Free; 11] = [
         only_free: false, unlisted: true, note: "gratis hanya glm-4.5-flash, glm-4.7-flash, glm-4.6v-flash (sering sibuk, 429); model lain berbayar",
     },
     Free {
-        name: "bigmodel", kind: Kind::OpenAi, env: &["ZHIPU_API_KEY", "BIGMODEL_API_KEY"], keyless: false,
+        name: "bigmodel", kind: Kind::OpenAi, env: &["ZHIPU_API_KEY", "BIGMODEL_API_KEY", "ZAI_API_KEY", "Z_AI_API_KEY"], keyless: false,
         label: "Zhipu BigModel (Tiongkok)", base: "https://open.bigmodel.cn/api/paas/v4", list: None, check: None, public_list: false,
         key_url: "https://bigmodel.cn/usercenter/proj-mgmt/apikeys", key_hint: "",
         // glm-4-flash-250414 dibuang: "模型不存在" (model tidak ada), dicek 2026-12-03.
@@ -1471,7 +1471,9 @@ mod tests {
         let specs: Vec<&str> = got.iter().map(|g| g.0.as_str()).collect();
         assert!(specs.contains(&"zai/glm-4.5-flash") && specs.contains(&"zai/glm-4.7-flash") && specs.contains(&"zai/…"), "{specs:?}");
         assert!(!specs.iter().any(|s| s.starts_with("groq/")), "profil tersimpan tidak digandakan");
-        assert!(!specs.iter().any(|s| s.starts_with("bigmodel/")), "tanpa kunci tidak tampil");
+        assert!(!specs.iter().any(|s| s.starts_with("cerebras/")), "tanpa kunci tidak tampil");
+        // Kunci Z.ai diterima BigModel (W09: kunci palsu 1000, kunci Z.ai 1305 "ramai"): keduanya Zhipu.
+        assert!(specs.contains(&"bigmodel/glm-4.5-flash"), "{specs:?}");
         let (v, items) = with_unlisted("zai", vec!["glm-5".into(), "glm-4.7-flash".into()]);
         assert_eq!(v, ["glm-4.5-flash", "glm-4.6v-flash", "glm-5", "glm-4.7-flash"]);
         assert!(items[0].note.contains("gratis"));
