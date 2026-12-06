@@ -156,12 +156,16 @@ fn wrap(spans: &[Span], width: usize, first: Span, rest: &str) -> Vec<Row> {
     }
 }
 
-/// Markdown ringan per baris: judul, pagar kode, `kode`, **tebal**.
+/// Markdown ringan per baris: judul, pagar kode (jadi garis berlabel bahasa), daftar (•), kutipan (│), garis pemisah, `kode`,
+/// **tebal**. Tabel ditangani `table` (perlu semua barisnya).
 fn markdown(line: &str, in_code: &mut bool) -> Vec<Span> {
     let t = line.trim_start();
+    let lead = &line[..line.len() - t.len()];
     if t.starts_with("```") {
         *in_code = !*in_code;
-        return vec![(DIM, line.into())];
+        let lang = t.trim_start_matches('`').trim();
+        let bar = if *in_code && !lang.is_empty() { format!("{lead}── {lang} ──") } else { format!("{lead}────") };
+        return vec![(DIM, bar)];
     }
     if *in_code {
         return vec![(CYAN, line.into())];
@@ -169,6 +173,26 @@ fn markdown(line: &str, in_code: &mut bool) -> Vec<Span> {
     if t.starts_with('#') && t.trim_start_matches('#').starts_with(' ') {
         return vec![(BOLD, t.trim_start_matches('#').trim().into())];
     }
+    if t.len() >= 3 && ["-", "*", "_"].iter().any(|m| t.chars().all(|c| c.to_string() == *m)) {
+        return vec![(DIM, "─".repeat(24))];
+    }
+    if let Some(r) = t.strip_prefix("> ").or((t == ">").then_some("")) {
+        let mut v = vec![(DIM, format!("{lead}│ "))];
+        v.extend(inline(r));
+        return v;
+    }
+    for m in ["- ", "* ", "+ "] {
+        if let Some(r) = t.strip_prefix(m) {
+            let mut v = vec![("", format!("{lead}• "))];
+            v.extend(inline(r));
+            return v;
+        }
+    }
+    inline(line)
+}
+
+/// `kode` dan **tebal** di dalam satu baris.
+fn inline(line: &str) -> Vec<Span> {
     let mut v: Vec<Span> = vec![];
     let mut rest = line;
     while let Some(i) = rest.find(['`', '*']) {
@@ -195,6 +219,110 @@ fn markdown(line: &str, in_code: &mut bool) -> Vec<Span> {
     }
     v.push(("", rest.into()));
     v
+}
+
+/// Baris tabel Markdown (`| a | b |`).
+fn table_line(l: &str) -> bool {
+    let t = l.trim();
+    t.len() > 1 && t.starts_with('|') && t[1..].contains('|')
+}
+
+/// Sel satu baris tabel: `|` di dalam `kode` atau `\|` bukan pemisah.
+fn cells(l: &str) -> Vec<String> {
+    let t = l.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = if t.ends_with('|') && !t.ends_with("\\|") { &t[..t.len() - 1] } else { t };
+    let (mut out, mut cur, mut code, mut esc) = (vec![], String::new(), false, false);
+    for c in t.chars() {
+        if esc {
+            if c != '|' {
+                cur.push('\\');
+            }
+            cur.push(c);
+            esc = false;
+            continue;
+        }
+        match c {
+            '\\' => esc = true,
+            '`' => {
+                code = !code;
+                cur.push(c);
+            }
+            '|' if !code => out.push(std::mem::take(&mut cur).trim().to_string()),
+            _ => cur.push(c),
+        }
+    }
+    if esc {
+        cur.push('\\');
+    }
+    out.push(cur.trim().to_string());
+    out
+}
+
+/// Sel baris pemisah (`---`, `:--`, `--:`, `:-:`): 0 kiri, 1 tengah, 2 kanan.
+fn sep_cell(c: &str) -> Option<u8> {
+    let core = c.trim_start_matches(':').trim_end_matches(':');
+    (!core.is_empty() && core.chars().all(|x| x == '-'))
+        .then_some(match (c.starts_with(':'), c.ends_with(':')) {
+            (true, true) => 1,
+            (false, true) => 2,
+            _ => 0,
+        })
+}
+
+/// Tabel Markdown dengan garis kotak (permintaan pengguna 2026-12-06: tabel tampil mentah). Kolom selebar isinya; bila melebihi
+/// `width`, kolom terlebar disempitkan dan selnya dibungkus. None: bukan tabel (baris kedua bukan pemisah) atau terlalu sempit
+/// (kolom < 4): dicetak sebagai teks biasa. Baris pertama memakai `first` (penanda "● "), lainnya `rest`.
+fn table(lines: &[String], width: usize, first: &str, rest: &str) -> Option<Vec<Row>> {
+    let rows: Vec<Vec<String>> = lines.iter().map(|l| cells(l)).collect();
+    let align: Vec<u8> = rows.get(1)?.iter().map(|c| sep_cell(c)).collect::<Option<_>>()?;
+    let data: Vec<&Vec<String>> = rows.iter().skip(2).filter(|r| !r.iter().all(|c| sep_cell(c).is_some())).collect();
+    let all: Vec<&Vec<String>> = std::iter::once(&rows[0]).chain(data.iter().copied()).collect();
+    let n = all.iter().map(|r| r.len()).max()?.max(align.len());
+    let plain = |c: &str| sw(&inline(c).into_iter().map(|x| x.1).collect::<String>());
+    let mut w: Vec<usize> = (0..n).map(|j| all.iter().map(|r| r.get(j).map_or(0, |c| plain(c))).max().unwrap_or(0).max(1)).collect();
+    let avail = width.saturating_sub(sw(rest) + 3 * n + 1);
+    while w.iter().sum::<usize>() > avail {
+        let (j, m) = w.iter().copied().enumerate().max_by_key(|x| x.1)?;
+        if m <= 4 {
+            return None;
+        }
+        w[j] = m - 1;
+    }
+    let border = |l: &str, m: &str, r: &str| -> String { format!("{DIM}{l}{}{r}{RST}", w.iter().map(|x| "─".repeat(x + 2)).collect::<Vec<_>>().join(m)) };
+    let total = sw(rest) + w.iter().sum::<usize>() + 3 * n + 1;
+    let mut out = vec![Row { s: format!("{first}{}", border("┌", "┬", "┐")), w: total }];
+    for (i, r) in all.iter().enumerate() {
+        let wrapped: Vec<Vec<Row>> = (0..n)
+            .map(|j| {
+                let mut sp = inline(r.get(j).map_or("", String::as_str));
+                if i == 0 {
+                    sp.iter_mut().filter(|x| x.0.is_empty()).for_each(|x| x.0 = BOLD);
+                }
+                if sp.iter().all(|x| x.1.is_empty()) { vec![Row::default()] } else { wrap(&sp, w[j], ("", String::new()), "") }
+            })
+            .collect();
+        let h = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+        for k in 0..h {
+            let mut s = format!("{rest}{DIM}│{RST}");
+            for j in 0..n {
+                let c = wrapped[j].get(k).cloned().unwrap_or_default();
+                let pad = w[j].saturating_sub(c.w);
+                let (a, b) = match align.get(j).copied().unwrap_or(0) {
+                    1 => (pad / 2, pad - pad / 2),
+                    2 => (pad, 0),
+                    _ => (0, pad),
+                };
+                s += &format!(" {}{}{} {DIM}│{RST}", " ".repeat(a), c.s, " ".repeat(b));
+            }
+            out.push(Row { s, w: total });
+        }
+        if i == 0 {
+            out.push(Row { s: format!("{rest}{}", border("├", "┼", "┤")), w: total });
+        }
+    }
+    out.push(Row { s: format!("{rest}{}", border("└", "┴", "┘")), w: total });
+    Some(out)
 }
 
 /// Sebagian pengelola sesi (mis. `s`) melaporkan 0x0 sebelum klien tersambung.
@@ -296,6 +424,8 @@ struct Ui {
     partial: String,
     in_text: bool,
     in_code: bool,
+    /// Baris tabel Markdown yang sedang mengalir: dicetak sekaligus saat tabel selesai (lebar kolom butuh semua baris).
+    table: Vec<String>,
     answer: String,
     last_answer: String,
     thought: usize,
@@ -428,7 +558,7 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
         w, h, live: vec![], hist: Default::default(), cur: (0, 0), drawn: false, out: String::new(),
         ed: Editor::default(), busy: false, started: Instant::now(), queue: VecDeque::new(), ask: None,
         popup: vec![], popup_sel: 0, popup_off: false, files: None, exit_hint: None,
-        partial: String::new(), in_text: false, in_code: false, answer: String::new(), last_answer: String::new(),
+        partial: String::new(), in_text: false, in_code: false, table: vec![], answer: String::new(), last_answer: String::new(),
         thought: 0, tool: None, status: (0, 1, String::new(), false),
         cwd, cancel: cancel.clone(), cmd, auto, quit: false, setup: false, task: String::new(),
         title: title_on().then(String::new), model_menu: false, effort_menu: false, choose: None, effort: String::new(), base: String::new(), tele, need: None, exiting: false, asked: false,
@@ -632,6 +762,10 @@ impl Ui {
     fn compose(&self) -> (Vec<Row>, (usize, usize)) {
         let w = self.w - 1;
         let mut top: Vec<Row> = vec![];
+        // Tabel yang belum selesai tampil apa adanya (redup) di area bawah sampai bisa digambar.
+        for l in &self.table {
+            top.extend(wrap(&[(DIM, l.clone())], w, ("", "  ".into()), "  "));
+        }
         if !self.partial.is_empty() {
             let mut code = self.in_code;
             let first = if self.in_text { "  " } else { "● " };
@@ -910,6 +1044,31 @@ impl Ui {
     }
 
     fn commit(&mut self, l: &str) {
+        if !self.in_code && table_line(l) {
+            self.table.push(l.to_string());
+            return;
+        }
+        self.flush_table();
+        self.commit_line(l);
+    }
+
+    /// Tabel yang tertahan: digambar dengan garis kotak, atau sebagai baris biasa bila bukan tabel / terlalu sempit.
+    fn flush_table(&mut self) {
+        if self.table.is_empty() {
+            return;
+        }
+        let lines = std::mem::take(&mut self.table);
+        let first = if self.in_text { "  " } else { "● " };
+        match table(&lines, self.w - 1, first, "  ") {
+            Some(rows) => {
+                self.in_text = true;
+                self.print(rows);
+            }
+            None => lines.iter().for_each(|l| self.commit_line(l)),
+        }
+    }
+
+    fn commit_line(&mut self, l: &str) {
         let first = if self.in_text { "  " } else { "● " };
         self.in_text = true;
         let spans = markdown(l, &mut self.in_code);
@@ -922,6 +1081,7 @@ impl Ui {
         if !l.trim().is_empty() {
             self.commit(l.trim_end());
         }
+        self.flush_table();
         if self.in_text {
             self.blank();
         }
@@ -1566,6 +1726,55 @@ mod tests {
             let t: String = markdown(s, &mut false).into_iter().map(|x| x.1).collect();
             assert_eq!(t, want);
         }
+    }
+
+    fn polos(rows: &[Row]) -> Vec<String> {
+        let re = regex_lite::Regex::new("\x1b\\[[0-9;]*m").unwrap();
+        rows.iter().map(|r| re.replace_all(&r.s, "").into_owned()).collect()
+    }
+
+    #[test]
+    fn tabel_markdown_digambar() {
+        let l = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let t = table(&l(&["| Nama | Jumlah | Ket |", "|:---|---:|:-:|", "| apel | 3 | `a|b` |", "| jeruk \\| bali | 12 | **x** |"]), 80, "● ", "  ").unwrap();
+        let p = polos(&t);
+        for x in &p {
+            println!("{x}");
+        }
+        assert_eq!(p[0], "● ┌──────────────┬────────┬─────┐");
+        assert_eq!(p[1], "  │ Nama         │ Jumlah │ Ket │");
+        assert_eq!(p[2], "  ├──────────────┼────────┼─────┤");
+        // Rata kanan (---:) dan tengah (:-:); `|` di dalam kode dan \| bukan pemisah kolom.
+        assert_eq!(p[3], "  │ apel         │      3 │ a|b │");
+        assert_eq!(p[4], "  │ jeruk | bali │     12 │  x  │");
+        assert_eq!(p[5], "  └──────────────┴────────┴─────┘");
+        assert!(t.iter().all(|r| r.w == sw(&polos(std::slice::from_ref(r))[0])), "lebar Row = lebar tampil");
+        // Terlalu lebar: kolom terlebar disempitkan, selnya dibungkus; tidak ada baris melebihi lebar.
+        let t = table(&l(&["| a | b |", "|---|---|", "| satu dua tiga empat lima enam tujuh delapan | x |"]), 30, "  ", "  ").unwrap();
+        let p = polos(&t);
+        for x in &p {
+            println!("{x}");
+        }
+        assert!(p.len() > 5 && p.iter().all(|x| sw(x) <= 30), "{p:?}");
+        assert!(p.join(" ").contains("delapan"));
+        // Bukan tabel (tanpa baris pemisah), atau terlalu sempit: None.
+        assert!(table(&l(&["| a | b |", "| c | d |"]), 80, "", "").is_none());
+        assert!(table(&l(&["| a | b | c | d | e |", "|---|---|---|---|---|", "| xxxxx | xxxxx | xxxxx | xxxxx | xxxxx |"]), 20, "", "").is_none());
+    }
+
+    #[test]
+    fn markdown_blok() {
+        let t = |s: &str, code: &mut bool| markdown(s, code).into_iter().map(|x| x.1).collect::<String>();
+        let mut c = false;
+        assert_eq!(t("```rust", &mut c), "── rust ──");
+        assert!(c);
+        assert_eq!(t("let a = 1;", &mut c), "let a = 1;");
+        assert_eq!(t("```", &mut c), "────");
+        assert!(!c);
+        assert_eq!(t("  - butir **penting**", &mut c), "  • butir penting");
+        assert_eq!(t("> kutipan", &mut c), "│ kutipan");
+        assert_eq!(t("---", &mut c), "─".repeat(24));
+        assert_eq!(t("2 * 3", &mut c), "2 * 3");
     }
 
     #[test]
