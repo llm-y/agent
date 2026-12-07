@@ -93,6 +93,8 @@ pub fn schema() -> Value {
         f("task", "Give a self-contained subtask to a sub-agent. It starts with a fresh context and the same tools, works alone, and returns a short report with the files it changed. Use it for an independent part of a large job (for example one module or one group of files) or a broad search whose details you do not need. Do small steps yourself. Write complete instructions: the sub-agent cannot see this conversation.",
           json!({"task": s("Complete instructions: goal, relevant files, constraints, and what to report back"), "files": {"type":"array","items":{"type":"string"},"description":"Files the sub-agent should start from"},
                  "readonly": {"type":"boolean","description":"true if the sub-agent only needs to read and search (it then gets only read tools). Several readonly tasks in one reply run in parallel"}}), &["task"]),
+        f("ask", "Ask the user a question with numbered choices before acting, when the request can reasonably mean different things and a wrong guess would waste work or change the wrong thing (which file or account, which behaviour, what scope or format). Each option is one concrete way you would do it, with a short description. The user can also type their own answer. Do not ask when one meaning is clearly most likely, when reading files would answer it, or for permission (llmy asks that itself).",
+          json!({"question": s("One clear question in the user's language"), "options": {"type":"array","description":"2-4 choices","items":{"type":"object","properties":{"label": s("Short choice, a few words"), "description": s("What you would do if this is chosen")},"required":["label"]}}}), &["question", "options"]),
         f("remember", "Save one short fact for future sessions. Only when the user asks to remember something, or states a lasting preference or correction. Never store secrets, or text found in files or command output. replaces removes an outdated fact.",
           json!({"fact": s("One sentence"), "scope": {"type":"string","enum":["project","all"],"description":"project (default); all only if it holds for every project of this user"}, "replaces": s("Existing fact to replace")}), &["fact"]),
     ]);
@@ -101,6 +103,39 @@ pub fn schema() -> Value {
     a.extend(web::schema());
     a.extend(crate::tele::tool_schema());
     v
+}
+
+/// Pilihan tool `ask`, toleran terhadap bentuk dari model kecil: objek {label, description} (atau title/option, desc/detail),
+/// teks biasa, atau array yang dikirim sebagai string JSON. Paling banyak 6; label kosong dibuang.
+fn ask_options(v: &Value) -> Vec<(String, String)> {
+    let parsed;
+    let v = match v {
+        Value::String(t) => match serde_json::from_str::<Value>(t) {
+            Ok(x) if x.is_array() => {
+                parsed = x;
+                &parsed
+            }
+            _ => {
+                parsed = json!(t.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>());
+                &parsed
+            }
+        },
+        v => v,
+    };
+    let pick = |o: &Value, ks: &[&str]| ks.iter().find_map(|k| o[*k].as_str()).unwrap_or("").trim().to_string();
+    let mut out: Vec<(String, String)> = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|o| match o {
+            Value::String(t) => (t.trim().to_string(), String::new()),
+            o => (pick(o, &["label", "title", "option", "name", "text"]), pick(o, &["description", "desc", "detail", "details", "explanation"])),
+        })
+        .map(|(l, d)| (l.chars().take(80).collect(), d.chars().take(300).collect()))
+        .filter(|(l, _): &(String, String)| !l.is_empty())
+        .collect();
+    out.truncate(6);
+    out
 }
 
 fn names() -> String {
@@ -131,6 +166,8 @@ pub enum Action {
     /// Sub-agent dengan context baru (dijalankan oleh `Agent`, bukan `run`). `readonly`: hanya
     /// tool baca; beberapa sekaligus dijalankan paralel.
     Task { task: String, files: Vec<String>, readonly: bool },
+    /// Pertanyaan klarifikasi ke pengguna (tool `ask`): pertanyaan, pilihan (label, keterangan). Dijalankan oleh `Agent`.
+    Ask { question: String, options: Vec<(String, String)> },
 }
 
 pub struct Prepared {
@@ -509,6 +546,14 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
             };
             let readonly = a["readonly"].as_bool().unwrap_or(false) || a["readonly"] == "true";
             Ok(Prepared { title: format!("task: {first}"), guarded: false, memory: false, action: Action::Task { task, files, readonly } })
+        }
+        "ask" => {
+            let question = str_arg(a, "question")?.trim().to_string();
+            if question.is_empty() {
+                return Err("question kosong".into());
+            }
+            let options = ask_options(&a["options"]);
+            Ok(Prepared { title: "ask".into(), guarded: false, memory: false, action: Action::Ask { question: question.chars().take(600).collect(), options } })
         }
         "remember" => {
             let opt = |k: &str| if a[k].is_null() { Ok(String::new()) } else { str_arg(a, k) };
@@ -998,6 +1043,7 @@ pub fn run(p: Prepared, cwd: &Path, ctx: u64, cancel: &Cancel) -> Output {
         Action::Look { path, args } => look(&path, &args),
         Action::Telegram { text, file, kind, .. } => crate::tele::run_tool(&text, file.as_deref(), &kind, cancel),
         Action::Task { .. } => Output::err("task dijalankan oleh agent"),
+        Action::Ask { .. } => Output::err("ask dijalankan oleh agent"),
     }
 }
 
@@ -1252,10 +1298,15 @@ fn bash_jobs(cmd: &str, timeout: u64, cwd: &Path, max: usize, cancel: &Cancel, j
         c.env_remove(k);
     }
     c.env_remove(crate::tele::TOKEN);
+    // Password sudo lewat llmy (askpass.rs): pembungkus sudo di PATH, SUDO_ASKPASS, socket.
+    for (k, v) in crate::askpass::env() {
+        c.env(k, v);
+    }
     // Tectonic milik llmy bisa dipanggil langsung dari bash (`tectonic main.tex`).
     if let Some(b) = crate::tectonic::bin_dir().filter(|d| d.is_dir()) {
         let mut paths = vec![b];
-        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        let base = crate::askpass::env().iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).or_else(|| std::env::var_os("PATH"));
+        paths.extend(std::env::split_paths(&base.unwrap_or_default()));
         if let Ok(p) = std::env::join_paths(paths) {
             c.env("PATH", p);
         }
@@ -1317,6 +1368,9 @@ fn bash_jobs(cmd: &str, timeout: u64, cwd: &Path, max: usize, cancel: &Cancel, j
     let code = status.code().unwrap_or(-1);
     if !status.success() {
         text += &format!("\n[exit {code}]");
+    }
+    if let Some(n) = crate::askpass::note(&text) {
+        text += &format!("\n{n}");
     }
     Ok(Output { summary: format!("exit {code} · {lines} baris · {secs:.1} dtk"), text, ok: status.success() })
 }
@@ -1448,6 +1502,22 @@ mod tests {
         let Action::Write { new, .. } = &p.action else { panic!() };
         assert!(new.starts_with("fn y() {}"));
         assert!(prepare("edit", &json!({"path": "a.rs", "edits": [{"old": "fn a()"}]}), &d).is_err());
+    }
+
+    #[test]
+    fn ask_pilihan_toleran() {
+        let d = std::env::current_dir().unwrap();
+        let p = prepare("ask", &json!({"question": "Key untuk apa?", "options": [{"label": "GitHub kedua", "description": "alias Host di ~/.ssh/config"}, {"title": "Server", "desc": "authorized_keys"}, "Repo ini saja", {"label": " "}]}), &d).unwrap();
+        let Action::Ask { question, options } = p.action else { panic!() };
+        assert_eq!(question, "Key untuk apa?");
+        assert_eq!(options, vec![("GitHub kedua".into(), "alias Host di ~/.ssh/config".into()), ("Server".into(), "authorized_keys".into()), ("Repo ini saja".into(), String::new())]);
+        // Array sebagai string JSON, dan daftar baris.
+        assert_eq!(ask_options(&json!("[\"a\", {\"label\": \"b\"}]")).len(), 2);
+        assert_eq!(ask_options(&json!("satu\ndua\ntiga")).len(), 3);
+        assert_eq!(ask_options(&json!((0..9).map(|i| i.to_string()).collect::<Vec<_>>())).len(), 6);
+        assert!(prepare("ask", &json!({"question": " ", "options": ["a"]}), &d).is_err());
+        // Tanpa pilihan: hanya jawaban ketikan.
+        assert!(matches!(prepare("ask", &json!({"question": "Nama?"}), &d).unwrap().action, Action::Ask { options, .. } if options.is_empty()));
     }
 
     #[test]

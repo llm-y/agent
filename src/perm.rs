@@ -38,7 +38,7 @@ impl Perm {
             _ if self.is_all() && (p.memory || !p.guarded) => true,
             Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Job { .. } | Action::Pdf { .. } | Action::Look { .. } => !p.guarded,
             // Tiap tool sub-agent ditanya sendiri.
-            Action::Task { .. } => true,
+            Action::Task { .. } | Action::Ask { .. } => true,
             Action::Web { .. } => self.allow_web,
             Action::Telegram { .. } => self.allow_telegram && !p.guarded,
             // Memori untuk semua proyek tidak ikut izin edit folder ini.
@@ -53,7 +53,7 @@ impl Perm {
         match &p.action {
             _ if p.memory => Some("Ya, selalu simpan memori selama sesi"),
             _ if p.guarded => None,
-            Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Job { .. } | Action::Pdf { .. } | Action::Look { .. } | Action::Task { .. } => None,
+            Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Job { .. } | Action::Pdf { .. } | Action::Look { .. } | Action::Task { .. } | Action::Ask { .. } => None,
             Action::Web { .. } => Some("Ya, selalu untuk akses internet selama sesi"),
             Action::Telegram { .. } => Some("Ya, selalu untuk kirim ke Telegram saya selama sesi"),
             Action::Write { .. } => Some("Ya, selalu untuk edit di folder ini selama sesi"),
@@ -65,7 +65,7 @@ impl Perm {
         match &p.action {
             _ if p.memory => self.allow_memory = true,
             _ if p.guarded => {}
-            Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Job { .. } | Action::Pdf { .. } | Action::Look { .. } | Action::Task { .. } => {}
+            Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Job { .. } | Action::Pdf { .. } | Action::Look { .. } | Action::Task { .. } | Action::Ask { .. } => {}
             Action::Web { .. } => self.allow_web = true,
             Action::Telegram { .. } => self.allow_telegram = true,
             Action::Write { .. } => self.allow_edit = true,

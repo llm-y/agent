@@ -77,11 +77,22 @@ pub fn kill_tree(pid: u32) {
         .status();
 }
 
+/// `bash` di sesi sendiri (`setsid`, juga pemimpin grup proses: `kill_tree` tetap kena semua anaknya), tanpa terminal pengendali:
+/// `sudo`, `ssh`, editor yang membuka /dev/tty dulu menulis ke terminal llmy lalu berhenti (SIGTTIN, grup latar) selamanya
+/// (2026-12-08, `sudo` macet di status T). Kini gagal cepat, atau sudo meminta password lewat llmy (`askpass.rs`).
 #[cfg(unix)]
 pub fn shell() -> Command {
     use std::os::unix::process::CommandExt;
     let mut c = Command::new("bash");
-    c.process_group(0);
+    // SAFETY: setsid aman dipanggil di antara fork dan exec (async-signal-safe), tanpa alokasi.
+    unsafe {
+        c.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     c
 }
 

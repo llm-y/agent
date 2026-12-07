@@ -60,6 +60,16 @@ pub enum Ev {
     /// Menu pilihan (`Agent::choose`): (label, keterangan); kursor awal `start`. Balasan None = menu tidak bisa ditampilkan
     /// (pengguna sedang di Telegram), Some(None) = Esc.
     Choose { title: String, items: Vec<(String, String)>, start: usize, reply: Sender<Option<Option<usize>>> },
+    /// Pertanyaan klarifikasi dari model (tool `ask`): pertanyaan, pilihan (label, keterangan). Balasan None = menu tidak bisa
+    /// ditampilkan (pengguna sedang di Telegram), Some(None) = Esc.
+    Question { question: String, options: Vec<(String, String)>, reply: Sender<Option<Option<crate::setup::Reply>>> },
+    /// Password untuk sudo dari `bash` (`askpass.rs`): prompt sudo, perintah yang akan jalan sebagai root, percobaan ke-n.
+    /// Balasan None = dibatalkan. Password tidak pernah lewat agent atau model. Hanya dibuat di Linux.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Secret { prompt: String, cmd: String, attempt: u32, reply: Sender<Option<String>> },
+    /// Jawaban akhir giliran ini berupa pertanyaan dengan pilihan bernomor (`tanya::parse`), tanpa file berubah: UI menawarkannya
+    /// sebagai menu saat giliran selesai bila pengguna belum mengetik pesan berikutnya.
+    Choices(Vec<(String, String)>),
     /// Buka menu `llmy setup` (dari menu `/api`: tambah provider).
     OpenSetup,
     Done,
@@ -211,6 +221,8 @@ pub struct Agent {
     pub effort_auto: bool,
     /// Pemberitahuan file besar yang tidak ikut snapshot sudah ditampilkan.
     big_told: bool,
+    /// Pertanyaan `ask` di giliran ini (maks. `ASK_MAX`).
+    asked: u32,
     /// Batas waktu proses (`LLMY_BUDGET`, detik): pada 80% model diminta menyelesaikan. Mulai dihitung saat
     /// Agent dibuat; untuk `-p` di benchmark, sama dengan batas waktu pemanggil.
     pub budget: Option<(std::time::Instant, std::time::Duration)>,
@@ -262,6 +274,9 @@ const BLIND: &str = "[llmy ran the project's tests after your changes and they F
 /// Giliran yang bisa dibatalkan dengan `/undo`.
 const UNDO_MAX: usize = 20;
 
+/// Pertanyaan `ask` paling banyak per giliran: model kecil bisa bertanya terus alih-alih bekerja.
+const ASK_MAX: u32 = 3;
+
 enum Step {
     Continue,
     Stop,
@@ -304,6 +319,8 @@ pub(crate) fn system_prompt(cwd: &std::path::Path, rules: &str, checks: &[Check]
          - Reply in the user's language. Be brief and direct.\n\
          - Always use paths relative to the working directory, e.g. src/main.rs.\n\
          - Use tools to find facts: grep to search, read to open files. Never guess file contents; read a file before you edit it.\n\
+         - If the request can reasonably mean different things and the files do not settle it (which account, file, or behaviour; \
+         what scope or format), call ask with 2-4 concrete options before changing anything. If one meaning is clearly most likely, just do it.\n\
          - Make the smallest change that solves the task. Do not touch unrelated code.\n\
          - Use edit for existing files and write only for new files.\n\
          - After changing code, check it by running the project's build or tests when available.\n\
@@ -360,7 +377,7 @@ impl Agent {
                 _ => GateMode::On,
             }, map: crate::provider::env("LLMY_MAP").is_some_and(|v| v == "on"),
             iface: crate::provider::env("LLMY_IFACE").is_none_or(|v| v != "off"),
-            cycle: crate::provider::env("LLMY_CYCLE").is_none_or(|v| v != "off"), effort_auto: false, big_told: false,
+            cycle: crate::provider::env("LLMY_CYCLE").is_none_or(|v| v != "off"), effort_auto: false, big_told: false, asked: 0,
             budget: crate::provider::env("LLMY_BUDGET").and_then(|v| v.parse::<u64>().ok()).filter(|s| *s > 0)
                 .map(|s| (std::time::Instant::now(), std::time::Duration::from_secs(s))),
             wrapped: false, seen: Default::default(), repo: None, views: Default::default(), stubbed: Default::default(),
@@ -504,6 +521,13 @@ impl Agent {
                     crate::metrics::write(&self.stat, &self.provider.label(), flow, &end, self.used);
                     if drop_images(&mut self.msgs) {
                         strip_thinking(&mut self.msgs);
+                    }
+                    // Model bertanya lewat teks (bukan tool ask): pilihannya ditawarkan sebagai menu (W10).
+                    if end == "Done" && self.interactive && self.asked == 0 && self.turn_log.is_empty() && self.turn_git.is_empty()
+                        && crate::tanya::on()
+                        && let Some(o) = self.msgs.last().filter(|m| m["role"] == "assistant").and_then(|m| m["content"].as_str()).and_then(crate::tanya::parse)
+                    {
+                        self.send(Ev::Choices(o));
                     }
                     self.touched.extend(self.turn_log.keys().cloned());
                     self.touched.extend(self.turn_git.iter().cloned());
@@ -745,6 +769,59 @@ impl Agent {
             }
         }
         format!("### {what}: not transcribed (vision helpers failed: {}). Do not guess its content; tell the user.", errs.join("; "))
+    }
+
+    /// Tool `ask`: pertanyaan klarifikasi bernomor ke pengguna (usul pengguna 2026-12-08: model NVIDIA salah menangkap maksud
+    /// permintaan yang ambigu). Tanpa menu (`-p`, sub-agent) model diminta memilih sendiri dan menyebut asumsinya; pengguna di
+    /// Telegram: pertanyaan ditulis sebagai jawaban akhir. Esc = giliran berhenti, seperti izin yang ditolak.
+    fn ask_user(&mut self, question: &str, options: &[(String, String)]) -> (Output, Step) {
+        self.send(Ev::Tool { title: format!("? {question}"), detail: vec![] });
+        if self.asked >= ASK_MAX {
+            self.send(Ev::ToolDone { ok: false, summary: "sudah bertanya cukup".into() });
+            return (Output::err(format!("you already asked {ASK_MAX} questions this turn; continue with the most reasonable option and state your assumption")), Step::Continue);
+        }
+        self.asked += 1;
+        self.stat.ask += 1;
+        let r = if !self.interactive || self.sub {
+            None
+        } else {
+            let (reply, rx) = std::sync::mpsc::channel();
+            self.send(Ev::Question { question: question.into(), options: options.to_vec(), reply });
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok(v) => break v.map(|a| a.ok_or(())),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !self.cancel.is_set() => {}
+                    Err(_) => break Some(Err(())),
+                }
+            }
+        };
+        let ok = |text: String, summary: String| Output { text, summary, ok: true };
+        let (out, step) = match r {
+            Some(Ok(crate::setup::Reply::Pick(i))) => {
+                let (l, d) = &options[i];
+                let d = if d.is_empty() { String::new() } else { format!(" ({d})") };
+                (ok(format!("The user chose option {}: {l}{d}. Do exactly that; do not ask about it again.", i + 1), format!("→ {}. {l}", i + 1)), Step::Continue)
+            }
+            Some(Ok(crate::setup::Reply::Text(t))) => {
+                self.stat.ask_text += 1;
+                (ok(format!("The user answered in their own words: {t}\nFollow this answer; do not ask about it again."), format!("→ {t}")), Step::Continue)
+            }
+            Some(Err(())) => (Output {
+                text: "Error: the user closed the question without answering; stop and wait for their next message".into(),
+                summary: "ditutup tanpa jawaban; menunggu arahan Anda".into(),
+                ok: false,
+            }, Step::Stop),
+            None if self.interactive && !self.sub => (ok(
+                "The user is on Telegram and cannot see the menu. End your turn now: write the question and the numbered options \
+                 (label and a one-line description each) as your final answer. Their reply comes as the next message.".into(),
+                "dikirim sebagai teks (Telegram)".into()), Step::Continue),
+            None => (ok(
+                "No one can answer now (non-interactive run). Choose the most reasonable option yourself, say at the start of your \
+                 final answer which one you chose and why, and continue.".into(),
+                "tidak ada yang menjawab (-p): model memilih sendiri".into()), Step::Continue),
+        };
+        self.send(Ev::ToolDone { ok: out.ok, summary: out.summary.clone() });
+        (out, step)
     }
 
     /// Menu pilihan di UI. Hanya interaktif dan di tingkat atas.
@@ -1330,6 +1407,7 @@ impl Agent {
             self.worked += 1;
         }
         let wish = if self.sub { None } else { memory::wish(user_part(&text)) };
+        self.asked = 0;
         self.push(json!({"role":"user","content":text}));
         if !self.sub && let Some(r) = &mut self.repo {
             self.turn_snap = r.snapshot(&format!("giliran: {}", user_part(&text).chars().take(72).collect::<String>().replace('\n', " ")));
@@ -2066,6 +2144,9 @@ impl Agent {
             self.send(Ev::Tool { title: p.title.clone(), detail: vec![] });
             self.send(Ev::ToolDone { ok: false, summary: "sub-agent baca-saja".into() });
             return (Output::err("this sub-agent is read-only: only read, ls, grep, head, and tail are available"), Step::Continue);
+        }
+        if let Action::Ask { question, options } = &p.action {
+            return self.ask_user(question, options);
         }
         if let Action::Task { task, files, readonly } = &p.action {
             if *readonly && !self.sub {
@@ -3680,6 +3761,7 @@ fn detail(p: &Prepared) -> Detail {
     match &p.action {
         Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Job { .. } | Action::Pdf { .. } | Action::Look { .. } => vec![],
         Action::Task { task, .. } => task.lines().map(|l| (' ', 0, l.to_string())).collect(),
+        Action::Ask { .. } => vec![],
         Action::Web { lines, .. } | Action::Telegram { lines, .. } => lines.iter().map(|l| (' ', 0, l.clone())).collect(),
         // Perintah selalu tampil utuh: pengguna menyetujui apa yang ia lihat.
         Action::Bash { script: Some((lang, code)), .. } =>

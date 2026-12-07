@@ -449,6 +449,12 @@ struct Ui {
     /// Menu pilihan dari agent (`Agent::choose`).
     #[allow(clippy::type_complexity)]
     choose: Option<(String, Vec<(String, String)>, usize, std::sync::mpsc::Sender<Option<Option<usize>>>)>,
+    secret: Option<(String, String, u32, std::sync::mpsc::Sender<Option<String>>)>,
+    /// Pilihan dari pertanyaan teks model (`Ev::Choices`); `offer` = giliran selesai, tampilkan menunya.
+    choices: Option<Vec<(String, String)>>,
+    offer_choices: bool,
+    #[allow(clippy::type_complexity)]
+    question: Option<(String, Vec<(String, String)>, std::sync::mpsc::Sender<Option<Option<crate::setup::Reply>>>)>,
     /// Effort dari agent ("" = bawaan server, "auto:low", "high").
     effort: String,
     /// Alamat server model yang sedang dipakai (untuk daftar Ollama di menu `/model`).
@@ -562,7 +568,7 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
         partial: String::new(), in_text: false, in_code: false, table: vec![], answer: String::new(), last_answer: String::new(),
         thought: 0, tool: None, status: (0, 1, String::new(), false),
         cwd, cancel: cancel.clone(), cmd, auto, quit: false, setup: false, task: String::new(),
-        title: title_on().then(String::new), model_menu: false, effort_menu: false, choose: None, effort: String::new(), base: String::new(), tele, need: None, exiting: false, asked: false,
+        title: title_on().then(String::new), model_menu: false, effort_menu: false, choose: None, question: None, secret: None, choices: None, offer_choices: false, effort: String::new(), base: String::new(), tele, need: None, exiting: false, asked: false,
     };
     if ui.title.is_some() && !cfg!(windows) {
         // Simpan judul asli (XTWINOPS push) agar bisa dipulihkan saat keluar.
@@ -616,6 +622,17 @@ impl Ui {
             }
             if let Some(c) = self.choose.take() {
                 self.run_choose(&rx, c)?;
+            }
+            if let Some(q) = self.question.take() {
+                self.run_question(&rx, q)?;
+            }
+            if let Some(p) = self.secret.take() {
+                self.run_secret(&rx, p)?;
+            }
+            if std::mem::take(&mut self.offer_choices)
+                && let Some(o) = self.choices.take()
+            {
+                self.run_choices(&rx, o)?;
             }
             if self.exit_hint.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
                 self.exit_hint = None;
@@ -1196,6 +1213,9 @@ impl Ui {
             }
             Ev::Need { need, why, reply } => self.need = Some((need, why, reply)),
             Ev::Choose { title, items, start, reply } => self.choose = Some((title, items, start, reply)),
+            Ev::Choices(o) => self.choices = Some(o),
+            Ev::Secret { prompt, cmd, attempt, reply } => self.secret = Some((prompt, cmd, attempt, reply)),
+            Ev::Question { question, options, reply } => self.question = Some((question, options, reply)),
             Ev::OpenSetup => self.setup = true,
             Ev::Tele(i) => self.tele_event(i),
             Ev::Done if self.exiting => {
@@ -1209,7 +1229,12 @@ impl Ui {
                 self.busy = false;
                 self.tool = None;
                 if let Some(q) = self.queue.pop_front() {
+                    self.choices = None;
                     self.submit(q);
+                } else if self.choices.is_some() && !self.tele.as_ref().is_some_and(|t| t.active) && self.ed.buf.is_empty() {
+                    self.offer_choices = true;
+                } else {
+                    self.choices = None;
                 }
             }
         }
@@ -1386,6 +1411,90 @@ impl Ui {
         (self.w, self.h) = size(terminal::size().unwrap_or((0, 0)));
         let _ = reply.send(Some(match r {
             Ok(i) => i,
+            Err(e) => {
+                self.lines(RED, "✗ ", &e);
+                None
+            }
+        }));
+        for e in later {
+            self.event(e);
+        }
+        Ok(())
+    }
+
+    /// Password sudo dari `bash` (`askpass.rs`). Pengguna di Telegram: dibatalkan dan diberi tahu (password tidak diketik lewat chat).
+    fn run_secret(&mut self, rx: &Receiver<Ev>, (prompt, cmd, attempt, reply): (String, String, u32, std::sync::mpsc::Sender<Option<String>>)) -> io::Result<()> {
+        self.end_text();
+        let cmd: String = sanitize(&cmd).chars().take(200).collect();
+        if let Some(t) = &self.tele
+            && t.active
+        {
+            t.send(crate::tele::Out::Text(format!("sudo meminta password untuk: {cmd}\nPassword tidak diketik lewat Telegram; perintah ini dibatalkan.")));
+            self.lines(DIM, "  ", &format!("sudo meminta password ({cmd}); dibatalkan karena Anda di Telegram."));
+            let _ = reply.send(None);
+            return Ok(());
+        }
+        self.erase();
+        self.flush()?;
+        let again = if attempt > 1 { format!(" · percobaan ke-{attempt}: password tadi salah") } else { String::new() };
+        let head = vec![
+            (BOLD, format!("🔒 sudo meminta password{again}")),
+            (DIM, format!("  akan dijalankan sebagai root: {cmd}")),
+            (DIM, "  Password hanya diteruskan ke sudo: tidak ke model, riwayat, atau disk.".to_string()),
+        ];
+        let prompt = if prompt.trim().is_empty() { "Password: ".to_string() } else { format!("{} ", sanitize(prompt.trim())) };
+        let mut later = vec![];
+        let r = crate::setup::password_box(menu_keys(rx, &mut later), &head, &prompt);
+        (self.w, self.h) = size(terminal::size().unwrap_or((0, 0)));
+        let ok = matches!(r, Ok(Some(_)));
+        let _ = reply.send(r.unwrap_or(None));
+        self.lines(DIM, "  ", if ok { "🔒 password diteruskan ke sudo" } else { "🔒 password sudo dibatalkan" });
+        for e in later {
+            self.event(e);
+        }
+        Ok(())
+    }
+
+    /// Pertanyaan pilihan yang ditulis model sebagai teks (`tanya.rs`): menu sesudah giliran; pilihan jadi pesan berikutnya, Esc = ketik sendiri.
+    fn run_choices(&mut self, rx: &Receiver<Ev>, options: Vec<(String, String)>) -> io::Result<()> {
+        self.erase();
+        self.flush()?;
+        let mut later = vec![];
+        let r = crate::setup::question_menu(menu_keys(rx, &mut later), &options);
+        (self.w, self.h) = size(terminal::size().unwrap_or((0, 0)));
+        let msg = match r {
+            Ok(Some(crate::setup::Reply::Pick(i))) => Some(format!("{}. {}", i + 1, options[i].0)),
+            Ok(Some(crate::setup::Reply::Text(t))) => Some(t),
+            Ok(None) => None,
+            Err(e) => {
+                self.lines(RED, "✗ ", &e);
+                None
+            }
+        };
+        for e in later {
+            self.event(e);
+        }
+        if let Some(m) = msg {
+            self.submit(m);
+        }
+        Ok(())
+    }
+
+    /// Pertanyaan klarifikasi dari model (tool `ask`). Pengguna yang sedang di Telegram: tanpa menu (model menulisnya sebagai jawaban).
+    #[allow(clippy::type_complexity)]
+    fn run_question(&mut self, rx: &Receiver<Ev>, (_question, options, reply): (String, Vec<(String, String)>, std::sync::mpsc::Sender<Option<Option<crate::setup::Reply>>>)) -> io::Result<()> {
+        self.end_text();
+        if self.tele.as_ref().is_some_and(|t| t.active) {
+            let _ = reply.send(None);
+            return Ok(());
+        }
+        self.erase();
+        self.flush()?;
+        let mut later = vec![];
+        let r = crate::setup::question_menu(menu_keys(rx, &mut later), &options);
+        (self.w, self.h) = size(terminal::size().unwrap_or((0, 0)));
+        let _ = reply.send(Some(match r {
+            Ok(a) => a,
             Err(e) => {
                 self.lines(RED, "✗ ", &e);
                 None

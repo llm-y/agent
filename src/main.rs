@@ -1,4 +1,6 @@
 mod agent;
+mod askpass;
+mod tanya;
 mod anthropic;
 mod api;
 mod bib;
@@ -288,6 +290,10 @@ fn main() {
     if matches!(sub(1), Some("pdf" | "lihat" | "bib" | "stats" | "lapor" | "tectonic" | "--help" | "-h" | "--version" | "-V" | "--sessions")) {
         sys::quiet_sigpipe();
     }
+    // Dipanggil sudo lewat SUDO_ASKPASS (askpass.rs): secepat mungkin, tanpa keluaran lain.
+    if sub(1) == Some("askpass") {
+        std::process::exit(askpass::client(&raw_args[2..]));
+    }
     if sub(1) == Some("setup") || (sub(1) == Some("api") && sub(2) == Some("setup")) {
         std::process::exit(setup::cli());
     }
@@ -400,7 +406,10 @@ fn main() {
                     }
                 });
             }
+            // Password sudo dari bash: kotak tersamar di UI (Linux; selain itu sudo gagal cepat tanpa terminal).
+            askpass::start(tx.clone());
             let r = ui::run(cwd, cancel, tx, rx, ctx, auto);
+            askpass::stop();
             job::stop_all();
             if let Err(e) = r {
                 die(&e.to_string());

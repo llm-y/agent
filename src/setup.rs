@@ -1387,6 +1387,156 @@ pub fn choose_menu(keys: Keys, title: &str, items: &[(String, String)], start: u
     r
 }
 
+/// Password untuk sudo (`askpass.rs`): tersamar, tombol 0,5 dtk pertama diabaikan (ketikan pesan tidak ikut masuk). None = Esc.
+pub fn password_box(keys: Keys, head: &[(&str, String)], prompt: &str) -> Result<Option<String>, String> {
+    let mut scr = Screen { out: std::io::stderr(), drawn: 0, keys };
+    let (mut buf, shown) = (String::new(), std::time::Instant::now());
+    let r = loop {
+        let mut lines = head.to_vec();
+        lines.push(("", format!("{prompt}{}▏", "•".repeat(buf.chars().count().min(40)))));
+        lines.push((DIM, "Enter kirim ke sudo · Esc batal · Ctrl+U hapus".into()));
+        scr.draw(&lines);
+        let k = match scr.key() {
+            Ok(k) => k,
+            Err(e) => break Err(e),
+        };
+        if shown.elapsed() < Duration::from_millis(500) && !matches!(k, Key::Redraw) {
+            continue;
+        }
+        match k {
+            Key::Enter if !buf.is_empty() => break Ok(Some(std::mem::take(&mut buf))),
+            Key::Esc => break Ok(None),
+            Key::Back => {
+                buf.pop();
+            }
+            Key::Paste(s) if s == "\u{15}" => buf.clear(),
+            Key::Paste(s) => buf += s.trim_end_matches(['\r', '\n']),
+            Key::Char(c) => buf.push(c),
+            _ => {}
+        }
+    };
+    scr.draw(&[]);
+    r
+}
+
+/// Jawaban pertanyaan model (tool `ask`).
+pub enum Reply {
+    Pick(usize),
+    Text(String),
+}
+
+/// Bungkus teks per kata ke lebar `w` (karakter), paling banyak `max` baris; baris terakhir diberi "…" bila terpotong.
+fn fold(text: &str, w: usize, max: usize) -> Vec<String> {
+    let w = w.max(10);
+    let mut out: Vec<String> = vec![];
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let n = cur.chars().count();
+        if n > 0 && n + 1 + word.chars().count() > w {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur += word;
+        while cur.chars().count() > w {
+            let head: String = cur.chars().take(w).collect();
+            cur = cur.chars().skip(w).collect();
+            out.push(head);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    if out.len() > max {
+        out.truncate(max);
+        if let Some(l) = out.last_mut() {
+            *l = format!("{}…", l.chars().take(w - 1).collect::<String>());
+        }
+    }
+    out
+}
+
+/// Pertanyaan klarifikasi dari model (tool `ask`): pilihan bernomor dengan keterangan dibungkus di bawahnya, lalu "Jawab sendiri"
+/// (mengetik huruf apa pun langsung menulis jawaban). Tombol 0,5 dtk pertama diabaikan, seperti menu izin: ketikan pesan
+/// berikutnya tidak ikut memilih. None = Esc.
+pub fn question_menu(keys: Keys, options: &[(String, String)]) -> Result<Option<Reply>, String> {
+    let mut scr = Screen { out: std::io::stderr(), drawn: 0, keys };
+    let r = question_loop(&mut scr, options);
+    scr.draw(&[]);
+    r
+}
+
+fn question_loop(scr: &mut Screen, options: &[(String, String)]) -> Result<Option<Reply>, String> {
+    let n = options.len();
+    let (mut sel, mut typing, mut buf) = (0usize, n == 0, String::new());
+    let shown = std::time::Instant::now();
+    loop {
+        let w = Screen::width().saturating_sub(6);
+        // Pertanyaannya sudah tercetak utuh tepat di atas (baris tool, tetap di riwayat); di sini hanya pilihan.
+        let mut lines: Vec<(&str, String)> = vec![];
+        for (i, (label, note)) in options.iter().enumerate() {
+            let on = i == sel && !typing;
+            lines.push((if on { BOLD } else { "" }, format!("{} {}. {label}", if on { "›" } else { " " }, i + 1)));
+            for l in fold(note, w, 3) {
+                lines.push((DIM, format!("     {l}")));
+            }
+        }
+        let on = sel == n || typing;
+        lines.push((if on { BOLD } else { "" }, format!("{} {}. Jawab sendiri", if on { "›" } else { " " }, n + 1)));
+        if typing {
+            lines.push((CYAN, format!("     {buf}▏")));
+        } else {
+            lines.push((DIM, "     ketik jawaban Anda".into()));
+        }
+        lines.push((DIM, if typing {
+            "Enter kirim · Esc kembali ke pilihan · Ctrl+U hapus".into()
+        } else {
+            format!("↑↓ pilih · Enter jawab · 1-{} langsung · ketik untuk jawab sendiri · Esc lewati", n + 1)
+        }));
+        scr.draw(&lines);
+        let k = scr.key()?;
+        if shown.elapsed() < Duration::from_millis(500) && !matches!(k, Key::Redraw) {
+            continue;
+        }
+        if typing {
+            match k {
+                Key::Enter if !buf.trim().is_empty() => return Ok(Some(Reply::Text(buf.trim().to_string()))),
+                Key::Esc if n == 0 => return Ok(None),
+                Key::Esc => (typing, buf) = (false, String::new()),
+                Key::Up if n > 0 => (typing, sel) = (false, n - 1),
+                Key::Back => {
+                    buf.pop();
+                }
+                Key::Paste(s) if s == "\u{15}" => buf.clear(),
+                Key::Paste(s) => buf += &s.replace(['\r', '\n'], " "),
+                Key::Char(c) => buf.push(c),
+                _ => {}
+            }
+            continue;
+        }
+        match k {
+            Key::Up => sel = sel.saturating_sub(1),
+            Key::Down => sel = (sel + 1).min(n),
+            Key::Enter if sel == n => typing = true,
+            Key::Enter => return Ok(Some(Reply::Pick(sel))),
+            Key::Esc => return Ok(None),
+            Key::Char(c @ '1'..='9') => {
+                let i = c as usize - '1' as usize;
+                if i < n {
+                    return Ok(Some(Reply::Pick(i)));
+                }
+                if i == n {
+                    (typing, sel) = (true, n);
+                }
+            }
+            Key::Char(c) if c != ' ' => (typing, sel, buf) = (true, n, c.to_string()),
+            Key::Paste(s) if s != "\u{15}" => (typing, sel, buf) = (true, n, s.replace(['\r', '\n'], " ")),
+            _ => {}
+        }
+    }
+}
+
 /// `/effort` tanpa argumen: tingkat effort. Hasil: argumen untuk `/effort`.
 pub fn effort_menu(keys: Keys, current: &str) -> Result<Option<String>, String> {
     const OPS: [(&str, &str); 7] = [
@@ -1491,6 +1641,14 @@ fn model_loop(scr: &mut Screen, current: &str, base: &str) -> Result<Option<Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fold_membungkus_per_kata() {
+        assert_eq!(fold("buat key ssh kedua untuk akun lain", 12, 9), vec!["buat key ssh", "kedua untuk", "akun lain"]);
+        assert_eq!(fold("satu dua tiga empat lima enam tujuh", 10, 2), vec!["satu dua", "tiga empa…"]);
+        assert_eq!(fold("abcdefghijklmnop", 10, 9), vec!["abcdefghij", "klmnop"]);
+        assert!(fold("", 10, 3).is_empty());
+    }
+
     use super::*;
 
     #[test]
