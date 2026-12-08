@@ -23,6 +23,7 @@ mod memory;
 mod metrics;
 mod ollama;
 mod openai;
+mod pantau;
 mod perm;
 mod provider;
 mod pyenv;

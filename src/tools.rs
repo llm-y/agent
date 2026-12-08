@@ -42,7 +42,7 @@ pub fn lean_schema(full: &Value, request: &str) -> Value {
     };
     let mut v: Vec<Value> = full.as_array().into_iter().flatten().filter(|t| {
         let n = t["function"]["name"].as_str().unwrap_or("");
-        CORE.contains(&n) || words.iter().any(|w| w == n)
+        CORE.contains(&n) || n == "wakeup" || words.iter().any(|w| w == n)
     }).cloned().collect();
     for t in &mut v {
         let d = short(t["function"]["description"].as_str().unwrap_or(""), 200);
@@ -109,6 +109,7 @@ pub fn schema() -> Value {
     a.push(web::essence_schema());
     a.extend(web::schema());
     a.extend(crate::tele::tool_schema());
+    a.extend(crate::pantau::tool_schema());
     v
 }
 

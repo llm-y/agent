@@ -28,7 +28,7 @@ const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'
 /// berjalan tidak ikut menyetujui.
 const ASK_GUARD: Duration = Duration::from_millis(500);
 
-const COMMANDS: [(&str, &str); 22] = [
+const COMMANDS: [(&str, &str); 23] = [
     ("/help", "bantuan"),
     ("/model", "pilih model dari menu, atau /model <nama>"),
     ("/api", "pilih, jadikan bawaan, atau hapus profil API provider"),
@@ -42,6 +42,7 @@ const COMMANDS: [(&str, &str); 22] = [
     ("/mode", "alur kerja: loop (satu model) atau bdi (perencana + pekerja)"),
     ("/review", "peninjau: model lain memeriksa jawaban akhir"),
     ("/vision", "model vision pembantu untuk model teks"),
+    ("/loop", "periksa berkala: /loop [30m] <permintaan>; tanpa interval model memilih jedanya; /loop stop"),
     ("/undo", "kembalikan file yang diubah giliran terakhir"),
     ("/compact", "ringkas percakapan untuk menghemat context"),
     ("/remember", "simpan fakta: /remember <fakta> atau /remember all <fakta>"),
@@ -466,6 +467,9 @@ struct Ui {
     exiting: bool,
     /// Sudah ada permintaan pengguna di sesi ini (syarat pembaruan memori saat `/exit`).
     asked: bool,
+    /// Giliran yang sedang jalan adalah pemeriksaan `/loop` (`pantau.rs`); giliran ini berakhir galat.
+    looping: bool,
+    turn_err: bool,
 }
 
 /// Tombol untuk menu (`/setup`, `/model`) dari antrean event UI; event agent yang datang ditahan di `later`.
@@ -568,7 +572,7 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
         partial: String::new(), in_text: false, in_code: false, table: vec![], answer: String::new(), last_answer: String::new(),
         thought: 0, tool: None, status: (0, 1, String::new(), false),
         cwd, cancel: cancel.clone(), cmd, auto, quit: false, setup: false, task: String::new(),
-        title: title_on().then(String::new), model_menu: false, effort_menu: false, choose: None, question: None, secret: None, choices: None, offer_choices: false, effort: String::new(), base: String::new(), tele, need: None, exiting: false, asked: false,
+        title: title_on().then(String::new), model_menu: false, effort_menu: false, choose: None, question: None, secret: None, choices: None, offer_choices: false, effort: String::new(), base: String::new(), tele, need: None, exiting: false, asked: false, looping: false, turn_err: false,
     };
     if ui.title.is_some() && !cfg!(windows) {
         // Simpan judul asli (XTWINOPS push) agar bisa dipulihkan saat keluar.
@@ -596,7 +600,11 @@ impl Ui {
         while !self.quit {
             // Spinner sekali per detik: `s` mencatat setiap byte ke log, dan ekor log diputar ulang saat menempel lagi
             // (4x per detik = 3,2 KB/dtk saat bekerja, 2026-12-04).
-            let tick = if self.busy || self.exit_hint.is_some() { 1000 } else { 3_600_000 };
+            let mut tick = if self.busy || self.exit_hint.is_some() { 1000 } else { 3_600_000 };
+            // `/loop`: bangun saat jatuh tempo; hitung mundur di footer per menit.
+            if !self.busy && let Some(l) = crate::pantau::left() {
+                tick = tick.min(l.as_millis() as u64 + 20).min(60_000);
+            }
             match rx.recv_timeout(Duration::from_millis(tick)) {
                 Ok(e) => {
                     self.event(e);
@@ -637,6 +645,7 @@ impl Ui {
             if self.exit_hint.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
                 self.exit_hint = None;
             }
+            self.loop_tick();
             self.render()?;
             self.set_title();
         }
@@ -910,10 +919,15 @@ impl Ui {
             (false, "") => String::new(),
             (false, e) => format!(" · effort {e}"),
         };
+        let lp = match crate::pantau::left() {
+            Some(_) if self.busy && self.looping => " · ⟳ memeriksa".to_string(),
+            Some(l) => format!(" · ⟳ {}", crate::pantau::eta(l)),
+            None => String::new(),
+        };
         if self.auto.load(Ordering::Relaxed) {
-            return Row::new(YELLOW, &sanitize(&format!("  {m}{th} · {}/{} · auto (Shift+Tab) · /help", k(*t), k(*c))), w);
+            return Row::new(YELLOW, &sanitize(&format!("  {m}{th} · {}/{}{lp} · auto (Shift+Tab) · /help", k(*t), k(*c))), w);
         }
-        Row::new(DIM, &sanitize(&format!("  {m}{th} · {}/{} · /help", k(*t), k(*c))), w)
+        Row::new(DIM, &sanitize(&format!("  {m}{th} · {}/{}{lp} · /help", k(*t), k(*c))), w)
     }
 
     // ---- isi ----
@@ -980,6 +994,72 @@ impl Ui {
             }
         };
         t.send(crate::tele::Out::Text(text));
+    }
+
+    /// `/loop`: kirim pemeriksaan yang jatuh tempo bila llmy diam (tidak bekerja, tidak ada izin/menu yang menunggu).
+    fn loop_tick(&mut self) {
+        if self.busy || self.exiting || self.quit || self.ask.is_some() {
+            return;
+        }
+        let Some((n, msg)) = crate::pantau::fire() else { return };
+        let prompt = crate::pantau::info().map(|i| i.1).unwrap_or_default();
+        let first: String = prompt.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(60).collect();
+        self.lines(CYAN, "⟳ ", &format!("/loop #{n}: {first}"));
+        self.start(Cmd::User(msg));
+        self.looping = true;
+        self.task = format!("/loop #{n}");
+    }
+
+    /// Sesudah pemeriksaan `/loop`: jadwal berikutnya, atau berakhir (dikabarkan juga ke Telegram bila bot terpasang).
+    /// Laporan Telegram per giliran (`tele_done`) tidak dikirim untuk pemeriksaan: model yang mengabari bila ada kabar.
+    fn loop_done(&mut self) {
+        use crate::pantau::After;
+        match crate::pantau::after_turn(self.turn_err) {
+            Some(After::Next(d)) => self.lines(DIM, "⟳ ", &format!("pemeriksaan berikutnya dalam {} · /loop stop untuk berhenti", crate::pantau::human(d))),
+            Some(After::Ended(r)) => {
+                self.lines(YELLOW, "⟳ ", &format!("/loop berakhir: {r}"));
+                let a = self.last_answer.trim();
+                let mut snip: String = a.chars().take(500).collect();
+                if a.chars().count() > 500 {
+                    snip += "…";
+                }
+                let text = format!("⟳ llmy · {} · /loop berakhir: {r}{}", self.folder(), if snip.is_empty() { String::new() } else { format!("\n\n{snip}") });
+                self.tsend(crate::tele::Out::Text(text));
+            }
+            None => {}
+        }
+    }
+
+    /// `/loop [interval] <permintaan>`, `/loop` (status), `/loop stop`.
+    fn loop_command(&mut self, arg: &str) {
+        use crate::pantau;
+        let a = arg.trim();
+        if a.is_empty() {
+            let m = match (pantau::info(), pantau::left()) {
+                (Some((every, prompt, n)), Some(l)) => format!(
+                    "/loop aktif: {} · {n} pemeriksaan · berikutnya dalam {}\n› {}\n/loop stop untuk berhenti",
+                    every.map_or("jeda dipilih model".into(), |e| format!("tiap {}", pantau::human(e))),
+                    pantau::eta(l),
+                    prompt.chars().take(200).collect::<String>()
+                ),
+                _ => "Tidak ada /loop yang berjalan. Pakai: /loop [interval] <permintaan>, mis. /loop 30m cek build, kabari kalau selesai".into(),
+            };
+            return self.lines(DIM, "  ", &m);
+        }
+        if matches!(a, "stop" | "off" | "berhenti" | "henti") {
+            let m = if pantau::stop().is_some() { "/loop dihentikan." } else { "Tidak ada /loop yang berjalan." };
+            return self.lines(DIM, "⟳ ", m);
+        }
+        match pantau::parse(a) {
+            Ok((every, prompt)) => {
+                let again = pantau::active();
+                pantau::start(prompt, every);
+                let how = every.map_or("jeda berikutnya dipilih model (bawaan 20 mnt)".into(), |e| format!("tiap {}", pantau::human(Duration::from_secs(e))));
+                let m = format!("/loop {}: pemeriksaan pertama sekarang, lalu {how}. Selama llmy terbuka; /loop stop untuk berhenti.", if again { "diganti" } else { "aktif" });
+                self.lines(CYAN, "⟳ ", &m);
+            }
+            Err(e) => self.lines(DIM, "  ", &e),
+        }
     }
 
     fn tsend(&self, o: crate::tele::Out) {
@@ -1204,6 +1284,7 @@ impl Ui {
             }
             Ev::Error(s) => {
                 self.end_text();
+                self.turn_err = true;
                 if let Some(t) = &mut self.tele
                     && self.busy
                 {
@@ -1225,7 +1306,11 @@ impl Ui {
             }
             Ev::Done => {
                 self.end_text();
-                self.tele_done();
+                if !std::mem::take(&mut self.looping) {
+                    self.tele_done();
+                } else {
+                    self.loop_done();
+                }
                 self.busy = false;
                 self.tool = None;
                 if let Some(q) = self.queue.pop_front() {
@@ -1254,6 +1339,8 @@ impl Ui {
             t.error = None;
             t.answered = false;
         }
+        self.looping = false;
+        self.turn_err = false;
         // Reset di sini, bukan di thread agent, supaya Esc tepat setelah Enter tidak hilang.
         self.cancel.reset();
         self.busy = true;
@@ -1309,6 +1396,7 @@ impl Ui {
                 self.exiting = true;
                 self.start(Cmd::Exit);
             }
+            "/loop" => self.loop_command(arg),
             "/clear" => self.start(Cmd::Clear),
             "/compact" => self.start(Cmd::Compact),
             "/undo" => self.start(Cmd::Undo),

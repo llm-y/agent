@@ -1433,6 +1433,10 @@ impl Agent {
         let mut ground_left = 1;
         let mut job_left = 1;
         let mut cite_left = 1;
+        // Pemeriksaan `/loop`: jawaban "selesai" tanpa `wakeup stop` diingatkan sekali.
+        let loop_turn = !self.sub && text.contains(crate::pantau::MARK);
+        let mut loop_left = 1;
+        let mut stale_left = 1;
         let mut review_left = crate::review::max_rounds();
         if !self.sub {
             self.turn_dois.clear();
@@ -1595,6 +1599,19 @@ impl Agent {
                         "[llmy: these background jobs are still running:\n{}\nIf the user's request needs their result, call job with action wait \
                          before you finish; otherwise say that they are still running.]", l.join("\n"))}));
                     continue;
+                }
+                if loop_turn && crate::pantau::nudge_on() && stale_left > 0 && history.is_empty() && !self.cancel.is_set() && crate::pantau::active() && !crate::pantau::stopping() {
+                    stale_left -= 1;
+                    self.push(json!({"role":"user","content":crate::pantau::STALE}));
+                    continue;
+                }
+                if loop_turn && crate::pantau::nudge_on() && !self.cancel.is_set() && crate::pantau::active() && !crate::pantau::stopping() && crate::pantau::says_done(&r.content) {
+                    if loop_left > 0 {
+                        loop_left -= 1;
+                        self.push(json!({"role":"user","content":crate::pantau::NUDGE}));
+                        continue;
+                    }
+                    crate::pantau::stop_unasked();
                 }
                 if review_left > 0 && !self.sub && !self.cancel.is_set()
                     && let Some(fb) = self.review(&r.content)
@@ -2125,6 +2142,21 @@ impl Agent {
             Value::Object(_) => c["function"]["arguments"].clone(),
             v => v.as_str().and_then(tools::repair_args).unwrap_or_else(|| v.clone()),
         };
+        // `/loop`: jadwal pemeriksaan berikutnya atau berhenti (`pantau.rs`); bukan untuk sub-agent.
+        if name == "wakeup" {
+            let r = if self.sub { Err("wakeup is only for the main agent".to_string()) } else { crate::pantau::wakeup(&args) };
+            self.send(Ev::Tool { title: "wakeup".into(), detail: vec![] });
+            return match r {
+                Ok((text, summary)) => {
+                    self.send(Ev::ToolDone { ok: true, summary: summary.clone() });
+                    (Output { text, summary, ok: true }, Step::Continue)
+                }
+                Err(e) => {
+                    self.send(Ev::ToolDone { ok: false, summary: e.clone() });
+                    (Output::err(e), Step::Continue)
+                }
+            };
+        }
         let key = format!("{name}{args}");
         history.push(key.clone());
         let repeat = history.iter().rev().take_while(|k| **k == key).count();
@@ -3539,11 +3571,9 @@ const USER_MARK: &str = "\n\nUser request:\n";
 
 /// Kata-kata pengguna saja, tanpa catatan llmy di depannya.
 pub(crate) fn user_part(t: &str) -> &str {
-    if t.starts_with("[llmy") || t.starts_with("[Project map") {
-        t.split_once(USER_MARK).map_or(t, |x| x.1)
-    } else {
-        t
-    }
+    let t = if t.starts_with("[llmy") || t.starts_with("[Project map") { t.split_once(USER_MARK).map_or(t, |x| x.1) } else { t };
+    // Catatan pemeriksaan `/loop` di belakang permintaan: bukan kata-kata pengguna (pemicu "dibutuhkan", berita, memori).
+    t.split_once(crate::pantau::MARK).map_or(t, |x| x.0)
 }
 
 const READONLY_RULE: &str = "\n- You can only read and search (read, ls, grep, head, tail); you cannot change files or run commands. Report exact file paths and line numbers.";
