@@ -52,7 +52,7 @@ pub struct Free {
 
 // Diperiksa dengan dokumentasi resmi pada 2026-11-26; ID model cepat berganti, jadi daftar
 // dari server didahulukan dan yang di sini hanya saran.
-pub const FREE: [Free; 11] = [
+pub const FREE: [Free; 12] = [
     Free {
         name: "groq", kind: Kind::OpenAi, env: &["GROQ_API_KEY"], keyless: false,
         label: "Groq", base: "https://api.groq.com/openai/v1", list: None, check: None, public_list: false,
@@ -131,6 +131,21 @@ pub const FREE: [Free; 11] = [
         key_url: "https://app.kilo.ai (opsional; tanpa kunci pun jalan)", key_hint: "",
         models: &["nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-lightning:free", "kilo-auto/free"],
         only_free: true, unlisted: false, note: "model :free tanpa akun, 200 permintaan per jam per IP; sebagian melatih dari prompt",
+    },
+    // Ditambahkan 2026-12-08 (usul pengguna; kunci asli Singapura): /models 107 ID tanpa metadata (gambar, suara, embedding ikut ->
+    // `chat_ids`); tool call lulus qwen3.8-flash/-max/-27b, qwen4-max, kimi-k3, glm-5.3, deepseek-v4.1-flash; llmy -p read+edit lulus 5 model.
+    // Kunci terikat region (401 di region lain); alamat Singapura per workspace `https://<ws>.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1`
+    // (dok. baru), `dashscope-intl` (lama) tetap menerima kunci yang sama -> `ALIBABA_BASE_URL`/`DASHSCOPE_BASE_URL` (hanya *.aliyuncs.com).
+    // Kuota gratis (dok. new-free-quota 2026-12-07): hanya Singapura, per model (umumnya 1 juta token), 90 hari, lalu otomatis ditagih
+    // kecuali "Free Quota Only"; qwen-flash/qwen-plus/qwen3.7-flash dll. tidak lagi diberi kuota untuk pengguna baru.
+    Free {
+        name: "alibaba", kind: Kind::OpenAi, env: &["ALIBABA_API_KEY", "DASHSCOPE_API_KEY"], keyless: false,
+        label: "Alibaba Model Studio", base: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", list: None, check: None,
+        public_list: false,
+        key_url: "https://modelstudio.console.alibabacloud.com (region Singapura → API Key)", key_hint: "sk-",
+        models: &["qwen3.8-flash", "qwen3.8-max", "kimi-k3"],
+        only_free: false, unlisted: false,
+        note: "gratis ±1 jt token/model 90 hari, lalu DITAGIH kecuali Free Quota Only",
     },
     Free {
         name: "deepseek", kind: Kind::OpenAi, env: &["DEEPSEEK_API_KEY"], keyless: false,
@@ -410,7 +425,7 @@ fn models(f: &Free, base: &str, account: &str, key: &str, cancel: &Cancel) -> Re
         None => format!("{base}/models"),
     };
     match get(&url, key, f.kind, cancel) {
-        Ok(v) => Ok(ids(&v)),
+        Ok(v) => Ok(chat_ids(f, ids(&v))),
         // Gemini membalas kunci salah dengan 400, bukan 401.
         Err(mut e) if e.status == 400 && (e.msg.contains("API_KEY_INVALID") || e.msg.contains("API key not valid")) => {
             e.status = 401;
@@ -439,7 +454,28 @@ fn base_of(f: &Free, account: &str) -> String {
         // Untuk uji: semua provider diarahkan ke server tiruan.
         return b.trim_end_matches('/').to_string();
     }
+    if f.name == "alibaba" && let Some(b) = alibaba_base() {
+        return b;
+    }
     f.base.replace("{account}", account)
+}
+
+/// Alamat Alibaba dari env (`ALIBABA_BASE_URL`, `DASHSCOPE_BASE_URL`): alamat workspace atau region lain, karena kunci terikat region.
+/// Hanya https ke `*.aliyuncs.com`, agar kunci tidak terkirim ke tempat lain.
+pub fn alibaba_base() -> Option<String> {
+    ["ALIBABA_BASE_URL", "DASHSCOPE_BASE_URL"].iter().filter_map(|k| crate::provider::env(k)).map(|u| u.trim().trim_end_matches('/').to_string()).find(|u| {
+        let host = u.strip_prefix("https://").map(|r| r.split(['/', ':']).next().unwrap_or(""));
+        host.is_some_and(|h| h.ends_with(".aliyuncs.com") && h.len() > ".aliyuncs.com".len())
+    })
+}
+
+/// Alibaba `/models` tanpa metadata: model gambar, suara, terjemahan langsung, dan embedding dibuang menurut namanya.
+fn chat_ids(f: &Free, ids: Vec<String>) -> Vec<String> {
+    if f.name != "alibaba" {
+        return ids;
+    }
+    const NOT_CHAT: [&str; 12] = ["embedding", "tts", "asr", "realtime", "livetranslate", "image", "wan2", "tingwu", "-mt-", "ocr", "s2s", "audio"];
+    ids.into_iter().filter(|m| !NOT_CHAT.iter().any(|w| m.contains(w))).collect()
 }
 
 pub fn valid_account(s: &str) -> bool {
@@ -1724,6 +1760,29 @@ mod tests {
             assert!(WEB.iter().any(|w| w.var == k), "{k} tidak ada di menu");
         }
         assert!(WEB.iter().any(|w| w.then.is_some_and(|(z, _)| z == "BRIGHTDATA_ZONE")));
+    }
+
+    #[test]
+    fn alibaba_alamat_dan_model_chat() {
+        let f = find("alibaba").unwrap();
+        let ids = ["qwen3.8-flash", "text-embedding-v4", "qwen3-tts-flash", "qwen-image-2.0", "qwen3.5-omni-flash-realtime", "qwen-mt-flash", "kimi-k3"];
+        assert_eq!(chat_ids(f, ids.iter().map(|s| s.to_string()).collect()), ["qwen3.8-flash", "kimi-k3"]);
+        assert_eq!(chat_ids(find("groq").unwrap(), vec!["whisper-large-v3".into()]), ["whisper-large-v3"]);
+        // SAFETY: uji satu thread untuk env ini; nilai dikembalikan.
+        let set = |v: Option<&str>| unsafe {
+            match v {
+                Some(v) => std::env::set_var("ALIBABA_BASE_URL", v),
+                None => std::env::remove_var("ALIBABA_BASE_URL"),
+            }
+        };
+        let old = std::env::var("ALIBABA_BASE_URL").ok();
+        set(Some("https://ws-abc.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/"));
+        assert_eq!(alibaba_base().as_deref(), Some("https://ws-abc.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"));
+        for bad in ["http://ws-abc.maas.aliyuncs.com/v1", "https://aliyuncs.com.evil.example/v1", "https://.aliyuncs.com/v1", "https://evil.example/aliyuncs.com"] {
+            set(Some(bad));
+            assert_eq!(alibaba_base(), None, "{bad}");
+        }
+        set(old.as_deref());
     }
 
     #[test]

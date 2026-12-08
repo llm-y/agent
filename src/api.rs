@@ -52,6 +52,9 @@ pub fn preset(name: &str) -> Option<(Kind, String)> {
         // CLOUDFLARE_ACCOUNT_ID, atau dari `llmy setup`.
         _ => {
             let f = crate::setup::find(name)?;
+            if f.name == "alibaba" && let Some(b) = crate::setup::alibaba_base() {
+                return Some((f.kind, b));
+            }
             if !f.base.contains('{') {
                 return Some((f.kind, f.base.into()));
             }
