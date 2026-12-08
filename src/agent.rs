@@ -490,6 +490,7 @@ impl Agent {
                     self.stat = crate::metrics::Turn { start: Some(std::time::Instant::now()), ..Default::default() };
                     self.effort_reset();
                     self.last_request = user_part(&s).chars().take(600).collect();
+                    self.refresh_tools();
                     let s = self.context(s);
                     let mut failed = false;
                     let end = if self.flow == Flow::Bdi {
@@ -1834,7 +1835,7 @@ impl Agent {
         if let Some(l) = limit {
             self.provider.ctx = self.provider.ctx.min(l * 7 / 10);
         }
-        self.tools = tools::lean_schema(&self.tools);
+        self.tools = tools::lean_schema(&tools::schema(), &self.last_request);
         self.schema_bytes = self.tools.to_string().len() * 11 / 10;
         strip_thinking(&mut self.msgs);
         let lim = limit.map(|l| format!(" ({l} token per menit)")).unwrap_or_default();
@@ -2470,15 +2471,26 @@ impl Agent {
             }
         };
         if saved {
-            crate::web::reload_secrets();
-            let t = tools::schema();
-            if t != self.tools {
-                self.tools = t;
-                // Riwayat Claude terikat pada daftar tool: thinking lama dibuang (aturan riwayat).
-                strip_thinking(&mut self.msgs);
-            }
+            self.refresh_tools();
         }
         saved
+    }
+
+    /// Kunci dibaca ulang dan skema tool dibangun ulang bila berubah: kunci/bot dari `/setup` atau menu "dibutuhkan" berlaku tanpa
+    /// menjalankan llmy lagi; skema ringkas (`lean`) memuat tool yang disebut permintaan terakhir. Tingkat atas saja.
+    fn refresh_tools(&mut self) {
+        if self.sub || self.readonly {
+            return;
+        }
+        crate::web::reload_secrets();
+        let full = tools::schema();
+        let t = if self.lean { tools::lean_schema(&full, &self.last_request) } else { full };
+        if t != self.tools {
+            self.tools = t;
+            self.schema_bytes = self.tools.to_string().len() * 11 / 10;
+            // Riwayat Claude terikat pada daftar tool: thinking lama dibuang (aturan riwayat).
+            strip_thinking(&mut self.msgs);
+        }
     }
 
     /// Naskah .tex berubah tetapi Tectonic (mesin LaTeX llmy) belum ada: tawarkan pemasangan sebelum pemeriksaan dijalankan.

@@ -30,13 +30,20 @@ const FILE_MAX: u64 = 10 << 20;
 /// Tool untuk sub-agent baca-saja.
 /// Tool inti untuk provider dengan batas token per menit kecil (Groq gratis 8.000: skema penuh +-15 KB dan system prompt sudah
 /// +-5.000 token): deskripsi dipendekkan ke kalimat pertama, deskripsi argumen ke 80 karakter.
-pub fn lean_schema(full: &Value) -> Value {
-    const CORE: [&str; 9] = ["read", "write", "edit", "bash", "ls", "grep", "pdf", "job", "remember"];
+/// Skema ringkas untuk provider dengan batas token per menit kecil: tool inti, ditambah `telegram` (hanya ada bila pengguna memasang
+/// botnya; laporan pengguna 2026-12-08: Groq 413 -> tool inti -> "kirim via telegram" dijawab "tidak ada bot token") dan tool yang
+/// namanya disebut di permintaan (`request`).
+pub fn lean_schema(full: &Value, request: &str) -> Value {
+    const CORE: [&str; 10] = ["read", "write", "edit", "bash", "ls", "grep", "pdf", "job", "remember", "telegram"];
+    let words: Vec<String> = request.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| w.len() > 2).map(String::from).collect();
     let short = |s: &str, n: usize| -> String {
         let first = s.split(". ").next().unwrap_or(s);
         first.chars().take(n).collect()
     };
-    let mut v: Vec<Value> = full.as_array().into_iter().flatten().filter(|t| CORE.contains(&t["function"]["name"].as_str().unwrap_or(""))).cloned().collect();
+    let mut v: Vec<Value> = full.as_array().into_iter().flatten().filter(|t| {
+        let n = t["function"]["name"].as_str().unwrap_or("");
+        CORE.contains(&n) || words.iter().any(|w| w == n)
+    }).cloned().collect();
     for t in &mut v {
         let d = short(t["function"]["description"].as_str().unwrap_or(""), 200);
         t["function"]["description"] = json!(d);
@@ -1502,6 +1509,16 @@ mod tests {
         let Action::Write { new, .. } = &p.action else { panic!() };
         assert!(new.starts_with("fn y() {}"));
         assert!(prepare("edit", &json!({"path": "a.rs", "edits": [{"old": "fn a()"}]}), &d).is_err());
+    }
+
+    #[test]
+    fn skema_ringkas_memuat_telegram_dan_tool_yang_disebut() {
+        let f = |n: &str| json!({"type":"function","function":{"name":n,"description":"x. y","parameters":{"type":"object","properties":{}}}});
+        let full = json!([f("read"), f("bash"), f("telegram"), f("bibtex"), f("searxng"), f("task")]);
+        let names = |v: Value| v.as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(lean_schema(&full, "kirim laporannya")), ["read", "bash", "telegram"]);
+        assert_eq!(names(lean_schema(&full, "ambil entri lewat bibtex, lalu searxng.")), ["read", "bash", "telegram", "bibtex", "searxng"]);
+        assert_eq!(lean_schema(&full, "")[0]["function"]["description"], "x");
     }
 
     #[test]
