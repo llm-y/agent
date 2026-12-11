@@ -23,6 +23,12 @@ jobs:
       - run: |
           curl -fsSL https://ll.my.id/install.sh | sh
           ~/.local/bin/llmy --version
+      # Terminal baru menemukan llmy tanpa mengatur PATH sendiri: installer menulis file profil shell
+      # (macOS zsh, Linux bash; laporan pengguna 2026-12-11: macOS dan Linux Mint "llmy: command not found").
+      - run: |
+          sh=$([ "$(uname -s)" = Darwin ] && echo /bin/zsh || echo /bin/bash)
+          curl -fsSL https://ll.my.id/install.sh | env PATH=/usr/bin:/bin:/usr/sbin:/sbin SHELL=$sh LLMY_GIT=no LLMY_SEARXNG=no sh
+          env -i HOME="$HOME" TERM=dumb PATH=/usr/bin:/bin $sh -i -c 'command -v llmy && llmy --version'
       # Versi yang dipasang pengguna harus bisa membaca PDF (2026-12-05).
       - run: |
           ~/.local/bin/llmy pdf install
