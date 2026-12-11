@@ -528,6 +528,61 @@ fn search_hint() -> Option<String> {
     ))
 }
 
+/// Konsol Windows tidak punya bracketed paste (crossterm membaca `ReadConsoleInput`): teks yang ditempel datang sebagai
+/// ketikan, dan tiap baris baru sebagai tombol Enter, sehingga tempelan 33 baris terkirim sebagai 33 pesan (laporan pengguna
+/// 2026-12-11). Bawaan hanya di Windows; `LLMY_PASTE_BURST=on|off`.
+fn paste_burst_on() -> bool {
+    match std::env::var("LLMY_PASTE_BURST").as_deref() {
+        Ok("on") => true,
+        Ok("off") => false,
+        _ => cfg!(windows),
+    }
+}
+
+/// Selisih maksimum antarketikan dalam satu rentetan. Ketikan manusia (juga tombol yang ditahan, ±30 ms) lebih lambat.
+const BURST_GAP: Duration = Duration::from_millis(8);
+
+/// Membaca ketikan yang langsung menyusul `first`, lalu menyatukannya bila itu tempelan (`paste_burst`).
+fn burst_read(first: Event) -> Vec<Event> {
+    let mut evs = vec![first];
+    while evs.len() < 400_000 && event::poll(BURST_GAP).unwrap_or(false) {
+        match event::read() {
+            Ok(e) => evs.push(e),
+            Err(_) => break,
+        }
+    }
+    paste_burst(evs)
+}
+
+/// Rentetan tombol yang semuanya teks (huruf, Enter, Tab) dan memuat baris baru sebelum ketikan terakhirnya dianggap tempelan:
+/// jadi satu `Event::Paste`, Enter menjadi baris baru, tidak mengirim. Enter yang hanya di ujung (ketikan otomatis `teks\r`)
+/// tetap Enter. Rentetan berisi tombol lain (panah, Ctrl+...) dikembalikan apa adanya.
+fn paste_burst(evs: Vec<Event>) -> Vec<Event> {
+    let mut text = String::new();
+    for e in &evs {
+        let Event::Key(k) = e else { return evs };
+        if k.kind == KeyEventKind::Release {
+            continue;
+        }
+        let (ctrl, alt) = (k.modifiers.contains(KeyModifiers::CONTROL), k.modifiers.contains(KeyModifiers::ALT));
+        match k.code {
+            // Enter = `\r`; `\n` sesudahnya (CRLF dari clipboard Windows) bukan baris kedua.
+            KeyCode::Enter if !alt && !ctrl => text.push('\r'),
+            KeyCode::Tab => text.push('\t'),
+            // Ctrl+J = baris baru di editor. AltGr di Windows = Ctrl+Alt: hurufnya teks biasa.
+            KeyCode::Char('j') if ctrl && !alt => text.push('\n'),
+            KeyCode::Char(c) if ctrl == alt => text.push(c),
+            _ => return evs,
+        }
+    }
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let body = text.trim_end_matches('\n');
+    if text.chars().count() < 2 || !body.contains('\n') {
+        return evs;
+    }
+    vec![Event::Paste(text)]
+}
+
 pub fn restore() {
     let _ = execute!(io::stdout(), event::DisableBracketedPaste);
     let _ = terminal::disable_raw_mode();
@@ -557,9 +612,13 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
         Tele::new(crate::tele::outbox(bot, chat))
     });
     std::thread::spawn(move || {
+        let burst = paste_burst_on();
         while let Ok(e) = event::read() {
-            if tx.send(Ev::Term(e)).is_err() {
-                return;
+            let evs = if burst && matches!(e, Event::Key(_)) { burst_read(e) } else { vec![e] };
+            for e in evs {
+                if tx.send(Ev::Term(e)).is_err() {
+                    return;
+                }
             }
         }
         let _ = tx.send(Ev::TermClosed);
@@ -1930,6 +1989,43 @@ mod tests {
     fn polos(rows: &[Row]) -> Vec<String> {
         let re = regex_lite::Regex::new("\x1b\\[[0-9;]*m").unwrap();
         rows.iter().map(|r| re.replace_all(&r.s, "").into_owned()).collect()
+    }
+
+    #[test]
+    fn tempelan_windows_jadi_satu() {
+        use crossterm::event::KeyEvent;
+        let key = |c, m| Event::Key(KeyEvent::new(c, m));
+        let up = |c| Event::Key(KeyEvent::new_with_kind(c, KeyModifiers::NONE, KeyEventKind::Release));
+        let ketik = |s: &str| -> Vec<Event> {
+            s.chars()
+                .flat_map(|c| {
+                    let code = if c == '\r' { KeyCode::Enter } else { KeyCode::Char(c) };
+                    let m = if c.is_uppercase() { KeyModifiers::SHIFT } else { KeyModifiers::NONE };
+                    [key(code, m), up(code)]
+                })
+                .collect()
+        };
+        let paste = |e: Vec<Event>| match paste_burst(e).as_slice() {
+            [Event::Paste(s)] => Some(s.clone()),
+            _ => None,
+        };
+        // Tempelan multi-baris: satu Paste, CRLF jadi satu baris baru, Enter terakhir ikut sebagai baris baru.
+        assert_eq!(paste(ketik("Baris satu\rdua\r\ntiga\r")).as_deref(), Some("Baris satu\ndua\ntiga\n"));
+        // AltGr (Ctrl+Alt) menghasilkan huruf biasa.
+        let mut e = ketik("a\rb");
+        e.push(key(KeyCode::Char('@'), KeyModifiers::CONTROL | KeyModifiers::ALT));
+        assert_eq!(paste(e).as_deref(), Some("a\nb@"));
+        // Teks + Enter di ujung (satu baris): tetap Enter yang mengirim.
+        assert_eq!(paste_burst(ketik("halo\r")).len(), 10);
+        assert_eq!(paste(ketik("halo\r")), None);
+        // Ada tombol bukan teks: apa adanya.
+        let mut e = ketik("a\rb");
+        e.push(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(paste(e), None);
+        let mut e = ketik("a\rb");
+        e.push(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(paste(e), None);
+        assert_eq!(paste(vec![key(KeyCode::Enter, KeyModifiers::NONE)]), None);
     }
 
     #[test]
