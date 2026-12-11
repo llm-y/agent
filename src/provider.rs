@@ -596,6 +596,8 @@ impl Provider {
             && !e.no_retry
             && !e.msg.contains("enforced_spend_limit_reached")
             && !e.msg.contains("insufficient_quota")
+            // kenari.id: kuota harian, batas paket, saldo habis: menunggu tidak menolong (dok. rate-limits).
+            && !["free_quota_daily", "plan_limit_reached", "insufficient_balance"].iter().any(|c| e.msg.contains(c))
             && (matches!(e.status, 408 | 409 | 429 | 500..=599)
                 || e.status == 0 && self.remote().is_some()
                 // Terhubung lalu putus atau diam di tengah jawaban: diulang juga untuk server lokal (gagal terhubung tidak).
@@ -822,6 +824,21 @@ mod tests {
         assert!(m.contains("tercantum di katalog nvidia tetapi tidak tersedia untuk akun/kunci Anda") && !m.contains("pJBMW6") && !m.contains("periksa nama model"), "{m}");
         assert!(f("groq/openai/gpt-oss-120b").contains("GROQ_API_KEY"));
         assert!(f("openai/gpt-x").contains("OPENAI_API_KEY"));
+    }
+
+    #[test]
+    fn kenari_kuota_habis_tidak_diulang() {
+        let mut sess = BTreeMap::new();
+        sess.insert("kenari".into(), api::Profile { protocol: Kind::OpenAi, url: None, key: Some("kn-uji-123456".into()), model: Some("solar-mini-4-5:free".into()) });
+        let p = Provider::with_options("kenari", None, None, None, sess).unwrap();
+        let f = |code: &str| Fail { status: 429, msg: format!("HTTP 429: {{\"error\":{{\"code\":\"{code}\"}}}}"), retry_after: Some(60), no_retry: false, location: None };
+        for c in ["free_quota_daily", "plan_limit_reached"] {
+            assert!(!p.retryable(&f(c)), "{c}");
+        }
+        assert!(p.retryable(&f("free_quota_rpm")) && p.retryable(&f("rate_limit_exceeded")));
+        assert!(!p.retryable(&Fail { status: 402, ..f("insufficient_balance") }));
+        let m = p.explain(Fail { status: 401, msg: "HTTP 401: unauthorized".into(), retry_after: None, no_retry: false, location: None });
+        assert!(m.contains("KENARI_API_KEY"), "{m}");
     }
 
     #[test]

@@ -52,7 +52,7 @@ pub struct Free {
 
 // Diperiksa dengan dokumentasi resmi pada 2026-11-26; ID model cepat berganti, jadi daftar
 // dari server didahulukan dan yang di sini hanya saran.
-pub const FREE: [Free; 12] = [
+pub const FREE: [Free; 14] = [
     Free {
         name: "groq", kind: Kind::OpenAi, env: &["GROQ_API_KEY"], keyless: false,
         label: "Groq", base: "https://api.groq.com/openai/v1", list: None, check: None, public_list: false,
@@ -146,6 +146,32 @@ pub const FREE: [Free; 12] = [
         models: &["qwen3.8-flash", "qwen3.8-max", "kimi-k3"],
         only_free: false, unlisted: false,
         note: "gratis ±1 jt token/model 90 hari, lalu DITAGIH kecuali Free Quota Only",
+    },
+    // Ditambahkan 2026-12-11 (usul pengguna; kunci asli `kn-`): gateway Indonesia, OpenAI `/v1` (juga Anthropic `/v1/messages`), Rupiah/QRIS.
+    // `/v1/models` publik dengan `endpoints` dan `tool_call` per model (gambar/suara/video disaring `ids`); kunci diperiksa lewat
+    // `/v1/account/quota` (401 tanpa/kunci salah). Model `:free`: 50 per hari, 5 per menit (`/api/public/pricing` free_tier; top-up
+    // Rp10.000 -> 1.000/hari). Probe tool call: nemotron-3-ultra :free 28 dtk, nemotron-3-5-lightning :free 6 dtk, solar-mini-4-5 :free
+    // 2 dtk lulus; glm-4-7-flash :free tanpa balasan 120 dtk; laguna-xs-2-1 :free tidak memanggil tool.
+    Free {
+        name: "kenari", kind: Kind::OpenAi, env: &["KENARI_API_KEY"], keyless: false,
+        label: "kenari.id (Indonesia)", base: "https://kenari.id/v1", list: None,
+        check: Some("https://kenari.id/v1/account/quota"), public_list: true,
+        key_url: "https://kenari.id/login (API Keys → Buat API Key)", key_hint: "kn-",
+        models: &["nemotron-3-ultra-550b-a55b:free", "nemotron-3-5-lightning:free", "solar-mini-4-5:free"],
+        only_free: false, unlisted: false,
+        note: "model :free 50 permintaan/hari, 5/menit; model lain berbayar Rupiah (QRIS, langganan)",
+    },
+    // Ditambahkan 2026-12-11 (usul pengguna; kunci asli `sk-`): Mnemonic Router, reseller pihak ketiga (DeepSeek V4.1 Flash dan 9 model
+    // lain), OpenAI `/v1`; `/v1/models` butuh kunci (401 kunci salah) dan tanpa metadata. Kunci gratis 1 jam (7 model, 50 RPM, maks. 2 IP),
+    // berbayar mulai Rp5.000 lewat bot Telegram (QRIS). Probe tool call: semua 8 model lulus (1,5-23 dtk); mimo-v2.6-flash menulis path
+    // server router (`/home/mnemonic/.../9router/app/a.txt`): permintaan diteruskan lewat server pengelola.
+    Free {
+        name: "mnemonic", kind: Kind::OpenAi, env: &["MNEMONIC_API_KEY"], keyless: false,
+        label: "Mnemonic Router (reseller)", base: "https://api.mnemonic.my.id/v1", list: None, check: None, public_list: false,
+        key_url: "https://mnemonic.my.id (Get Free Key, atau bot Telegram untuk kunci berbayar)", key_hint: "sk-",
+        models: &["deepseek-v4.1-flash-1017", "agnes-3.0-flash", "sensenova-6.8-flash"],
+        only_free: false, unlisted: false,
+        note: "kunci gratis berlaku 1 jam; berbayar mulai Rp5.000; prompt lewat server pihak ketiga",
     },
     Free {
         name: "deepseek", kind: Kind::OpenAi, env: &["DEEPSEEK_API_KEY"], keyless: false,
@@ -390,6 +416,9 @@ pub fn ids(v: &serde_json::Value) -> Vec<String> {
                 || m["capabilities"]["function_calling"] == false
                 || m["tools_calling"] == false
                 || m["is_deprecated"] == true
+                // kenari.id: `tool_call` per model; `endpoints` membedakan chat dari gambar/suara/video.
+                || m["tool_call"] == false
+                || m["endpoints"].as_array().is_some_and(|e| !e.iter().any(|x| x == "chat"))
                 // Cloudflare: sifat model di `properties`; tanpa function_calling tidak bisa tool call,
                 // dan require_workers_paid tidak jalan di akun gratis.
                 || m["properties"].as_array().is_some_and(|p| !cf_prop(p, "function_calling") || cf_prop(p, "require_workers_paid"))
@@ -444,7 +473,14 @@ pub fn order(f: &Free, fetched: &[String]) -> Vec<Item> {
         v.push(Item { label: m.to_string(), note: if f.unlisted { "★ gratis" } else { "★ disarankan" }.into() });
     }
     for m in fetched.iter().filter(|m| ok(m) && !f.models.contains(&m.as_str())) {
-        v.push(Item { label: m.clone(), note: if f.unlisted { "berbayar".into() } else { String::new() } });
+        let note = if f.unlisted {
+            "berbayar"
+        } else if !f.only_free && m.ends_with(":free") {
+            "gratis"
+        } else {
+            ""
+        };
+        v.push(Item { label: m.clone(), note: note.into() });
     }
     v
 }
@@ -1744,6 +1780,19 @@ mod tests {
             {"id": "0b0d4e2c-5f1a-4c3e-9a77-3d2f1e0c9b8a", "name": "@cf/meta/llama-guard-3-8b", "properties": [ctx]},
             {"id": "6c1e2f3a-8b9d-4e0f-a1b2-c3d4e5f6a7b8", "name": "@cf/zai-org/glm-5.3", "properties": [fc, paid]}]});
         assert_eq!(ids(&cf), vec!["@cf/qwen/qwen3.8-27b"]);
+        // kenari.id (2026-12-11): `endpoints` dan `tool_call`; tanpa `endpoints` (kenari/auto) tetap.
+        let k = serde_json::json!({"object": "list", "data": [
+            {"id": "solar-mini-4-5:free", "endpoints": ["chat"], "tool_call": true, "pricing": {"free": true}},
+            {"id": "gpt-image-2", "endpoints": ["images"], "tool_call": false},
+            {"id": "whisper-1", "endpoints": ["audio_transcription"]},
+            {"id": "lama-chat", "endpoints": ["chat"], "tool_call": false},
+            {"id": "qwen3-8-max", "endpoints": ["chat"]},
+            {"id": "kenari/auto"}]});
+        assert_eq!(ids(&k), vec!["kenari/auto", "qwen3-8-max", "solar-mini-4-5:free"]);
+        let f = find("kenari").unwrap();
+        let items = order(f, &["glm-5:free".into(), "nemotron-3-ultra-550b-a55b:free".into(), "claude-sonnet-5-5".into()]);
+        let got: Vec<(&str, &str)> = items.iter().map(|i| (i.label.as_str(), i.note.as_str())).collect();
+        assert_eq!(got, vec![("nemotron-3-ultra-550b-a55b:free", "★ disarankan"), ("glm-5:free", "gratis"), ("claude-sonnet-5-5", "")]);
     }
 
     #[test]
