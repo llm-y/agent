@@ -1484,7 +1484,7 @@ impl Agent {
                     // Simpan teks yang sudah terlihat agar riwayat sesuai layar.
                     if !partial.trim().is_empty() {
                         self.push(json!({"role":"assistant","content":partial}));
-                    } else if !self.cancel.is_set() && (self.shrink_for_limit(&e) || self.next_fallback(&e)) {
+                    } else if !self.cancel.is_set() && (self.shrink_for_limit(&e) || self.fit_ctx_limit(&e) || self.next_fallback(&e)) {
                         continue;
                     }
                     if self.cancel.is_set() {
@@ -1857,6 +1857,43 @@ impl Agent {
         strip_thinking(&mut self.msgs);
         let lim = limit.map(|l| format!(" ({l} token per menit)")).unwrap_or_default();
         self.send(Ev::Info(format!("{}: permintaan melebihi batas provider{lim}; tool dikurangi ke yang inti dan context diperkecil, lalu diulang.", self.provider.label())));
+        true
+    }
+
+    /// Server menolak karena context model lebih kecil dari perkiraan llmy (laporan @buglaporbot 2026-12-13: Mnemonic
+    /// qwen3.8-27b-uncensored 400 "maximum context length is 32,000 tokens ... ~32692 tokens"; OpenAI-kompatibel tanpa daftar
+    /// batas dianggap 128K, jadi llmy tidak meringkas). Context diturunkan ke 85% dari batas yang disebut server (atau 3/4 perkiraan
+    /// sekarang bila tidak disebut), lalu `fit` meringkas/memangkas dan permintaan diulang. Hanya bila context benar-benar turun,
+    /// jadi tidak berputar.
+    fn fit_ctx_limit(&mut self, e: &str) -> bool {
+        let Some(limit) = ctx_overflow(e) else { return false };
+        let now = self.estimate() as u64;
+        let want = limit.map_or(now * 3 / 4, |l| l * 85 / 100).min(now * 9 / 10).max(4096);
+        if want >= self.provider.ctx {
+            return false;
+        }
+        self.provider.ctx = want;
+        // Hasil tool yang dibaca dengan batas lama (seperempat dari 128K) bisa lebih besar dari context baru, dan `shrink` tidak
+        // menyentuh hasil terakhir: dipotong ke batas satu hasil tool untuk context baru.
+        let max = (want as usize * 3 / 4).max(2_000);
+        for m in self.msgs.iter_mut().filter(|m| m["role"] == "tool") {
+            if let Some(t) = m["content"].as_str().filter(|t| t.len() > max) {
+                let mut b = max;
+                while !t.is_char_boundary(b) {
+                    b -= 1;
+                }
+                m["content"] = json!(format!("{}\n[llmy: result cut to {max} bytes because the model's context is small; read smaller parts if more is needed]", &t[..b]));
+            }
+        }
+        self.views.clear();
+        (self.used, self.counted) = (0, 0);
+        strip_thinking(&mut self.msgs);
+        let lim = limit.map(|l| format!(" ({l} token)")).unwrap_or_default();
+        self.send(Ev::Info(format!(
+            "{}: context model lebih kecil{lim}; llmy memakai batas {want} token, meringkas, lalu mengulang. Tetapkan sendiri dengan --ctx.",
+            self.provider.label()
+        )));
+        self.status();
         true
     }
 
@@ -3745,6 +3782,24 @@ fn reads_only(cmd: &str) -> bool {
 
 const ELIDED: &str = "[hasil lama dihapus untuk menghemat context; panggil ulang tool bila perlu]";
 
+/// Galat "context terlalu panjang" dari server: `Some(batas)` (angka dari pesan bila ada), `None` bila bukan galat itu.
+/// Bentuk yang dikenal: OpenAI/vLLM/DeepSeek/OpenRouter/Mnemonic "maximum context length is 32,000 tokens", Anthropic
+/// "prompt is too long: 210000 tokens > 200000 maximum", Mistral "too large for model with 32768 maximum context length",
+/// kode `context_length_exceeded` tanpa angka.
+fn ctx_overflow(e: &str) -> Option<Option<u64>> {
+    let low = e.to_lowercase();
+    if !["context length", "context_length", "context window", "prompt is too long", "maximum context"].iter().any(|k| low.contains(k)) {
+        return None;
+    }
+    let num = |s: &str| s.replace([',', '.', '_'], "").parse::<u64>().ok().filter(|n| *n >= 1024);
+    let pats = [
+        r"(?i)(?:context length|context window|context)\D{0,24}?(\d[\d,._]{2,9})\s*tokens",
+        r"(?i)(\d[\d,._]{2,9})\s*(?:tokens\s*)?maximum",
+    ];
+    let n = pats.iter().find_map(|p| regex_lite::Regex::new(p).ok()?.captures(e).and_then(|c| num(&c[1])));
+    Some(n)
+}
+
 fn shrink(msgs: &mut Vec<Value>, limit: usize) -> (usize, usize) {
     let n = shrink_inner(msgs, limit);
     if n != (0, 0) {
@@ -3824,6 +3879,18 @@ fn detail(p: &Prepared) -> Detail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn galat_context_dikenali() {
+        let m = "HTTP 400: This model's maximum context length is 32,000 tokens. Your request is estimated at ~32692 tokens (prompt plus requested output).";
+        assert_eq!(ctx_overflow(m), Some(Some(32_000)));
+        assert_eq!(ctx_overflow("This model's maximum context length is 32768 tokens. However, you requested 33000 tokens"), Some(Some(32_768)));
+        assert_eq!(ctx_overflow("prompt is too long: 210000 tokens > 200000 maximum"), Some(Some(200_000)));
+        assert_eq!(ctx_overflow("Prompt contains 40000 tokens and 0 draft tokens, too large for model with 32768 maximum context length"), Some(Some(32_768)));
+        assert_eq!(ctx_overflow(r#"{"error":{"code":"context_length_exceeded","message":"Please reduce the length of the messages."}}"#), Some(None));
+        assert_eq!(ctx_overflow("HTTP 429: rate limit exceeded, limit 8000"), None);
+        assert_eq!(ctx_overflow("Request too large ... tokens per minute (TPM): Limit 8000"), None);
+    }
 
     #[test]
     fn gambar_dihitung_tetap_dan_dibuang_sesudah_giliran() {
