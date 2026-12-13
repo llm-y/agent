@@ -35,6 +35,7 @@ mod pracari;
 mod sumber;
 mod pdf;
 mod tectonic;
+mod katalog;
 mod skills;
 mod sys;
 mod tele;
@@ -75,6 +76,9 @@ Pakai:
                            urutan dua kolom, halaman, bagian menurut judul, find, daftar pustaka + DOI). Di dalam llmy: /pdf
   llmy tectonic [install|status|remove]  mesin LaTeX llmy (Tectonic, binary resmi, tanpa admin). LaTeX diperiksa dengan
                            Tectonic; LLMY_LATEX=pdflatex memakai TeX sistem. Di dalam llmy: /tectonic
+  llmy skill [daftar|cari <kata>|pasang <nama>... [-g]|hapus <nama>]  Agent Skills dari https://ll.my.id/skill ke
+                           .agents/skills (-g: semua proyek); skill dari llm-y/instruction juga memasang instruksi intinya
+                           (AGENTS.md bila belum ada). Di dalam llmy: /skill; ditawarkan bila permintaan cocok (LLMY_SKILL_OFFER=off)
   llmy bib cek <file.bib>  periksa setiap entri ke Crossref, DataCite, OpenAlex, dan Scopus (bila kuncinya ada);
                            exit 1 bila ada yang belum terverifikasi
   llmy lapor [catatan]     tautan laporan bug siap kirim ke @buglaporbot (Telegram); isinya ditampilkan dulu.
@@ -289,7 +293,7 @@ fn main() {
     sys::close_inherited();
     let raw_args: Vec<String> = std::env::args().collect();
     let sub = |i: usize| raw_args.get(i).map(String::as_str);
-    if matches!(sub(1), Some("pdf" | "lihat" | "bib" | "stats" | "lapor" | "tectonic" | "--help" | "-h" | "--version" | "-V" | "--sessions")) {
+    if matches!(sub(1), Some("pdf" | "lihat" | "bib" | "stats" | "lapor" | "tectonic" | "skill" | "--help" | "-h" | "--version" | "-V" | "--sessions")) {
         sys::quiet_sigpipe();
     }
     // Dipanggil sudo lewat SUDO_ASKPASS (askpass.rs): secepat mungkin, tanpa keluaran lain.
@@ -313,6 +317,9 @@ fn main() {
     }
     if sub(1) == Some("tectonic") {
         std::process::exit(tectonic::cli(&raw_args[2..]));
+    }
+    if sub(1) == Some("skill") {
+        std::process::exit(katalog::cli(&raw_args[2..]));
     }
     if sub(1) == Some("bib") {
         std::process::exit(bib::cli(&raw_args[2..]));
@@ -408,6 +415,8 @@ fn main() {
                     }
                 });
             }
+            // Katalog skill untuk tawaran saat permintaan cocok: diperbarui di latar, paling sering sekali sehari.
+            katalog::refresh_bg();
             // Password sudo dari bash: kotak tersamar di UI (Linux; selain itu sudo gagal cepat tanpa terminal).
             askpass::start(tx.clone());
             let r = ui::run(cwd, cancel, tx, rx, ctx, auto);

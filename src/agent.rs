@@ -108,6 +108,8 @@ pub enum Cmd {
     Tectonic,
     /// `/pdf`: pasang PDFium (pembaca PDF) sekarang.
     Pdfium,
+    /// `/skill [nama...|hapus nama]`: kosong = menu katalog.
+    Skill(String),
 }
 
 /// Hasil menu pilihan.
@@ -563,6 +565,7 @@ impl Agent {
                 Cmd::Update(t) => self.update(t),
                 Cmd::Exit => self.exit_memory(),
                 Cmd::Tectonic => self.install_tectonic(),
+                Cmd::Skill(a) => self.skill_command(&a),
                 Cmd::Pdfium => match crate::pdf::lib() {
                     Some(p) => self.send(Ev::Info(format!("PDFium sudah terpasang: {}", p.display()))),
                     None => {
@@ -2572,6 +2575,11 @@ impl Agent {
             return;
         }
         crate::web::reload_secrets();
+        // Skill baru (`/skill`, tawaran, `llmy skill` lewat bash): daftar di system prompt dan AGENTS.md dibaca ulang.
+        if crate::skills::reload(&self.cwd) {
+            self.system();
+            strip_thinking(&mut self.msgs);
+        }
         let full = tools::schema();
         let t = if self.lean { tools::lean_schema(&full, &self.last_request) } else { full };
         if t != self.tools {
@@ -2579,6 +2587,55 @@ impl Agent {
             self.schema_bytes = self.tools.to_string().len() * 11 / 10;
             // Riwayat Claude terikat pada daftar tool: thinking lama dibuang (aturan riwayat).
             strip_thinking(&mut self.msgs);
+        }
+    }
+
+    /// `/skill`: menu katalog (✓ = terpasang), `/skill <nama>...` pasang di proyek ini, `/skill hapus <nama>`. Berlaku mulai
+    /// pesan ini juga: skill dan AGENTS.md dibaca ulang lewat `refresh_tools`.
+    fn skill_command(&mut self, arg: &str) {
+        let words: Vec<String> = arg.split_whitespace().map(str::to_string).collect();
+        if let Some(("hapus" | "remove", names)) = words.split_first().map(|(a, b)| (a.as_str(), b)) {
+            for n in names {
+                match crate::katalog::remove(n, &self.cwd, false) {
+                    Ok(p) => self.send(Ev::Info(format!("Skill dihapus: {}", p.display()))),
+                    Err(e) => self.send(Ev::Error(format!("Skill {n}: {e}"))),
+                }
+            }
+            self.refresh_tools();
+            return;
+        }
+        self.send(Ev::Info(format!("Membaca katalog {}…", crate::katalog::base())));
+        let cat = match crate::katalog::fetch() {
+            Ok(c) => c,
+            Err(e) => return self.send(Ev::Error(format!("Katalog skill tidak terbaca: {e}"))),
+        };
+        let names = if words.is_empty() {
+            crate::skills::init(&self.cwd);
+            let inst: Vec<String> = crate::skills::list().into_iter().map(|s| s.name).collect();
+            let items = cat
+                .iter()
+                .map(|e| {
+                    let mark = if inst.contains(&e.name) { "✓ terpasang · " } else { "" };
+                    (e.name.clone(), format!("{mark}{}", crate::katalog::short(e, 50)))
+                })
+                .collect();
+            match self.choose("Pasang skill di proyek ini (✓ = sudah terpasang, dipasang ulang)", items, 0) {
+                Pick::Item(i) => vec![cat[i].name.clone()],
+                Pick::Cancel => return,
+                Pick::NoMenu => {
+                    let l: Vec<String> = cat.iter().map(|e| format!("{}{}", if inst.contains(&e.name) { "✓ " } else { "  " }, e.name)).collect();
+                    return self.send(Ev::Info(format!("Skill di katalog:\n{}\nPasang: /skill <nama>", l.join("\n"))));
+                }
+            }
+        } else {
+            words
+        };
+        match crate::katalog::install(&cat, &names, &self.cwd, false, true) {
+            Ok(d) => {
+                self.send(Ev::Info(d.lines.join("\n")));
+                self.refresh_tools();
+            }
+            Err(e) => self.send(Ev::Error(format!("Skill: {e}"))),
         }
     }
 
@@ -2614,6 +2671,18 @@ impl Agent {
         }
         if crate::web::search_tool().is_none() && (web.is_match(user) || crate::dasar::current(user)) {
             self.offer(Need::Searxng, "permintaan butuh pencarian web");
+        }
+        // Skill katalog yang cocok dan belum terpasang (cache katalog saja, tanpa menunggu jaringan): sekali per proses.
+        if crate::katalog::offer_on()
+            && !self.offered.iter().any(|n| matches!(n, Need::Skill(_)))
+            && let Some(cat) = crate::katalog::cached()
+        {
+            let installed: Vec<String> = crate::skills::list().into_iter().map(|s| s.name).collect();
+            if let Some((e, hits)) = crate::katalog::suggest(&cat, user, &installed) {
+                let name: &'static str = Box::leak(e.name.clone().into_boxed_str());
+                let why: String = format!("cocok: {}", hits.join(", ")).chars().take(40).collect();
+                self.offer(Need::Skill(name), &why);
+            }
         }
     }
 

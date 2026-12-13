@@ -57,7 +57,7 @@ pub fn asset() -> Option<String> {
 }
 
 /// GET dengan pengalihan diikuti (unduhan GitHub dialihkan ke server objek). Header hanya dikirim ke host yang sama.
-fn get(url: &str, max: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn get(url: &str, max: u64) -> Result<Vec<u8>, String> {
     let mut url = url.to_string();
     for _ in 0..5 {
         let (host, path) = split(&url).ok_or_else(|| format!("alamat tidak dikenal: {url}"))?;

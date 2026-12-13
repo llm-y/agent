@@ -1051,6 +1051,8 @@ pub enum Need {
     Vision,
     /// Versi llmy yang lebih baru (`update.rs`): ditawarkan, tidak dipasang diam-diam.
     Update,
+    /// Skill katalog llm-y yang cocok dengan permintaan (`katalog::suggest`); "Jangan tanya lagi" berlaku untuk semua skill.
+    Skill(&'static str),
 }
 
 /// Daftar yang tidak ditawarkan lagi ("Jangan tanya lagi"), di bagian `web` api.json.
@@ -1067,6 +1069,7 @@ impl Need {
             Need::Git => "GIT",
             Need::Vision => "VISION",
             Need::Update => "UPDATE",
+            Need::Skill(_) => "SKILL",
             Need::ProviderKey(p) => p,
         }
     }
@@ -1081,6 +1084,7 @@ impl Need {
             Need::Git => "git".into(),
             Need::Vision => "Membaca gambar".into(),
             Need::Update => "Pembaruan llmy".into(),
+            Need::Skill(n) => format!("Skill {n}"),
             Need::ProviderKey(p) => find(p).map_or(p.to_string(), |f| format!("Kunci {}", f.label)),
         }
     }
@@ -1130,6 +1134,28 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
             _ => Ok((false, None)),
         };
     }
+    if let Need::Skill(name) = n {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let note = crate::katalog::cached().and_then(|c| c.iter().find(|e| e.name == name).map(|e| crate::katalog::short(e, 44))).unwrap_or_default();
+        let it = |l: &str, n: String| Item { label: format!("{l:<22}"), note: n };
+        let items = [it("Pasang di proyek ini", note), it("Nanti", "lanjut tanpa skill ini".into()),
+                     it("Jangan tanya lagi", "skill tidak ditawarkan lagi; /skill tetap bisa".into())];
+        return match pick(scr, &format!("{}: {why}", n.label()), "↑↓ atau 1-3 pilih · Enter lanjut · Esc nanti", &items, false)? {
+            Some(0) => {
+                scr.draw(&[(DIM, format!("Memasang skill {name}…"))]);
+                let r = crate::katalog::fetch().and_then(|c| crate::katalog::install(&c, &[name.to_string()], &cwd, false, true));
+                Ok(match r {
+                    Ok(d) => (true, Some(format!("✓ {}", d.lines.join("\n  ")))),
+                    Err(e) => (false, Some(format!("✗ Skill {name}: {e}"))),
+                })
+            }
+            Some(2) => {
+                mute(n)?;
+                Ok((false, Some("Skill tidak ditawarkan lagi; /skill atau llmy skill tetap bisa.".into())))
+            }
+            _ => Ok((false, None)),
+        };
+    }
     if n == Need::Vision {
         let it = |l: &str, n: &str| Item { label: format!("{l:<26}"), note: n.into() };
         // Model utama tidak bisa melihat gambar dan tidak ada model vision lokal.
@@ -1158,7 +1184,7 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
         Need::Searxng => "pasang otomatis (±300 MB, tanpa admin) atau isi alamat".into(),
         Need::Tectonic => "unduh Tectonic (±20 MB, tanpa admin); paket LaTeX diunduh saat dipakai".into(),
         Need::Pdfium => "unduh PDFium dari pdfium-binaries (±8 MB, tanpa admin)".into(),
-        Need::Vision | Need::Update => String::new(),
+        Need::Vision | Need::Update | Need::Skill(_) => String::new(),
         Need::ProviderKey(p) => find(p).map_or(String::new(), |f| format!("buat kunci di {}", f.key_url)),
         Need::Git => match crate::git::install_plan() {
             Some((c, root)) => format!("{}{c}", if root && !crate::sys::is_root() { "sudo " } else { "" }),
@@ -1176,7 +1202,7 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
                     None => None,
                 },
                 // Ditangani di awal fungsi.
-                Need::Vision | Need::Update => None,
+                Need::Vision | Need::Update | Need::Skill(_) => None,
                 Need::ProviderKey(p) => match find(p) {
                     Some(f) => {
                         let head = [(DIM, format!("{}: {}", f.label, f.key_url))];

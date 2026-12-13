@@ -34,6 +34,14 @@ pub fn init(cwd: &Path) {
     *LIST.lock().unwrap_or_else(|e| e.into_inner()) = list;
 }
 
+/// Baca ulang; true bila daftar berubah (skill dipasang lewat `/skill`, `llmy skill` dari `bash`, atau tangan, selagi llmy terbuka).
+pub fn reload(cwd: &Path) -> bool {
+    let key = |l: &[Skill]| l.iter().map(|s| format!("{}\0{}\0{}", s.name, s.description, s.dir.display())).collect::<Vec<_>>();
+    let before = key(&list());
+    init(cwd);
+    key(&list()) != before
+}
+
 pub fn list() -> Vec<Skill> {
     LIST.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -74,7 +82,7 @@ fn scan(roots: &[PathBuf], top: &Path) -> Vec<Skill> {
     out
 }
 
-fn valid_name(n: &str) -> bool {
+pub fn valid_name(n: &str) -> bool {
     (1..=64).contains(&n.len())
         && n.split('-').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
 }
