@@ -35,6 +35,7 @@ mod pracari;
 mod sumber;
 mod pdf;
 mod tectonic;
+mod skills;
 mod sys;
 mod tele;
 mod text;

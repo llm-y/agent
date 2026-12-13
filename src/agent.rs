@@ -354,6 +354,7 @@ pub(crate) fn system_prompt(cwd: &std::path::Path, rules: &str, checks: &[Check]
         let c: Vec<String> = checks.iter().map(|c| c.describe()).collect();
         s += &format!("\nAfter each step that changes files, llmy runs these checks itself and appends the result to your edit's tool result: {}. Fix every error they report. A file content that already failed a check is rejected if written again.", c.join("; "));
     }
+    s += &crate::skills::prompt();
     if !rules.is_empty() {
         s += "\n\n# Project instructions\nFollow these. The user's own messages take precedence.\n\n";
         s += rules;
@@ -387,6 +388,9 @@ impl Agent {
             source: crate::sumber::Mode::from_env(), turn_dois: Default::default(), pre_dois: vec![],
             dasar: crate::dasar::Mode::from_env(), turn_hits: None, thin_done: false,
         };
+        // Skill dibaca sebelum skema dan system prompt dibangun (keduanya memuat daftarnya).
+        crate::skills::init(&a.cwd);
+        a.tools = tools::schema();
         // JSON skema + pembungkus per provider (perkiraan).
         a.schema_bytes = a.tools.to_string().len() * 11 / 10;
         a.system();
@@ -2185,6 +2189,22 @@ impl Agent {
             self.send(Ev::Tool { title: "wakeup".into(), detail: vec![] });
             return match r {
                 Ok((text, summary)) => {
+                    self.send(Ev::ToolDone { ok: true, summary: summary.clone() });
+                    (Output { text, summary, ok: true }, Step::Continue)
+                }
+                Err(e) => {
+                    self.send(Ev::ToolDone { ok: false, summary: e.clone() });
+                    (Output::err(e), Step::Continue)
+                }
+            };
+        }
+        // Agent Skills (`skills.rs`): isi SKILL.md atau berkas lain di folder skill, tanpa izin (dipasang pengguna sendiri).
+        if name == "skill" {
+            let r = crate::skills::run(&args);
+            self.send(Ev::Tool { title: format!("skill {}", args["name"].as_str().unwrap_or("")), detail: vec![] });
+            return match r {
+                Ok((text, summary)) => {
+                    self.stat.skill += 1;
                     self.send(Ev::ToolDone { ok: true, summary: summary.clone() });
                     (Output { text, summary, ok: true }, Step::Continue)
                 }

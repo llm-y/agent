@@ -34,7 +34,7 @@ const FILE_MAX: u64 = 10 << 20;
 /// botnya; laporan pengguna 2026-12-08: Groq 413 -> tool inti -> "kirim via telegram" dijawab "tidak ada bot token") dan tool yang
 /// namanya disebut di permintaan (`request`).
 pub fn lean_schema(full: &Value, request: &str) -> Value {
-    const CORE: [&str; 10] = ["read", "write", "edit", "bash", "ls", "grep", "pdf", "job", "remember", "telegram"];
+    const CORE: [&str; 11] = ["read", "write", "edit", "bash", "ls", "grep", "pdf", "job", "remember", "telegram", "skill"];
     let words: Vec<String> = request.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| w.len() > 2).map(String::from).collect();
     let short = |s: &str, n: usize| -> String {
         let first = s.split(". ").next().unwrap_or(s);
@@ -110,6 +110,7 @@ pub fn schema() -> Value {
     a.extend(web::schema());
     a.extend(crate::tele::tool_schema());
     a.extend(crate::pantau::tool_schema());
+    a.extend(crate::skills::tool_schema());
     v
 }
 
