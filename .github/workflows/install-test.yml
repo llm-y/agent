@@ -45,17 +45,18 @@ jobs:
       fail-fast: false
       matrix:
         shell: [pwsh, powershell]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     env:
       PS1: ${{ inputs.ps1 || 'https://ll.my.id/install.ps1' }}
     steps:
-      - shell: ${{ matrix.shell }}
-        run: |
+      - run: |
           irm $env:PS1 | iex
           llmy --version
       # Galat unduh (laporan pengguna 2026-12-14, PowerShell 5.1: "Unable to connect to the remote server"; ll.my.id
       # terbuka, GitHub tidak): pesan menyebut host yang putus dan jalan keluarnya, tanpa menutup PowerShell.
-      - shell: ${{ matrix.shell }}
-        run: |
+      - run: |
           $s = irm $env:PS1
           $env:LLMY_VERSION = '0.0.0'
           $o = & { iex $s } *>&1 | Out-String
