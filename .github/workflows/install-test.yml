@@ -63,6 +63,9 @@ jobs:
           $env:LLMY_VERSION = $null
           Write-Host $o
           if ($o -notmatch 'berkas itu tidak ada\. Periksa LLMY_VERSION=0\.0\.0') { throw 'pesan 404 tidak muncul' }
+      # Proses baru: PowerShell 5.1 memakai ulang koneksi keep-alive ke github.com dari unduhan sebelumnya di proses yang sama.
+      - run: |
+          $s = irm $env:PS1
           Add-Content "$env:SystemRoot\System32\drivers\etc\hosts" "`r`n127.0.0.1 github.com"
           ipconfig /flushdns | Out-Null
           $o = & { iex $s } *>&1 | Out-String
