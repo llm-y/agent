@@ -6,6 +6,10 @@ on:
     workflows: [release]
     types: [completed]
   workflow_dispatch:
+    inputs:
+      ps1:
+        description: alamat install.ps1 (uji sebelum tayang, mis. raw.githubusercontent.com/<commit>)
+        default: https://ll.my.id/install.ps1
 
 permissions:
   contents: read
@@ -41,14 +45,28 @@ jobs:
       fail-fast: false
       matrix:
         shell: [pwsh, powershell]
+    env:
+      PS1: ${{ inputs.ps1 || 'https://ll.my.id/install.ps1' }}
     steps:
-      - if: matrix.shell == 'pwsh'
-        shell: pwsh
+      - shell: ${{ matrix.shell }}
         run: |
-          irm https://ll.my.id/install.ps1 | iex
+          irm $env:PS1 | iex
           llmy --version
-      - if: matrix.shell == 'powershell'
-        shell: powershell
+      # Galat unduh (laporan pengguna 2026-12-14, PowerShell 5.1: "Unable to connect to the remote server"; ll.my.id
+      # terbuka, GitHub tidak): pesan menyebut host yang putus dan jalan keluarnya, tanpa menutup PowerShell.
+      - shell: ${{ matrix.shell }}
         run: |
-          irm https://ll.my.id/install.ps1 | iex
-          llmy --version
+          $s = irm $env:PS1
+          $env:LLMY_VERSION = '0.0.0'
+          $o = & { iex $s } *>&1 | Out-String
+          $env:LLMY_VERSION = $null
+          Write-Host $o
+          if ($o -notmatch 'berkas itu tidak ada\. Periksa LLMY_VERSION=0\.0\.0') { throw 'pesan 404 tidak muncul' }
+          Add-Content "$env:SystemRoot\System32\drivers\etc\hosts" "`r`n127.0.0.1 github.com"
+          ipconfig /flushdns | Out-Null
+          $o = & { iex $s } *>&1 | Out-String
+          Write-Host $o
+          foreach ($w in 'github\.com: tidak tersambung', 'release-assets\.githubusercontent\.com: tersambung', 'hotspot', 'releases/latest') {
+            if ($o -notmatch $w) { throw "diagnosis jaringan tanpa '$w'" }
+          }
+          if ($o -match 'Terpasang') { throw 'terpasang padahal GitHub diblokir' }
