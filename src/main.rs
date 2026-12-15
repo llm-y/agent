@@ -115,6 +115,21 @@ Opsi:
       --sessions       daftar sesi di folder ini
       --no-session     jangan simpan sesi
       --allow <daftar> tanpa tanya: edit, bash, memory, web, telegram, atau all (pisahkan dengan koma)
+      --allow-bash <awalan,...>  bash tanpa tanya hanya untuk perintah yang diawali salah satu awalan ini (dipisah
+                       koma), mis. './cekinbox.sh,./notif.sh'. Tiap perintah dalam ; && | dan for...do harus cocok;
+                       $(...), backtick, dan <(...) tidak pernah cocok. Yang tidak cocok ditanya (di -p: ditolak, exit 1).
+                       Env LLMY_ALLOW_BASH
+      --deny-bash <awalan,...>   perintah yang diawali awalan ini selalu ditolak, juga dengan --auto/--allow bash,
+                       mis. 'git push,git commit'; model diberi tahu dan giliran berlanjut. Penjaga kesalahan model,
+                       bukan sandbox. Env LLMY_DENY_BASH
+      --gate-cmd <cmd> gerbang akhir giliran yang dijalankan walau tidak ada file berubah (env LLMY_GATE_CMD), mis.
+                       './cekinbox.sh | grep -q tidak-ada'. Exit != 0: keluarannya dikembalikan ke model
+                       (maks. 2 kali), lalu berhenti dengan exit 1
+      --rules <file>   instruksi proyek hanya dari file ini (AGENTS.md/CLAUDE.md lain dan ~/.config/llmy/AGENTS.md tidak
+                       dibaca); off = tanpa instruksi; noimport = baca seperti biasa tanpa mengikuti @import. Env LLMY_RULES
+      --no-rules       sama dengan --rules off
+      --json           (-p) stdout berisi satu objek JSON: jawaban, model yang menjawab, perpindahan ke cadangan, jumlah
+                       tool, tool gagal/ditolak, alasan berhenti, exit. Tanpa --json, -p menulis satu baris ringkasan ke stderr
       --verify <cmd>   periksa setelah edit dengan perintah ini (env LLMY_VERIFY); off mematikan.
                        Bawaan: cargo check, go build/vet, tsc, atau py_compile menurut proyek
                        (ditanya seperti bash, kecuali --auto atau --allow bash)
@@ -139,7 +154,9 @@ Opsi:
   -p, --print <prompt> sekali jalan
   -h, --help / -V, --version
 
-Instruksi dibaca dari AGENTS.md (atau CLAUDE.md), akar git sampai folder kerja.
+Instruksi dibaca dari AGENTS.md (atau CLAUDE.md), akar git sampai folder kerja, dengan @import ala Claude Code (berkas di dalam
+proyek, maks. 4 tingkat); jatahnya seperdelapan context model (8.000-64.000 byte), berkas sendiri didahulukan dari isi impor.
+LLMY_SNAPSHOT=off: tanpa snapshot git (refs/llmy/*) di repo folder kerja, mis. job yang hanya menjalankan perintah di repo orang lain.
 Memori: bagian Memory di AGENTS.md proyek, atau ~/.config/llmy/AGENTS.md untuk semua proyek.
 API tersimpan di ~/.config/llmy/api.json (Windows: %APPDATA%\\llmy), hanya bisa dibaca pemiliknya.
 Sesi disimpan di ~/.local/state/llmy/sessions (Windows: %LOCALAPPDATA%\\llmy), hanya bisa dibaca pemiliknya.
@@ -181,6 +198,10 @@ struct Opts {
     vision: Option<String>,
     /// `--effort auto` / `LLMY_EFFORT=auto`.
     effort_auto: bool,
+    /// `--gate-cmd` / `LLMY_GATE_CMD`.
+    gate_cmd: Option<String>,
+    /// `--json`: ringkasan -p sebagai JSON di stdout.
+    json: bool,
 }
 
 fn default_model() -> String {
@@ -205,7 +226,12 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
         review: env("LLMY_REVIEW").or(cfg.review),
         vision: env("LLMY_VISION_MODEL").or(cfg.vision),
         effort_auto: false,
+        gate_cmd: env("LLMY_GATE_CMD").filter(|c| !c.trim().is_empty()),
+        json: false,
     };
+    o.perm.bash_allow = env("LLMY_ALLOW_BASH").map(|s| perm::prefixes(&s)).unwrap_or_default();
+    o.perm.bash_deny = env("LLMY_DENY_BASH").map(|s| perm::prefixes(&s)).unwrap_or_default();
+    let mut rules = env("LLMY_RULES");
     let mut flow = env("LLMY_MODE").or(cfg.mode).unwrap_or("loop".into());
     if let Some(f) = env("LLMY_FALLBACK") {
         o.fallback = api::split_list(&f);
@@ -253,6 +279,12 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
             "--vision" => o.vision = Some(val()?),
             "--fallback" => o.fallback = api::split_list(&val()?),
             "--auto" => o.perm.all.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--allow-bash" => o.perm.bash_allow.extend(perm::prefixes(&val()?)),
+            "--deny-bash" => o.perm.bash_deny.extend(perm::prefixes(&val()?)),
+            "--gate-cmd" => o.gate_cmd = Some(val()?).filter(|c| !c.trim().is_empty()),
+            "--rules" => rules = Some(val()?),
+            "--no-rules" => rules = Some("off".into()),
+            "--json" => o.json = true,
             "--allow" => {
                 for s in val()?.split(',') {
                     match s {
@@ -271,6 +303,9 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
     }
     if let Some(e) = effort.as_deref().filter(|e| !["low", "medium", "high", "xhigh", "max", "auto", "off"].contains(e)) {
         return Err(format!("LLMY_EFFORT tidak mengenal `{e}`"));
+    }
+    if let Some(r) = rules {
+        rules::set(&r)?;
     }
     effort = effort.filter(|e| e != "off");
     o.effort_auto = effort.as_deref() == Some("auto");
@@ -369,7 +404,10 @@ fn main() {
     };
     // Git wajib (2026-11-28): snapshot, versi terbaik, dan pembanding antarmuka memakai repo folder kerja.
     let sid = session.as_mut().and_then(Session::id).unwrap_or_else(|| format!("p{}", std::process::id()));
-    let (repo, git_note) = match git::open(&cwd, &sid) {
+    // LLMY_SNAPSHOT=off (laporan pengguna 2026-12-16): job yang hanya menjalankan perintah di repo tim lain tidak menulis refs/llmy/*
+    // dan tidak meng-init git. Snapshot, versi terbaik, dan /undo berbasis git mati.
+    let snap_off = env("LLMY_SNAPSHOT").is_some_and(|v| v == "off");
+    let (repo, git_note) = match if snap_off { Ok(git::Open::Skipped(String::new())) } else { git::open(&cwd, &sid) } {
         Ok(git::Open::Repo(r)) => (Some(r), None),
         Ok(git::Open::Skipped(why)) => (None, Some(why)),
         Err(e) => die(&e),
@@ -394,7 +432,7 @@ fn main() {
         .with_verify(o.verify)
         .with_session(session, history);
     agent.repo = repo;
-    if let Some(n) = git_note {
+    if let Some(n) = git_note.filter(|n| !n.is_empty()) {
         let _ = tx.send(agent::Ev::Info(n));
     }
     (agent.flow, agent.planner, agent.fallback, agent.subagent) = (o.flow, planner, o.fallback, subagent);
@@ -402,6 +440,7 @@ fn main() {
     // Model vision pembantu: dicari saat pertama dibutuhkan (model utama tidak bisa melihat dan tool butuh gambar).
     agent.eyes_spec = o.vision.clone().unwrap_or_default();
     agent.effort_auto = o.effort_auto;
+    agent.gate_cmd = o.gate_cmd.clone();
     let (ctx, crx) = channel();
     std::thread::spawn(move || agent.serve(crx));
     match o.prompt {
@@ -435,7 +474,7 @@ fn main() {
                 }
             }
             let _ = ctx.send(Cmd::User(p));
-            let code = print_mode(rx, o.resume.is_some());
+            let code = print_mode(rx, o.resume.is_some(), o.json);
             job::wait_all(&cancel);
             job::stop_all();
             std::process::exit(code);
@@ -460,12 +499,18 @@ fn list(session: Option<&Session>) {
     }
 }
 
-/// Jawaban ke stdout, jejak tool ke stderr.
-fn print_mode(rx: std::sync::mpsc::Receiver<Ev>, replay: bool) -> i32 {
+/// Jawaban ke stdout, jejak tool ke stderr. `json`: stdout hanya satu objek JSON di akhir (jawaban + ringkasan).
+fn print_mode(rx: std::sync::mpsc::Receiver<Ev>, replay: bool, json: bool) -> i32 {
     let mut code = 0;
     let mut nl = true;
     let mut old = replay;
+    let (mut answer, mut last) = (String::new(), String::new());
+    let mut summary: Option<serde_json::Value> = None;
+    let mut errors: Vec<String> = vec![];
     let out = |s: &str| {
+        if json {
+            return;
+        }
         let mut o = std::io::stdout();
         if o.write_all(s.as_bytes()).and_then(|_| o.flush()).is_err() {
             std::process::exit(1);
@@ -478,9 +523,17 @@ fn print_mode(rx: std::sync::mpsc::Receiver<Ev>, replay: bool) -> i32 {
             Ev::Text(_) if old => {}
             Ev::Text(s) => {
                 nl = s.ends_with('\n');
+                answer += &s;
                 out(&ui::sanitize(&s));
             }
+            Ev::Summary(v) => summary = Some(v),
             Ev::Tool { title, detail } => {
+                // --json: hasil = teks model terakhir (jawaban akhir), bukan gabungan semua teks giliran. Gerbang akhir juga
+                // berupa langkah, jadi teks sebelum langkah disimpan dulu.
+                if !answer.trim().is_empty() {
+                    last = std::mem::take(&mut answer);
+                }
+                answer.clear();
                 if !nl {
                     out("\n");
                     nl = true;
@@ -500,6 +553,7 @@ fn print_mode(rx: std::sync::mpsc::Receiver<Ev>, replay: bool) -> i32 {
             }
             Ev::Error(s) => {
                 eprintln!("Error: {}", ui::sanitize(&s));
+                errors.push(s);
                 code = 1;
             }
             Ev::Report { url, .. } => eprintln!("Laporkan masalah ini ke @{} (isi terisi di Telegram, Anda yang menekan kirim):\n{url}", lapor::bot()),
@@ -510,7 +564,34 @@ fn print_mode(rx: std::sync::mpsc::Receiver<Ev>, replay: bool) -> i32 {
     if !nl {
         out("\n");
     }
+    let mut v = summary.unwrap_or_else(|| serde_json::json!({}));
+    if json {
+        v["result"] = (if answer.trim().is_empty() { last } else { answer }).trim().into();
+        v["errors"] = errors.into();
+        v["exit"] = code.into();
+        println!("{v}");
+    } else if v.get("end").is_some() {
+        eprintln!("{}", summary_line(&v, code));
+    }
     code
+}
+
+/// Satu baris ringkasan -p di stderr (log cron): akhir, model (dan cadangan), tool, gagal, ditolak, waktu.
+fn summary_line(v: &serde_json::Value, code: i32) -> String {
+    let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    let n = |k: &str| v[k].as_u64().unwrap_or(0);
+    let mut model = s("model");
+    if let Some(f) = v["fallback"].as_array().filter(|f| !f.is_empty()) {
+        let steps: Vec<String> = f.iter().map(|x| format!("{} -> {} sesudah {} tool", x["from"].as_str().unwrap_or("?"), x["to"].as_str().unwrap_or("?"), x["after_tools"])).collect();
+        model += &format!(" (cadangan: {})", steps.join("; "));
+    }
+    let reason = s("reason");
+    let reason = if reason.is_empty() || reason == s("end") { String::new() } else { format!(" ({})", reason.chars().take(160).collect::<String>()) };
+    let gate = match (n("gate_fail"), n("gate_cmd_fail")) {
+        (0, 0) => String::new(),
+        (a, b) => format!(", uji gagal {a}, gerbang akhir gagal {b}"),
+    };
+    format!("llmy: {}{reason} · {model} · {} tool, {} gagal, {} ditolak{gate} · {} dtk · exit {code}", s("end"), n("tools"), n("tool_fail"), n("denied"), v["secs"])
 }
 
 fn die(e: &str) -> ! {

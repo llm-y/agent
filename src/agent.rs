@@ -75,6 +75,8 @@ pub enum Ev {
     Done,
     /// Dari bot Telegram (`tele.rs`), hanya mode interaktif.
     Tele(crate::tele::In),
+    /// Ringkasan giliran `-p` (bukan interaktif): `--json`, atau satu baris di stderr.
+    Summary(Value),
 }
 
 pub enum Cmd {
@@ -221,6 +223,13 @@ pub struct Agent {
     /// Effort otomatis (`--effort auto`, `LLMY_EFFORT=auto`, `/effort auto`): tiap pesan pengguna mulai dari low (Ollama:
     /// thinking mati), naik saat uji proyek gagal, 3 tool gagal berturut-turut, atau siklus panggilan.
     pub effort_auto: bool,
+    /// `--gate-cmd`/`LLMY_GATE_CMD`: gerbang akhir giliran walau tidak ada file berubah (laporan pengguna 2026-12-16, job cron:
+    /// "51 pesan ditangani" padahal 20 belum disentuh, exit 0).
+    pub gate_cmd: Option<String>,
+    /// Perpindahan ke model cadangan di giliran ini (untuk ringkasan -p).
+    switches: Vec<Value>,
+    /// Model di awal giliran.
+    turn_model: String,
     /// Pemberitahuan file besar yang tidak ikut snapshot sudah ditampilkan.
     big_told: bool,
     /// Pertanyaan `ask` di giliran ini (maks. `ASK_MAX`).
@@ -372,7 +381,7 @@ impl Agent {
             checks: vec![], verify_ok: false, vmem: verify::Memory::default(),
             flow: Flow::Loop, planner: None, fallback: vec![], snap: None, sub: false,
             subagent: None, worked: 0, reviewers: vec![], review_spec: String::new(), eyes: vec![], eyes_spec: String::new(), eyes_warned: false, eyes_ready: false, turn_log: BTreeMap::new(), turn_git: Default::default(), turn_snap: None, lost_told: Default::default(), undo: vec![], note: None, tree: None, gates: vec![], gate_ok: None,
-            touched: Default::default(), stat: Default::default(), readonly: false,
+            touched: Default::default(), stat: Default::default(), readonly: false, gate_cmd: None, switches: vec![], turn_model: String::new(),
             gate_mode: match crate::provider::env("LLMY_GATE").as_deref() {
                 Some("off") => GateMode::Off,
                 Some("nudge") => GateMode::Nudge,
@@ -500,6 +509,8 @@ impl Agent {
                     self.turn_git.clear();
                     self.web_fail = false;
                     self.stat = crate::metrics::Turn { start: Some(std::time::Instant::now()), ..Default::default() };
+                    self.switches.clear();
+                    self.turn_model = self.provider.label();
                     self.effort_reset();
                     self.last_request = user_part(&s).chars().take(600).collect();
                     self.refresh_tools();
@@ -532,6 +543,9 @@ impl Agent {
                     let flow = if self.flow == Flow::Bdi { "bdi" } else { "loop" };
                     self.stat.loose_edits = tools::LOOSE.swap(0, std::sync::atomic::Ordering::Relaxed);
                     crate::metrics::write(&self.stat, &self.provider.label(), flow, &end, self.used);
+                    if !self.interactive {
+                        self.summary(&end);
+                    }
                     if drop_images(&mut self.msgs) {
                         strip_thinking(&mut self.msgs);
                     }
@@ -1442,6 +1456,7 @@ impl Agent {
         let mut fail_mark = 0;
         // Uji yang gagal dikembalikan ke model paling banyak dua kali per giliran; DOI yang gagal sekali.
         let mut gate_left = 2;
+        let mut gate_cmd_left = 2;
         let mut source_left = 1;
         let mut ground_left = 1;
         let mut job_left = 1;
@@ -1581,6 +1596,17 @@ impl Agent {
                         GateEnd::Fail(_) => return self.stuck("Berhenti: uji proyek masih gagal setelah dua kali diperbaiki. Ketik \"lanjutkan\" atau beri arahan lain.".into()),
                         GateEnd::Pass | GateEnd::Skip => {}
                     }
+                }
+                if !self.sub && !self.cancel.is_set() && self.gate_mode != GateMode::Off
+                    && let Some(fb) = self.gate_cmd_check()
+                {
+                    if gate_cmd_left == 0 {
+                        let cmd = self.gate_cmd.clone().unwrap_or_default();
+                        return self.stuck(format!("Berhenti: gerbang akhir `{cmd}` masih gagal setelah dua kali dikembalikan ke model; tugas belum selesai."));
+                    }
+                    gate_cmd_left -= 1;
+                    self.push(json!({"role":"user","content":fb}));
+                    continue;
                 }
                 if !self.sub && !self.cancel.is_set() && self.source != crate::sumber::Mode::Off
                     && let Some(fb) = self.source_gate(&r.content, source_left > 0 && self.source.feeds())
@@ -1936,6 +1962,7 @@ impl Agent {
                     strip_thinking(&mut self.msgs);
                     self.provider = p;
                     (self.used, self.counted) = (0, 0);
+                    self.switches.push(json!({"from": from, "to": self.provider.label(), "after_tools": self.stat.steps, "error": short}));
                     self.send(Ev::Info(format!("{from} gagal ({short}); pindah ke cadangan {}.", self.provider.label())));
                     self.warn_remote();
                     self.status();
@@ -2294,6 +2321,14 @@ impl Agent {
             return (Output::err(e), Step::Continue);
         }
         self.send(Ev::Tool { title: p.title.clone(), detail: detail(&p) });
+        // `--deny-bash`: ditolak di semua mode (juga --auto), sebelum izin; giliran berlanjut.
+        if let Action::Bash { cmd, .. } = &p.action
+            && let Some(d) = self.perm.bash_denied(cmd).map(str::to_string)
+        {
+            self.stat.denied += 1;
+            self.send(Ev::ToolDone { ok: false, summary: format!("ditolak (--deny-bash: {d})") });
+            return (Output::err(format!("blocked: commands starting with `{d}` are not allowed in this run (--deny-bash). Do not try it another way. Continue without it, or say in your answer that it is needed.")), Step::Continue);
+        }
         // Arahkan ke cara tanpa izin dulu, alih-alih langsung mengganggu pengguna.
         if !self.perm.auto(&p)
             && let Some((hint, short)) = redirect(&p)
@@ -2308,6 +2343,7 @@ impl Agent {
                 Answer::Yes => {}
                 Answer::Always => self.perm.remember(&p),
                 Answer::No if self.interactive => {
+                    self.stat.denied += 1;
                     self.send(Ev::ToolDone { ok: false, summary: "ditolak".into() });
                     if p.memory {
                         return (Output::err("the user declined; nothing was saved. Continue the task"), Step::Continue);
@@ -2321,9 +2357,11 @@ impl Agent {
                 }
                 // Hentikan secara pasti: model kecil cenderung mengaku berhasil setelah ditolak.
                 Answer::No => {
+                    self.stat.denied += 1;
                     self.send(Ev::ToolDone { ok: false, summary: "ditolak".into() });
                     let need = match &p.action {
-                        Action::Bash { .. } => "jalankan ulang dengan --allow bash atau --auto",
+                        Action::Bash { .. } if !self.perm.bash_allow.is_empty() => "perintah tidak cocok dengan awalan --allow-bash; tambahkan awalannya, atau --allow bash/--auto",
+                        Action::Bash { .. } => "jalankan ulang dengan --allow bash, --allow-bash <awalan>, atau --auto",
                         Action::Write { .. } if !p.guarded => "jalankan ulang dengan --allow edit atau --auto",
                         Action::Web { .. } => "jalankan ulang dengan --allow web atau --auto",
                         Action::Telegram { .. } if !p.guarded => "jalankan ulang dengan --allow telegram atau --auto",
@@ -3504,6 +3542,45 @@ impl Agent {
             return GateEnd::Fail(BLIND.into());
         }
         GateEnd::Fail(format!("{BLIND}\n{all}{code}"))
+    }
+
+    /// `--gate-cmd`: perintah pengguna di akhir giliran, juga tanpa file berubah. Ditulis pengguna sendiri, jadi tidak ditanya.
+    /// Gagal -> umpan balik untuk model (keluaran perintah), atau None bila lulus/tidak ada.
+    fn gate_cmd_check(&mut self) -> Option<String> {
+        let cmd = self.gate_cmd.clone()?;
+        self.send(Ev::Tool { title: "gerbang akhir".into(), detail: vec![('$', 0, cmd.chars().take(160).collect())] });
+        let o = tools::run_check(&cmd, 600, &self.cwd, self.provider.ctx, &self.cancel);
+        if o.ok || self.cancel.is_set() {
+            self.send(Ev::ToolDone { ok: o.ok, summary: if o.ok { "lulus".into() } else { "dibatalkan".into() } });
+            return None;
+        }
+        self.stat.gate_cmd_fail += 1;
+        self.send(Ev::ToolDone { ok: false, summary: "gagal; dikembalikan ke model".into() });
+        let out: String = o.text.chars().take(4_000).collect();
+        Some(format!(
+            "[llmy ran the completion check given by the user and it FAILS, so the task is NOT finished yet. Do not claim it is done. \
+             Continue working until this check passes.\n$ {cmd}\n{out}]"
+        ))
+    }
+
+    /// Ringkasan giliran -p: model awal dan akhir, perpindahan ke cadangan, tool, gagal, ditolak, alasan berhenti.
+    fn summary(&self, end: &str) {
+        let secs = self.stat.start.map_or(0.0, |s| s.elapsed().as_secs_f64());
+        self.send(Ev::Summary(json!({
+            "end": end,
+            "reason": self.last_end,
+            "model": self.provider.label(),
+            "model_start": self.turn_model,
+            "fallback": self.switches,
+            "tools": self.stat.steps,
+            "tool_fail": self.stat.tool_fail,
+            "denied": self.stat.denied,
+            "gate_fail": self.stat.gate_fail,
+            "gate_cmd_fail": self.stat.gate_cmd_fail,
+            "llm_calls": self.stat.calls,
+            "tokens": self.stat.tokens_total,
+            "secs": (secs * 10.0).round() / 10.0,
+        })));
     }
 
     /// Jalankan pemeriksaan untuk file yang diubah di langkah ini. Hasilnya untuk model,

@@ -1364,6 +1364,8 @@ impl Ui {
                 self.busy = false;
                 self.quit = true;
             }
+            // Hanya untuk -p (agent tidak mengirimnya di mode interaktif).
+            Ev::Summary(_) => {}
             Ev::Done => {
                 self.end_text();
                 if !std::mem::take(&mut self.looping) {

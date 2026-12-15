@@ -58,6 +58,9 @@ pub struct Turn {
     pub tokens_total: u64,
     /// Rekaman OpenAlex dari pencarian sebelum menulis (`pracari`, E16).
     pub pracari: u32,
+    /// Tool yang ditolak (izin tidak ada di -p, ditolak pengguna, atau `--deny-bash`) dan gerbang `--gate-cmd` yang gagal.
+    pub denied: u32,
+    pub gate_cmd_fail: u32,
     pub start: Option<Instant>,
 }
 
@@ -86,6 +89,10 @@ pub fn write(t: &Turn, model: &str, flow: &str, end: &str, tokens: u64) {
         "gate_pass": t.gate_pass, "gate_fail": t.gate_fail, "subagents": t.subagents,
         "repaired_args": t.repaired_args, "loose_edits": t.loose_edits, "iface_warn": t.iface_warn, "iface_block": t.iface_block, "bib_block": t.bib_block, "review": t.review, "cite_missing": t.cite_missing, "bib_unverified": t.bib_unverified, "review_revise": t.review_revise, "cycles": t.cycles, "effort_up": t.effort_up, "ask": t.ask, "ask_text": t.ask_text, "skill": t.skill, "reread_same": t.reread_same, "reread_diff": t.reread_diff, "restored": t.restored, "scripts": t.scripts, "dois": t.dois, "dois_bad": t.dois_bad, "source_fail": t.source_fail, "ground_bad": t.ground_bad, "ground_fail": t.ground_fail, "calls": t.calls, "tokens_total": t.tokens_total, "pracari": t.pracari,
     });
+    // json! dibatasi kedalaman rekursi makronya: kolom baru ditambahkan di luar.
+    let mut v = v;
+    v["denied"] = t.denied.into();
+    v["gate_cmd_fail"] = t.gate_cmd_fail.into();
     let open = std::fs::OpenOptions::new().create(true).append(true).open(&f);
     if let Ok(mut h) = open {
         let _ = writeln!(h, "{v}");
