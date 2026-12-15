@@ -60,6 +60,26 @@ jobs:
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "versi tidak valid: $version" >&2; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Versi $version"
+      # Isi rilis untuk `llmy update` tanpa API GitHub (60 permintaan/jam per IP tanpa token, habis di jaringan bersama):
+      # baris "vX.Y.Z feat: ..."/"fix: ..." dari subjek commit, 30 versi terakhir, terbaru dulu; diunduh seperti aset lain.
+      - name: Catatan rilis
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          v=v$VERSION
+          prev=$v ref=HEAD
+          for t in $(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 30); do
+            [ "$t" = "$v" ] && continue
+            git log --format=%s "$t..$ref" | { grep -E '^(feat|fix): ' || true; } | sed "s/^/$prev /"
+            prev=$t ref=$t
+          done > CATATAN.txt
+          cat CATATAN.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: catatan
+          path: CATATAN.txt
+          if-no-files-found: error
 
   build:
     needs: version
