@@ -1,5 +1,5 @@
 //! Pembaruan llmy (2026-12-06, usul pengguna). Ditawarkan, tidak dipasang diam-diam: saat llmy interaktif dibuka, versi terbaru
-//! dicek paling sering sekali sehari (GitHub Releases); bila lebih baru, isi rilisnya ditampilkan dan pengguna memilih lewat menu
+//! dicek paling sering sekali sehari (GitHub Releases, tanpa API); bila lebih baru, isi rilisnya ditampilkan dan pengguna memilih lewat menu
 //! `Need::Update` (Perbarui sekarang / Nanti / Jangan tanya lagi). `llmy update [--cek|--rollback]` dan `/update` memasang langsung.
 //! Pemasangan sama dengan installer: aset menurut arsitektur dan libc binary ini, SHA-256 dari `SHA256SUMS`, `tar` untuk membuka,
 //! binary baru dijalankan dulu (`--version`), lalu diganti lewat rename (aman walau sedang berjalan, juga di Windows); yang lama
@@ -14,9 +14,10 @@ const REPO: &str = "llm-y/agent";
 /// Jeda antar pengecekan otomatis.
 const EVERY: u64 = 86_400;
 
-/// Alamat API dan unduhan; `LLMY_UPDATE_URL` mengarahkan keduanya ke server tiruan (uji).
-fn base(api: bool) -> String {
-    crate::provider::env("LLMY_UPDATE_URL").unwrap_or_else(|| if api { "https://api.github.com".into() } else { "https://github.com".into() })
+/// Alamat unduhan GitHub, bukan `api.github.com`: API tanpa token dibatasi 60 permintaan per jam per IP, cepat habis di jaringan
+/// kampus/kantor yang keluar lewat satu IP (2026-12-15, usul pengguna). `LLMY_UPDATE_URL` mengarahkan ke server tiruan (uji).
+fn base() -> String {
+    crate::provider::env("LLMY_UPDATE_URL").unwrap_or_else(|| "https://github.com".into())
 }
 
 /// Pengecekan otomatis boleh: bukan build lokal (kecuali diarahkan ke server uji), tidak dimatikan.
@@ -61,7 +62,7 @@ pub(crate) fn get(url: &str, max: u64) -> Result<Vec<u8>, String> {
     let mut url = url.to_string();
     for _ in 0..5 {
         let (host, path) = split(&url).ok_or_else(|| format!("alamat tidak dikenal: {url}"))?;
-        let headers = vec![("User-Agent", "llmy".to_string()), ("Accept", "application/vnd.github+json, */*".to_string())];
+        let headers = vec![("User-Agent", "llmy".to_string()), ("Accept", "*/*".to_string())];
         let mut out = vec![];
         match http::download(&Req { base: host, method: "GET", path, headers: &headers, body: "" }, &Cancel::default(), &mut out, max) {
             Ok(_) => return Ok(out),
@@ -100,9 +101,7 @@ pub fn latest(force: bool) -> Result<String, String> {
     {
         return Ok(t.to_string());
     }
-    let raw = get(&format!("{}/repos/{REPO}/releases/latest", base(true)), 1 << 20)?;
-    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-    let tag = v["tag_name"].as_str().ok_or("jawaban GitHub tanpa tag_name")?.to_string();
+    let tag = latest_tag()?;
     if let Some(f) = f {
         let _ = std::fs::create_dir_all(f.parent().unwrap_or(Path::new(".")));
         let _ = std::fs::write(f, serde_json::json!({"checked": now(), "latest": tag}).to_string());
@@ -110,25 +109,45 @@ pub fn latest(force: bool) -> Result<String, String> {
     Ok(tag)
 }
 
-/// Ringkasan isi rilis: subjek commit `feat:`/`fix:` di antara versi ini dan `tag` (catatan rilis GitHub hanya tautan). Kosong bila gagal.
+/// Tag rilis terbaru: `releases/latest` dialihkan ke `releases/tag/<tag>`; tag dibaca dari pengalihan itu, tanpa mengikutinya.
+fn latest_tag() -> Result<String, String> {
+    let url = format!("{}/{REPO}/releases/latest", base());
+    let (host, path) = split(&url).ok_or_else(|| format!("alamat tidak dikenal: {url}"))?;
+    let headers = vec![("User-Agent", "llmy".to_string())];
+    match http::download(&Req { base: host, method: "GET", path, headers: &headers, body: "" }, &Cancel::default(), &mut std::io::sink(), 1 << 20) {
+        Err(f) if (300..400).contains(&f.status) => {
+            let to = f.location.unwrap_or_default();
+            tag_from(&to).ok_or_else(|| format!("pengalihan releases/latest tanpa tag versi: {to}"))
+        }
+        Ok(_) => Err("GitHub tidak mengalihkan releases/latest (belum ada rilis?)".into()),
+        Err(f) => Err(format!("{} (HTTP {})", f.msg, f.status)),
+    }
+}
+
+/// "https://github.com/llm-y/agent/releases/tag/v0.54.0" -> "v0.54.0"; bukan tag versi (halaman login, rilis kosong) -> None.
+fn tag_from(location: &str) -> Option<String> {
+    location.rsplit_once("/releases/tag/").map(|(_, t)| t.trim_end_matches('/').to_string()).filter(|t| parse(t).is_some())
+}
+
+/// Ringkasan isi rilis: butir `feat:`/`fix:` dari aset `CATATAN.txt` rilis `tag` (dibuat release.yml dari subjek commit; catatan rilis
+/// GitHub hanya tautan), untuk versi sesudah versi ini sampai `tag`. Kosong bila gagal (rilis sebelum v0.54.1 tidak punya berkas itu).
 pub fn notes(tag: &str) -> Vec<String> {
-    let url = format!("{}/repos/{REPO}/compare/v{}...{tag}", base(true), crate::VERSION.trim_start_matches('v'));
-    let Ok(v) = get(&url, 4 << 20).and_then(|r| serde_json::from_slice::<serde_json::Value>(&r).map_err(|e| e.to_string())) else { return vec![] };
-    let mut out: Vec<String> = v["commits"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c["commit"]["message"].as_str())
-        .filter_map(|m| m.lines().next())
-        .filter_map(|l| l.strip_prefix("feat: ").or(l.strip_prefix("fix: ")))
+    let Ok(raw) = get(&format!("{}/{REPO}/releases/download/{tag}/CATATAN.txt", base()), 1 << 20) else { return vec![] };
+    pick_notes(&String::from_utf8_lossy(&raw), tag, crate::VERSION)
+}
+
+/// Baris `CATATAN.txt`: "v0.54.1 fix: ...", terbaru dulu. Maks. 6 butir, 110 karakter.
+fn pick_notes(text: &str, tag: &str, current: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.trim_end().split_once(' '))
+        .filter(|(v, _)| newer(v, current) && !newer(v, tag))
+        .filter_map(|(_, m)| m.strip_prefix("feat: ").or(m.strip_prefix("fix: ")))
         .map(|l| {
             let s: String = l.chars().take(110).collect();
             if s.len() < l.len() { format!("{s}…") } else { s }
         })
-        .collect();
-    out.reverse();
-    out.truncate(6);
-    out
+        .take(6)
+        .collect()
 }
 
 /// Pembaruan tersedia (tag), untuk pengecekan otomatis saat llmy dibuka.
@@ -154,7 +173,7 @@ pub fn install(tag: &str) -> Result<String, String> {
 }
 
 fn place(tag: &str, name: &str, tmp: &Path, dir: &Path, exe: &Path) -> Result<String, String> {
-    let url = format!("{}/{REPO}/releases/download/{tag}", base(false));
+    let url = format!("{}/{REPO}/releases/download/{tag}", base());
     let arch = get(&format!("{url}/{name}"), 200 << 20).map_err(|e| format!("unduh {name}: {e}"))?;
     let sums = get(&format!("{url}/SHA256SUMS"), 1 << 20).map_err(|e| format!("unduh SHA256SUMS: {e}"))?;
     let want = String::from_utf8_lossy(&sums)
@@ -325,5 +344,22 @@ mod tests {
         assert!(a.starts_with("llmy-") && (a.ends_with(".tar.gz") || a.ends_with(".zip")), "{a}");
         assert_eq!(split("https://github.com/a/b"), Some(("https://github.com", "/a/b")));
         assert_eq!(split("http://127.0.0.1:9/x"), Some(("http://127.0.0.1:9", "/x")));
+    }
+
+    #[test]
+    fn tag_dari_pengalihan_releases_latest() {
+        assert_eq!(tag_from("https://github.com/llm-y/agent/releases/tag/v0.54.0").as_deref(), Some("v0.54.0"));
+        assert_eq!(tag_from("/llm-y/agent/releases/tag/v1.2.3/").as_deref(), Some("v1.2.3"));
+        assert_eq!(tag_from("https://github.com/llm-y/agent/releases"), None);
+        assert_eq!(tag_from("https://github.com/llm-y/agent/releases/tag/nightly"), None);
+    }
+
+    #[test]
+    fn catatan_rilis_hanya_versi_sesudah_yang_terpasang() {
+        let t = "v0.56.0 feat: c\nv0.55.1 fix: b\nv0.55.1 chore: x\nv0.55.0 feat: a\nv0.54.0 fix: lama\n";
+        assert_eq!(pick_notes(t, "v0.55.1", "0.54.0"), ["b", "a"]);
+        assert_eq!(pick_notes(t, "v0.56.0", "0.55.1"), ["c"]);
+        assert!(pick_notes(t, "v0.56.0", "0.56.0").is_empty() && pick_notes("<html>", "v1.0.0", "0.1.0").is_empty());
+        assert_eq!(pick_notes(&"v1.0.0 fix: z\n".repeat(9), "v1.0.0", "0.1.0").len(), 6);
     }
 }
