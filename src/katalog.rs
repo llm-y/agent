@@ -11,8 +11,8 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Batas instruksi proyek yang dibaca llmy (`rules::MAX`).
-const AGENTS_MAX: usize = 8_000;
+/// Jatah instruksi proyek yang pasti terbaca utuh untuk context berapa pun (`rules::MIN`).
+const AGENTS_MAX: usize = crate::rules::MIN;
 const FILE_MAX: u64 = 2 * 1024 * 1024;
 const DAY: u64 = 86_400;
 

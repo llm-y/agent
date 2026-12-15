@@ -1,11 +1,20 @@
 //! Instruksi proyek: AGENTS.md (atau CLAUDE.md) dari akar git sampai folder kerja,
-//! plus ~/.config/llmy/AGENTS.md. Dibatasi agar context model kecil tidak habis.
+//! plus ~/.config/llmy/AGENTS.md. Dibatasi menurut context model: model kecil tidak kehabisan context, model besar membaca
+//! instruksi utuh (laporan pengguna 2026-12-16: CLAUDE.md bot chat dipotong di 8.000 karakter padahal modelnya Nemotron 128K).
 
 use crate::{memory, sys};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const MAX: usize = 8_000;
+/// Jatah paling kecil, untuk context berapa pun (juga batas core AGENTS.md yang dipasang `katalog`).
+pub const MIN: usize = 8_000;
+const MAX: usize = 64_000;
+
+/// Jatah byte instruksi: seperdelapan context (perkiraan 3 byte per token), antara `MIN` dan `MAX`.
+/// Ollama 32K -> 12.288 byte, OpenAI-kompatibel 128K -> 48.000, Claude/Gemini 200K -> 64.000.
+pub fn budget(ctx: u64) -> usize {
+    (ctx.saturating_mul(3) / 8).clamp(MIN as u64, MAX as u64) as usize
+}
 
 pub struct Rules {
     pub text: String,
@@ -22,11 +31,12 @@ pub fn top(cwd: &Path) -> &Path {
     cwd.ancestors().find(|d| d.join(".git").exists()).unwrap_or(cwd)
 }
 
-pub fn load(cwd: &Path) -> Rules {
-    load_from(cwd, global())
+/// `ctx`: context model dalam token (`Provider::ctx`).
+pub fn load(cwd: &Path, ctx: u64) -> Rules {
+    load_from(cwd, global(), budget(ctx))
 }
 
-fn load_from(cwd: &Path, global: Option<PathBuf>) -> Rules {
+fn load_from(cwd: &Path, global: Option<PathBuf>, max: usize) -> Rules {
     let top = top(cwd);
     let mut dirs: Vec<&Path> = cwd.ancestors().take_while(|d| d.starts_with(top)).collect();
     dirs.reverse();
@@ -52,7 +62,7 @@ fn load_from(cwd: &Path, global: Option<PathBuf>) -> Rules {
     }
     let mut r = Rules { text: String::new(), files: vec![], truncated: false };
     // Yang terdekat dengan folder kerja paling penting: jatah dihitung dari belakang.
-    let mut left = MAX;
+    let mut left = max;
     let mut parts = vec![];
     for (p, s) in found.iter().rev() {
         let s = memory::front(s.trim());
@@ -93,12 +103,24 @@ mod tests {
         fs::write(d.join("p/a/CLAUDE.md"), "kalah").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(d.join("AGENTS.md"), d.join("p/a/b/AGENTS.md")).unwrap();
-        let r = load_from(&d.join("p/a/b"), None);
+        let r = load_from(&d.join("p/a/b"), None, MIN);
         assert_eq!(r.files, ["CLAUDE.md", "a/AGENTS.md"]);
         assert!(r.text.find("akar").unwrap() < r.text.find("dekat").unwrap());
         assert!(!r.text.contains("kalah") && !r.text.contains("luar") && !r.truncated);
-        fs::write(d.join("p/a/AGENTS.md"), "é".repeat(MAX)).unwrap();
-        let r = load_from(&d.join("p/a"), None);
+        fs::write(d.join("p/a/AGENTS.md"), "é".repeat(MIN)).unwrap();
+        let r = load_from(&d.join("p/a"), None, MIN);
         assert!(r.truncated && r.files == ["a/AGENTS.md"]);
+        // Model ber-context besar membaca file yang sama utuh.
+        let r = load_from(&d.join("p/a"), None, budget(128_000));
+        assert!(!r.truncated && r.text.contains(&"é".repeat(MIN)));
+    }
+
+    #[test]
+    fn jatah_instruksi_menurut_context() {
+        assert_eq!(budget(4_096), MIN);
+        assert_eq!(budget(32_768), 12_288);
+        assert_eq!(budget(128_000), 48_000);
+        assert_eq!(budget(200_000), MAX);
+        assert_eq!(budget(u64::MAX), MAX);
     }
 }

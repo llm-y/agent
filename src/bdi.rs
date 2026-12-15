@@ -256,7 +256,7 @@ impl Agent {
 
     fn decompose(&mut self, goal: &str, bel: &Beliefs) -> Result<Vec<Desire>, String> {
         self.send(Ev::Work("Merencanakan"));
-        let rules = rules::load(&self.cwd).text;
+        let rules = rules::load(&self.cwd, self.provider.ctx).text;
         let rules: String = rules.chars().take(2_000).collect();
         let user = format!(
             "Goal:\n{goal}\n\nEarlier conversation:\n{}\n\nProject files:\n{}\n\nUncommitted changes:\n{}\n\nProject instructions:\n{}",
@@ -396,7 +396,7 @@ impl Agent {
             u += &format!("\n{note}\n");
         }
         u += &self.slices(&it.files);
-        let rules = rules::load(&self.cwd).text;
+        let rules = rules::load(&self.cwd, self.provider.ctx).text;
         let sys = agent::system_prompt(&self.cwd, &rules, &self.checks) + WORK_RULE;
         let main = std::mem::replace(&mut self.msgs, vec![json!({"role":"system","content":sys})]);
         let views = std::mem::take(&mut self.views);

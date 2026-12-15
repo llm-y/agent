@@ -406,7 +406,7 @@ impl Agent {
         self.checks = verify::detect(&self.cwd, custom.as_deref());
         self.gates = verify::gates(&self.cwd, custom.as_deref());
         self.verify_ok = custom.is_some();
-        let m = json!({"role":"system","content":system_prompt(&self.cwd, &rules::load(&self.cwd).text, &self.checks)});
+        let m = json!({"role":"system","content":system_prompt(&self.cwd, &rules::load(&self.cwd, self.provider.ctx).text, &self.checks)});
         self.msgs[0] = m;
         self
     }
@@ -419,19 +419,25 @@ impl Agent {
         self
     }
 
-    /// Bangun ulang pesan sistem (juga membaca ulang AGENTS.md).
+    /// Bangun ulang pesan sistem (juga membaca ulang AGENTS.md; jatahnya menurut context sekarang).
     fn system(&mut self) {
-        let r = rules::load(&self.cwd);
+        let r = self.system_msg();
+        if !r.files.is_empty() {
+            let cut = if r.truncated { " (dipotong: terlalu panjang)" } else { "" };
+            self.send(Ev::Info(format!("Instruksi: {}{cut}", r.files.join(", "))));
+        }
+    }
+
+    /// Pesan sistem dibangun ulang tanpa pemberitahuan. Pemanggil yang mengubah riwayat lama wajib `strip_thinking`.
+    fn system_msg(&mut self) -> rules::Rules {
+        let r = rules::load(&self.cwd, self.provider.ctx);
         let m = json!({"role":"system","content":system_prompt(&self.cwd, &r.text, &self.checks)});
         if self.msgs.is_empty() {
             self.msgs.push(m);
         } else {
             self.msgs[0] = m;
         }
-        if !r.files.is_empty() {
-            let cut = if r.truncated { " (dipotong: terlalu panjang)" } else { "" };
-            self.send(Ev::Info(format!("Instruksi: {}{cut}", r.files.join(", "))));
-        }
+        r
     }
 
     /// Gagal menyimpan tidak menghentikan kerja; cukup diberi tahu sekali.
@@ -1861,6 +1867,8 @@ impl Agent {
         }
         self.tools = tools::lean_schema(&tools::schema(), &self.last_request);
         self.schema_bytes = self.tools.to_string().len() * 11 / 10;
+        // Jatah AGENTS.md/CLAUDE.md mengikuti context yang baru.
+        self.system_msg();
         strip_thinking(&mut self.msgs);
         let lim = limit.map(|l| format!(" ({l} token per menit)")).unwrap_or_default();
         self.send(Ev::Info(format!("{}: permintaan melebihi batas provider{lim}; tool dikurangi ke yang inti dan context diperkecil, lalu diulang.", self.provider.label())));
@@ -1894,6 +1902,7 @@ impl Agent {
         }
         self.views.clear();
         (self.used, self.counted) = (0, 0);
+        self.system_msg();
         strip_thinking(&mut self.msgs);
         let lim = limit.map(|l| format!(" ({l} token)")).unwrap_or_default();
         self.send(Ev::Info(format!(
@@ -2040,7 +2049,7 @@ impl Agent {
         if !files.is_empty() {
             u += &format!("\nStart from: {}\n", files.join(", "));
         }
-        let rules = rules::load(&self.cwd).text;
+        let rules = rules::load(&self.cwd, self.subagent.as_ref().unwrap_or(&self.provider).ctx).text;
         let sys = system_prompt(&self.cwd, &rules, &self.checks) + SUB_RULE;
         let before: Vec<PathBuf> = self.turn_log.keys().cloned().collect();
         let main = std::mem::replace(&mut self.msgs, vec![json!({"role":"system","content":sys})]);
@@ -2082,9 +2091,9 @@ impl Agent {
     /// hanya tool baca. Aman dijalankan bersamaan karena tidak ada yang menulis.
     fn readonly_tasks(&mut self, jobs: Vec<(String, Vec<String>)>) -> Vec<Output> {
         let n = jobs.len();
-        let rules = rules::load(&self.cwd).text;
-        let sys = system_prompt(&self.cwd, &rules, &[]) + SUB_RULE + READONLY_RULE;
         let provider = self.subagent.clone().unwrap_or_else(|| self.provider.clone());
+        let rules = rules::load(&self.cwd, provider.ctx).text;
+        let sys = system_prompt(&self.cwd, &rules, &[]) + SUB_RULE + READONLY_RULE;
         for (k, (t, _)) in jobs.iter().enumerate() {
             let first: String = t.trim().lines().next().unwrap_or("").chars().take(90).collect();
             self.send(Ev::Info(format!("▶ sub-agent {}/{n} (baca saja{}): {first}", k + 1, if n > 1 { ", paralel" } else { "" })));
