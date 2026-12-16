@@ -117,19 +117,29 @@ Opsi:
       --allow <daftar> tanpa tanya: edit, bash, memory, web, telegram, atau all (pisahkan dengan koma)
       --allow-bash <awalan,...>  bash tanpa tanya hanya untuk perintah yang diawali salah satu awalan ini (dipisah
                        koma), mis. './cekinbox.sh,./notif.sh'. Tiap perintah dalam ; && | dan for...do harus cocok;
-                       $(...), backtick, dan <(...) tidak pernah cocok. Yang tidak cocok ditanya (di -p: ditolak, exit 1).
+                       $(...), backtick, <(...), dan pengalihan ke berkas (> x, >> x, 2> x, &> x; /dev/null dan 2>&1 boleh)
+                       tidak pernah cocok. Yang tidak cocok ditanya (di -p: lihat --on-reject).
                        Env LLMY_ALLOW_BASH
       --deny-bash <awalan,...>   perintah yang diawali awalan ini selalu ditolak, juga dengan --auto/--allow bash,
-                       mis. 'git push,git commit'; model diberi tahu dan giliran berlanjut. Penjaga kesalahan model,
-                       bukan sandbox. Env LLMY_DENY_BASH
-      --gate-cmd <cmd> gerbang akhir giliran yang dijalankan walau tidak ada file berubah (env LLMY_GATE_CMD), mis.
-                       './cekinbox.sh | grep -q tidak-ada'. Exit != 0: keluarannya dikembalikan ke model
-                       (maks. 2 kali), lalu berhenti dengan exit 1
+                       mis. 'git push,git commit'; model diberi tahu dan giliran berlanjut. Dicocokkan juga sesudah
+                       pembungkus (env, sudo, nice, nohup, timeout, ...), path program (/usr/bin/git), dan opsi global git
+                       (-C, -c, --git-dir, --no-pager, ...). Penjaga kesalahan model, bukan sandbox: alias git dan skrip
+                       tidak terbaca. Env LLMY_DENY_BASH
+      --gate-cmd <cmd> gerbang akhir giliran yang dijalankan walau tidak ada file berubah (env LLMY_GATE_CMD). Exit != 0:
+                       keluarannya dikembalikan ke model (maks. 2 kali), lalu berhenti dengan exit 1. Cetak keadaannya dulu
+                       agar model tahu apa yang tertinggal, mis.
+                       'out=\"$(./cekinbox.sh)\"; printf \"%s\\n\" \"$out\"; printf \"%s\\n\" \"$out\" | grep -q \"^tidak ada pesan\"'
+      --on-reject <continue|stop>  (-p) tool tanpa izin: continue = model diberi tahu dan run berlanjut (maks. 3 per
+                       giliran, lalu berhenti), stop = run berhenti dengan exit 1. Bawaan continue bila --gate-cmd dipasang
+                       (klaim palsu dijaga gerbang), selain itu stop. Env LLMY_ON_REJECT
       --rules <file>   instruksi proyek hanya dari file ini (AGENTS.md/CLAUDE.md lain dan ~/.config/llmy/AGENTS.md tidak
-                       dibaca); off = tanpa instruksi; noimport = baca seperti biasa tanpa mengikuti @import. Env LLMY_RULES
+                       dibaca); off = tanpa instruksi; noimport = sama dengan --no-import. Berkas bernama off/noimport: ./off.
+                       Env LLMY_RULES
       --no-rules       sama dengan --rules off
+      --no-import      @import di file instruksi tidak diikuti (disebut di baris Instruksi:)
       --json           (-p) stdout berisi satu objek JSON: jawaban, model yang menjawab, perpindahan ke cadangan, jumlah
-                       tool, tool gagal/ditolak, alasan berhenti, exit. Tanpa --json, -p menulis satu baris ringkasan ke stderr
+                       tool, tool gagal dan ditolak (terpisah), alasan berhenti, exit. Tanpa --json, -p menulis satu baris
+                       ringkasan ke stderr: n tool, n gagal (tanpa yang ditolak), n ditolak
       --verify <cmd>   periksa setelah edit dengan perintah ini (env LLMY_VERIFY); off mematikan.
                        Bawaan: cargo check, go build/vet, tsc, atau py_compile menurut proyek
                        (ditanya seperti bash, kecuali --auto atau --allow bash)
@@ -202,6 +212,8 @@ struct Opts {
     gate_cmd: Option<String>,
     /// `--json`: ringkasan -p sebagai JSON di stdout.
     json: bool,
+    /// `--on-reject` / `LLMY_ON_REJECT`; None = continue bila `--gate-cmd`, selain itu stop.
+    on_reject: Option<bool>,
 }
 
 fn default_model() -> String {
@@ -228,7 +240,15 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
         effort_auto: false,
         gate_cmd: env("LLMY_GATE_CMD").filter(|c| !c.trim().is_empty()),
         json: false,
+        on_reject: None,
     };
+    if let Some(v) = env("LLMY_ON_REJECT") {
+        o.on_reject = Some(match v.as_str() {
+            "continue" => true,
+            "stop" => false,
+            _ => return Err(format!("LLMY_ON_REJECT tidak mengenal `{v}` (continue atau stop)")),
+        });
+    }
     o.perm.bash_allow = env("LLMY_ALLOW_BASH").map(|s| perm::prefixes(&s)).unwrap_or_default();
     o.perm.bash_deny = env("LLMY_DENY_BASH").map(|s| perm::prefixes(&s)).unwrap_or_default();
     let mut rules = env("LLMY_RULES");
@@ -284,6 +304,14 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
             "--gate-cmd" => o.gate_cmd = Some(val()?).filter(|c| !c.trim().is_empty()),
             "--rules" => rules = Some(val()?),
             "--no-rules" => rules = Some("off".into()),
+            "--no-import" => rules::no_import(),
+            "--on-reject" => {
+                o.on_reject = Some(match val()?.as_str() {
+                    "continue" => true,
+                    "stop" => false,
+                    v => return Err(format!("--on-reject tidak mengenal `{v}` (continue atau stop)")),
+                })
+            }
             "--json" => o.json = true,
             "--allow" => {
                 for s in val()?.split(',') {
@@ -441,6 +469,7 @@ fn main() {
     agent.eyes_spec = o.vision.clone().unwrap_or_default();
     agent.effort_auto = o.effort_auto;
     agent.gate_cmd = o.gate_cmd.clone();
+    agent.on_reject_continue = o.on_reject.unwrap_or(o.gate_cmd.is_some());
     let (ctx, crx) = channel();
     std::thread::spawn(move || agent.serve(crx));
     match o.prompt {

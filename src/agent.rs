@@ -226,6 +226,12 @@ pub struct Agent {
     /// `--gate-cmd`/`LLMY_GATE_CMD`: gerbang akhir giliran walau tidak ada file berubah (laporan pengguna 2026-12-16, job cron:
     /// "51 pesan ditangani" padahal 20 belum disentuh, exit 0).
     pub gate_cmd: Option<String>,
+    /// `--on-reject continue` (laporan pengguna 2026-12-16): di -p, tool tanpa izin dikembalikan ke model dan giliran berlanjut
+    /// (maks. `REJECT_MAX` per giliran) alih-alih menghentikan run. Bawaan: continue bila `--gate-cmd` dipasang (klaim palsu dijaga
+    /// gerbang), selain itu stop.
+    pub on_reject_continue: bool,
+    /// Penolakan izin di giliran ini yang dikembalikan ke model (`--on-reject continue`); `--deny-bash` tidak dihitung.
+    rejects: u32,
     /// Perpindahan ke model cadangan di giliran ini (untuk ringkasan -p).
     switches: Vec<Value>,
     /// Model di awal giliran.
@@ -284,6 +290,9 @@ const BLIND: &str = "[llmy ran the project's tests after your changes and they F
 
 /// Giliran yang bisa dibatalkan dengan `/undo`.
 const UNDO_MAX: usize = 20;
+
+/// Penolakan izin yang dikembalikan ke model per giliran -p dengan `--on-reject continue`; berikutnya run berhenti seperti biasa.
+const REJECT_MAX: u32 = 3;
 
 /// Pertanyaan `ask` paling banyak per giliran: model kecil bisa bertanya terus alih-alih bekerja.
 const ASK_MAX: u32 = 3;
@@ -381,7 +390,7 @@ impl Agent {
             checks: vec![], verify_ok: false, vmem: verify::Memory::default(),
             flow: Flow::Loop, planner: None, fallback: vec![], snap: None, sub: false,
             subagent: None, worked: 0, reviewers: vec![], review_spec: String::new(), eyes: vec![], eyes_spec: String::new(), eyes_warned: false, eyes_ready: false, turn_log: BTreeMap::new(), turn_git: Default::default(), turn_snap: None, lost_told: Default::default(), undo: vec![], note: None, tree: None, gates: vec![], gate_ok: None,
-            touched: Default::default(), stat: Default::default(), readonly: false, gate_cmd: None, switches: vec![], turn_model: String::new(),
+            touched: Default::default(), stat: Default::default(), readonly: false, gate_cmd: None, on_reject_continue: false, rejects: 0, switches: vec![], turn_model: String::new(),
             gate_mode: match crate::provider::env("LLMY_GATE").as_deref() {
                 Some("off") => GateMode::Off,
                 Some("nudge") => GateMode::Nudge,
@@ -510,6 +519,7 @@ impl Agent {
                     self.web_fail = false;
                     self.stat = crate::metrics::Turn { start: Some(std::time::Instant::now()), ..Default::default() };
                     self.switches.clear();
+                    self.rejects = 0;
                     self.turn_model = self.provider.label();
                     self.effort_reset();
                     self.last_request = user_part(&s).chars().take(600).collect();
@@ -2367,6 +2377,12 @@ impl Agent {
                         Action::Telegram { .. } if !p.guarded => "jalankan ulang dengan --allow telegram atau --auto",
                         _ => "path di luar folder kerja, di .git, atau file rahasia; pakai mode interaktif",
                     };
+                    if self.on_reject_continue && self.rejects < REJECT_MAX {
+                        self.rejects += 1;
+                        self.send(Ev::Info(format!("{} tidak diizinkan ({need}); model diberi tahu, run berlanjut ({}/{REJECT_MAX}).", p.title, self.rejects)));
+                        return (Output::err("not allowed in this run (no permission for this tool or command). Do not retry it or try it another way. \
+                            Continue the task without it, and if it is truly needed, say so in your final answer.".to_string()), Step::Continue);
+                    }
                     self.send(Ev::Error(format!("{} tidak diizinkan, tidak ada yang dikerjakan untuk langkah ini: {need}.", p.title)));
                     return (Output::err("ditolak"), Step::Stop);
                 }
@@ -3556,7 +3572,11 @@ impl Agent {
         }
         self.stat.gate_cmd_fail += 1;
         self.send(Ev::ToolDone { ok: false, summary: "gagal; dikembalikan ke model".into() });
-        let out: String = o.text.chars().take(4_000).collect();
+        let mut out: String = o.text.chars().take(4_000).collect();
+        // `grep -q` dan sejenisnya tidak mencetak apa pun: model tidak tahu apa yang tertinggal (laporan pengguna 2026-12-16).
+        if out.lines().all(|l| { let l = l.trim(); l.is_empty() || l == "(tanpa output)" || l.starts_with("[exit") }) {
+            out = format!("{}\n(the check printed nothing; find out yourself what is still unfinished, e.g. by running the same check or listing the remaining items)", out.trim());
+        }
         Some(format!(
             "[llmy ran the completion check given by the user and it FAILS, so the task is NOT finished yet. Do not claim it is done. \
              Continue working until this check passes.\n$ {cmd}\n{out}]"
@@ -3573,7 +3593,8 @@ impl Agent {
             "model_start": self.turn_model,
             "fallback": self.switches,
             "tools": self.stat.steps,
-            "tool_fail": self.stat.tool_fail,
+            // Tool yang ditolak juga berakhir gagal di loop: "gagal" di sini tanpa yang ditolak, supaya keduanya tidak tumpang tindih.
+            "tool_fail": self.stat.tool_fail.saturating_sub(self.stat.denied),
             "denied": self.stat.denied,
             "gate_fail": self.stat.gate_fail,
             "gate_cmd_fail": self.stat.gate_cmd_fail,

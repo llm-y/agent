@@ -64,6 +64,9 @@ pub fn split_cmd(cmd: &str) -> Vec<String> {
                 i += 1;
                 continue;
             }
+            // `2>&1`, `&>`, `>&2`, `<&3`, `>|` adalah pengalihan, bukan pemisah perintah.
+            '&' if !sq && !dq && (i > 0 && matches!(cs[i - 1], '>' | '<') || cs.get(i + 1) == Some(&'>')) => {}
+            '|' if !sq && !dq && i > 0 && cs[i - 1] == '>' => {}
             ';' | '&' | '|' | '\n' | '(' | ')' | '{' | '}' if !sq && !dq => {
                 push(&mut cur, &mut out);
                 i += 1;
@@ -96,6 +99,109 @@ fn strip_head(s: &str) -> String {
         None | Some(&("done" | "fi" | "esac")) => String::new(),
         _ => w.join(" "),
     }
+}
+
+/// Bentuk baku perintah sederhana untuk `--deny-bash` (laporan pengguna 2026-12-16: `git -C . push`, `git -c k=v push`, `env git push`,
+/// `/usr/bin/git push` lolos dari `--deny-bash 'git push'`): kutip di sekitar kata dibuang, pembungkus (`env`, `sudo`, `doas`, `nice`,
+/// `nohup`, `timeout`, `stdbuf`, `ionice`, `time`, `command`, `exec`) dan penetapan variabel di depan dilewati, path absolut atau relatif
+/// program jadi nama dasarnya, dan opsi global git (`-C <dir>`, `-c <k=v>`, `--git-dir`, `--work-tree`, `--no-pager`, `-P`, ...) dilewati
+/// sehingga yang dicocokkan subperintahnya. Alias git dan skrip tetap tidak terbaca: ini penjaga kesalahan model, bukan sandbox.
+pub fn normalize(seg: &str) -> String {
+    let w: Vec<String> = seg.split_whitespace().map(|x| x.trim_matches(|c| c == '"' || c == '\'').to_string()).collect();
+    let mut i = 0;
+    let assign = |x: &str| x.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    // Lewati opsi pembungkus; `with_arg`: opsi yang memakan kata berikutnya.
+    let skip_opts = |i: &mut usize, with_arg: &[&str]| {
+        while *i < w.len() && w[*i].starts_with('-') && w[*i] != "--" {
+            let o = w[*i].as_str();
+            *i += if with_arg.contains(&o) { 2 } else { 1 };
+        }
+        if *i < w.len() && w[*i] == "--" {
+            *i += 1;
+        }
+    };
+    loop {
+        if i >= w.len() {
+            return String::new();
+        }
+        let x = w[i].as_str();
+        let base = x.rsplit('/').next().unwrap_or(x);
+        match base {
+            _ if assign(x) => i += 1,
+            "env" => {
+                i += 1;
+                skip_opts(&mut i, &["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]);
+                while i < w.len() && assign(&w[i]) {
+                    i += 1;
+                }
+            }
+            "sudo" | "doas" => {
+                i += 1;
+                skip_opts(&mut i, &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--user", "--group", "--chdir", "--prompt"]);
+            }
+            "nice" | "ionice" | "stdbuf" | "nohup" | "time" | "command" | "builtin" | "exec" => {
+                i += 1;
+                skip_opts(&mut i, &["-n", "-c", "-p", "-i", "-o", "-e", "-a", "--adjustment", "--classdata", "--class"]);
+            }
+            "timeout" => {
+                i += 1;
+                skip_opts(&mut i, &["-s", "-k", "--signal", "--kill-after"]);
+                i += 1; // durasi
+            }
+            _ => break,
+        }
+    }
+    let mut out = vec![w[i].rsplit('/').next().unwrap_or(&w[i]).to_string()];
+    i += 1;
+    if out[0] == "git" {
+        let with_arg = ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path", "--list-cmds"];
+        while i < w.len() && w[i].starts_with('-') {
+            i += if with_arg.contains(&w[i].as_str()) { 2 } else { 1 };
+        }
+    }
+    out.extend(w[i.min(w.len())..].iter().cloned());
+    out.join(" ")
+}
+
+/// Perintah sederhana yang menulis ke berkas lewat pengalihan (`>`, `>>`, `&>`, `2>`, `>|`, `1>`) selain `/dev/null`; `2>&1`, `>&2`
+/// (salin fd) tidak. Untuk `--allow-bash` (laporan pengguna 2026-12-16: `./cek.sh > hasil.txt` lolos dan membuat berkas).
+pub fn writes_file(seg: &str) -> bool {
+    let cs: Vec<char> = seg.chars().collect();
+    let (mut sq, mut dq) = (false, false);
+    let mut i = 0;
+    while i < cs.len() {
+        match cs[i] {
+            '\\' if !sq => i += 1,
+            '\'' if !dq => sq = !sq,
+            '"' if !sq => dq = !dq,
+            '>' if !sq && !dq => {
+                let mut j = i + 1;
+                while j < cs.len() && matches!(cs[j], '>' | '|') {
+                    j += 1;
+                }
+                if cs.get(j) == Some(&'&') {
+                    // `>&2`, `>&-`: salin/tutup fd; `>& berkas` (bash) tetap menulis.
+                    if cs.get(j + 1).is_some_and(|c| c.is_ascii_digit() || *c == '-') {
+                        i = j + 2;
+                        continue;
+                    }
+                    j += 1;
+                }
+                while j < cs.len() && cs[j] == ' ' {
+                    j += 1;
+                }
+                let target: String = cs[j..].iter().take_while(|c| !c.is_whitespace() && !matches!(c, ';' | '|' | '&')).collect();
+                if target.trim_matches(|c| c == '"' || c == '\'') != "/dev/null" {
+                    return true;
+                }
+                i = j + target.len();
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// `pola` cocok dengan perintah sederhana `seg` bila sama, atau `seg` diawali `pola` lalu spasi.
@@ -145,7 +251,7 @@ impl Perm {
         }
         let segs = split_cmd(cmd);
         !segs.is_empty()
-            && segs.iter().all(|s| s.starts_with("for ") || self.bash_allow.iter().any(|p| starts(s, p)))
+            && segs.iter().all(|s| s.starts_with("for ") || (!writes_file(s) && self.bash_allow.iter().any(|p| starts(s, p))))
     }
 
     /// Awalan `--deny-bash` yang cocok, juga di dalam `bash -c "..."`/`sh -c`/`eval` (teksnya dipecah lagi).
@@ -162,7 +268,8 @@ impl Perm {
                     segs.extend(split_cmd(rest.trim_matches(|c| c == '"' || c == '\'')));
                 }
             }
-            if let Some(p) = self.bash_deny.iter().find(|p| starts(&s, p)) {
+            let n = normalize(&s);
+            if let Some(p) = self.bash_deny.iter().find(|p| starts(&s, p) || starts(&n, &normalize(p))) {
                 return Some(p);
             }
             i += 1;
@@ -238,6 +345,15 @@ mod tests {
                    "A=1 ./cari.sh 'a; b'", "./cekinbox.sh && ./notif.sh \"selesai | ok\""] {
             assert!(p.auto(&bash(ok)), "{ok}");
         }
+        // Pengalihan ke berkas menulis berkas apa saja; /dev/null dan salin fd tidak.
+        for ok in ["./cekinbox.sh > /dev/null", "./cekinbox.sh 2>&1", "./cekinbox.sh >/dev/null 2>&1 | ./notif.sh", "./cekinbox.sh &>/dev/null",
+                   "./notif.sh 'a > b'", "./cekinbox.sh 2> /dev/null"] {
+            assert!(p.auto(&bash(ok)), "{ok}");
+        }
+        for no in ["./cekinbox.sh > hasil.txt", "./cekinbox.sh >> log", "./cekinbox.sh 2>err.txt", "./cekinbox.sh &> semua", "./cekinbox.sh >| x",
+                   "./cekinbox.sh 1>x", "./cekinbox.sh >& x", "./cekinbox.sh | tee x"] {
+            assert!(!p.auto(&bash(no)), "{no}");
+        }
         for no in ["./cekinbox.sh; rm -rf x", "./cekinbox.shx", "rm x", "./cari.sh $(rm x)", "./cari.sh `id`", "for i in $(ls); do ./cari.sh $i; done",
                    "./cari.sh > >(sh)", "./cari.sh || curl x", "./cari.sh $(./cari.sh x)", "./cari.sh \"`./cari.sh`\"", ""] {
             assert!(!p.auto(&bash(no)), "{no}");
@@ -249,6 +365,14 @@ mod tests {
         assert_eq!(p.bash_denied("if true; then git push; fi"), Some("git push"));
         assert_eq!(p.bash_denied("git status; ./notif.sh 'git push nanti'"), None);
         assert_eq!(p.bash_denied("git pushx"), None);
+        // Laporan pengguna 2026-12-16 (v0.55.0): bentuk lain dari perintah yang sama.
+        for v in ["git -C . push --dry-run origin HEAD", "git -c core.pager=cat push --dry-run origin HEAD", "env git push --dry-run origin HEAD",
+                  "/usr/bin/git push --dry-run origin HEAD", "env -i A=1 git push", "sudo -u x git push", "nice -n 5 nohup git push", "timeout 30 git push",
+                  "timeout -s KILL 30s /usr/bin/git --no-pager --git-dir=.git push", "git --work-tree . --git-dir .git push", "\"git\" push", "command git push"] {
+            assert_eq!(p.bash_denied(v), Some("git push"), "{v}");
+        }
+        assert_eq!(p.bash_denied("git -C push status"), None);
+        assert_eq!(p.bash_denied("env | grep push"), None);
         // Larangan juga berlaku di mode auto (diperiksa sebelum izin di agent), daftar izin tidak menimpanya.
         p.allow_bash = true;
         assert!(p.bash_denied("git push").is_some());

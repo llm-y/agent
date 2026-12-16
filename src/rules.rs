@@ -35,28 +35,32 @@ pub fn top(cwd: &Path) -> &Path {
 /// bertentangan dengan tugas job cron `-p`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pick {
-    /// AGENTS.md/CLAUDE.md dari akar git sampai folder kerja + global, @import diikuti.
+    /// AGENTS.md/CLAUDE.md dari akar git sampai folder kerja + global.
     Auto,
-    /// Sama, tanpa mengikuti @import.
-    NoImport,
     /// Tanpa instruksi proyek.
     Off,
-    /// Hanya berkas ini (@import di dalamnya diikuti, di dalam folder berkas itu).
+    /// Hanya berkas ini (@import di dalamnya relatif terhadap folder berkas itu).
     File(PathBuf),
 }
 
 static PICK: std::sync::OnceLock<Pick> = std::sync::OnceLock::new();
+/// `--no-import` / `LLMY_RULES=noimport`: @import tidak diikuti (berlaku untuk `Auto` dan `File`).
+static NO_IMPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Dari `--rules`/`LLMY_RULES`: `off`, `noimport`, atau path berkas (relatif terhadap folder kerja; harus ada).
+/// Dari `--rules`/`LLMY_RULES`: kata kunci `off`, `noimport`, `on`, atau path berkas (relatif terhadap folder kerja; harus ada).
+/// Berkas yang namanya sama dengan kata kunci ditulis dengan `./` (`--rules ./off`).
 pub fn set(v: &str) -> Result<(), String> {
     let p = match v.trim() {
         "" | "on" | "auto" => Pick::Auto,
         "off" | "none" => Pick::Off,
-        "noimport" => Pick::NoImport,
+        "noimport" => {
+            no_import();
+            Pick::Auto
+        }
         f => {
             let path = std::env::current_dir().map(|d| d.join(f)).unwrap_or_else(|_| PathBuf::from(f));
             if !path.is_file() {
-                return Err(format!("--rules: berkas {f} tidak ada (atau pakai off/noimport)"));
+                return Err(format!("--rules: berkas {f} tidak ada (kata kunci: off, noimport; berkas bernama sama: ./{f})"));
             }
             Pick::File(fs::canonicalize(&path).unwrap_or(path))
         }
@@ -65,8 +69,17 @@ pub fn set(v: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `--no-import`.
+pub fn no_import() {
+    NO_IMPORT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn pick() -> Pick {
     PICK.get().cloned().unwrap_or(Pick::Auto)
+}
+
+fn imports_on() -> bool {
+    !NO_IMPORT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `ctx`: context model dalam token (`Provider::ctx`).
@@ -76,9 +89,9 @@ pub fn load(cwd: &Path, ctx: u64) -> Rules {
         Pick::File(f) => {
             let base = f.parent().map(Path::to_path_buf).unwrap_or_default();
             let found = fs::read_to_string(&f).map(|s| vec![(f.clone(), s)]).unwrap_or_default();
-            finish(found, &base, budget(ctx), true)
+            finish(found, &base, budget(ctx), imports_on())
         }
-        p => load_from(cwd, global(), budget(ctx), p == Pick::Auto),
+        Pick::Auto => load_from(cwd, global(), budget(ctx), imports_on()),
     }
 }
 
@@ -169,9 +182,18 @@ fn finish(found: Vec<(PathBuf, String)>, top: &Path, max: usize, imports: bool) 
         }
         let mut body = s.to_string();
         let mut names = vec![name(p)];
+        let root = if p.starts_with(top) { top.to_path_buf() } else { p.parent().map(Path::to_path_buf).unwrap_or_default() };
+        if !imports {
+            // Laporan pengguna 2026-12-16: baris Instruksi menyebut import yang dilewati, seperti yang diikuti.
+            let (ok, out) = imports_of(&body, p.parent().unwrap_or(top), &root);
+            let mut all: Vec<String> = ok.iter().map(|f| name(f)).collect();
+            all.extend(out);
+            if !all.is_empty() {
+                names.push(format!("@import tidak diikuti: {}", all.join(", ")));
+            }
+        }
         if imports {
             // Lebar dulu: impor langsung sebelum impor dari impor.
-            let root = if p.starts_with(top) { top.to_path_buf() } else { p.parent().map(Path::to_path_buf).unwrap_or_default() };
             let mut queue = vec![(p.clone(), body.clone(), 0usize)];
             let mut skipped = vec![];
             while !queue.is_empty() {
@@ -271,7 +293,7 @@ mod tests {
         // README diimpor dua kali (CLAUDE.md dan docs/gaya.md): isinya sekali saja.
         assert_eq!(r.text.matches("### README.md").count(), 1);
         let r = load_from(&d.join("p"), None, budget(128_000), false);
-        assert_eq!(r.files, ["CLAUDE.md"]);
+        assert_eq!(r.files, ["CLAUDE.md", "@import tidak diikuti: README.md, docs/gaya.md, ../luar.md"]);
         assert!(!r.text.contains("isi readme") && r.text.contains("@README.md"));
     }
 
