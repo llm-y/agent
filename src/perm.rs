@@ -254,6 +254,31 @@ impl Perm {
             && segs.iter().all(|s| s.starts_with("for ") || (!writes_file(s) && self.bash_allow.iter().any(|p| starts(s, p))))
     }
 
+    /// Alasan `cmd` tidak cocok dengan `--allow-bash`, untuk model dan pengguna (laporan pengguna 2026-12-16: tanpa itu model kecil
+    /// menebak-nebak dan menyerah sebelum menjalankan perintah yang sebenarnya boleh). None bila cocok atau tidak ada daftar izin.
+    pub fn bash_why_unlisted(&self, cmd: &str) -> Option<String> {
+        if self.bash_allow.is_empty() || self.bash_listed(cmd) {
+            return None;
+        }
+        let allowed = format!("allowed commands start with: {}", self.bash_allow.join(", "));
+        if cmd.contains("$(") || cmd.contains('`') || cmd.contains("<(") || cmd.contains(">(") {
+            return Some(format!("command substitution ($(...), backticks, <(...)) is never allowed here; {allowed}"));
+        }
+        for s in split_cmd(cmd) {
+            if s.starts_with("for ") {
+                continue;
+            }
+            let listed = self.bash_allow.iter().any(|p| starts(&s, p));
+            if listed && writes_file(&s) {
+                return Some(format!("`{s}` writes to a file with a redirect (only > /dev/null and 2>&1 are allowed); {allowed}"));
+            }
+            if !listed {
+                return Some(format!("`{s}` is not allowed; {allowed}"));
+            }
+        }
+        Some(allowed)
+    }
+
     /// Awalan `--deny-bash` yang cocok, juga di dalam `bash -c "..."`/`sh -c`/`eval` (teksnya dipecah lagi).
     pub fn bash_denied(&self, cmd: &str) -> Option<&str> {
         if self.bash_deny.is_empty() {
@@ -372,6 +397,12 @@ mod tests {
             assert_eq!(p.bash_denied(v), Some("git push"), "{v}");
         }
         assert_eq!(p.bash_denied("git -C push status"), None);
+        // Alasan penolakan --allow-bash: bagian yang tidak cocok dan daftar yang diizinkan.
+        let why = |c: &str| p.bash_why_unlisted(c).unwrap_or_default();
+        assert_eq!(why("./cekinbox.sh tandai 1; date"), "`date` is not allowed; allowed commands start with: ./cekinbox.sh, ./cari.sh, ./notif.sh");
+        assert!(why("./cekinbox.sh > x").starts_with("`./cekinbox.sh > x` writes to a file"), "{}", why("./cekinbox.sh > x"));
+        assert!(why("./cari.sh $(id)").starts_with("command substitution"));
+        assert_eq!(p.bash_why_unlisted("./cekinbox.sh | ./notif.sh"), None);
         assert_eq!(p.bash_denied("env | grep push"), None);
         // Larangan juga berlaku di mode auto (diperiksa sebelum izin di agent), daftar izin tidak menimpanya.
         p.allow_bash = true;

@@ -2368,7 +2368,11 @@ impl Agent {
                 // Hentikan secara pasti: model kecil cenderung mengaku berhasil setelah ditolak.
                 Answer::No => {
                     self.stat.denied += 1;
-                    self.send(Ev::ToolDone { ok: false, summary: "ditolak".into() });
+                    let why = match &p.action {
+                        Action::Bash { cmd, .. } => self.perm.bash_why_unlisted(cmd),
+                        _ => None,
+                    };
+                    self.send(Ev::ToolDone { ok: false, summary: why.as_ref().map_or("ditolak".into(), |w| format!("ditolak: {w}")) });
                     let need = match &p.action {
                         Action::Bash { .. } if !self.perm.bash_allow.is_empty() => "perintah tidak cocok dengan awalan --allow-bash; tambahkan awalannya, atau --allow bash/--auto",
                         Action::Bash { .. } => "jalankan ulang dengan --allow bash, --allow-bash <awalan>, atau --auto",
@@ -2380,8 +2384,10 @@ impl Agent {
                     if self.on_reject_continue && self.rejects < REJECT_MAX {
                         self.rejects += 1;
                         self.send(Ev::Info(format!("{} tidak diizinkan ({need}); model diberi tahu, run berlanjut ({}/{REJECT_MAX}).", p.title, self.rejects)));
-                        return (Output::err("not allowed in this run (no permission for this tool or command). Do not retry it or try it another way. \
-                            Continue the task without it, and if it is truly needed, say so in your final answer.".to_string()), Step::Continue);
+                        let what = why.map_or("no permission for this tool or command".to_string(), |w| format!("{w}. Run only commands that \
+                            start with an allowed prefix, one at a time if needed"));
+                        return (Output::err(format!("not allowed in this run: {what}. Do not retry the same command or try it another way. \
+                            Continue the task with what is allowed, and if something else is truly needed, say so in your final answer.")), Step::Continue);
                     }
                     self.send(Ev::Error(format!("{} tidak diizinkan, tidak ada yang dikerjakan untuk langkah ini: {need}.", p.title)));
                     return (Output::err("ditolak"), Step::Stop);
