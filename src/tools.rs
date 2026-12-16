@@ -109,6 +109,7 @@ pub fn schema() -> Value {
     a.push(web::essence_schema());
     a.extend(web::schema());
     a.extend(crate::tele::tool_schema());
+    a.extend(crate::chrome::tool_schema());
     a.extend(crate::pantau::tool_schema());
     a.extend(crate::skills::tool_schema());
     v
@@ -172,6 +173,8 @@ pub enum Action {
     Job { op: String, id: u32, secs: u64 },
     /// Kirim ke Telegram pemilik (`tele::run_tool`); `lines` ditampilkan saat meminta izin.
     Telegram { text: String, file: Option<PathBuf>, kind: String, lines: Vec<String> },
+    /// Ekstensi Chrome llmy (`chrome.rs`): tool protokol, argumen; `lines` ditampilkan saat meminta izin.
+    Browser { act: String, args: Value, lines: Vec<String> },
     /// Sub-agent dengan context baru (dijalankan oleh `Agent`, bukan `run`). `readonly`: hanya
     /// tool baca; beberapa sekaligus dijalankan paralel.
     Task { task: String, files: Vec<String>, readonly: bool },
@@ -623,6 +626,10 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
             let guarded = file.as_ref().is_some_and(|(p, _)| guarded(cwd, p));
             Ok(Prepared { title, guarded, memory: false, action: Action::Telegram { text, file: file.map(|f| f.0), kind, lines } })
         }
+        "browser" => {
+            let (act, args, lines) = crate::chrome::prepare(a)?;
+            Ok(Prepared { title: format!("browser {act}"), guarded: false, memory: false, action: Action::Browser { act, args, lines } })
+        }
         _ => match web::prepare(name, a) {
             Some(r) => {
                 let (title, lines, args) = r?;
@@ -1051,6 +1058,7 @@ pub fn run(p: Prepared, cwd: &Path, ctx: u64, cancel: &Cancel) -> Output {
         Action::Pdf { path, args } => crate::pdf::run(&path, &args, cap(READ_MAX, ctx), cancel),
         Action::Look { path, args } => look(&path, &args),
         Action::Telegram { text, file, kind, .. } => crate::tele::run_tool(&text, file.as_deref(), &kind, cancel),
+        Action::Browser { act, args, .. } => crate::chrome::run(&act, &args, cap(WEB_MAX, ctx)),
         Action::Task { .. } => Output::err("task dijalankan oleh agent"),
         Action::Ask { .. } => Output::err("ask dijalankan oleh agent"),
     }

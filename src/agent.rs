@@ -2379,6 +2379,7 @@ impl Agent {
                         Action::Write { .. } if !p.guarded => "jalankan ulang dengan --allow edit atau --auto",
                         Action::Web { .. } => "jalankan ulang dengan --allow web atau --auto",
                         Action::Telegram { .. } if !p.guarded => "jalankan ulang dengan --allow telegram atau --auto",
+                        Action::Browser { .. } => "jalankan ulang dengan --allow browser atau --auto",
                         _ => "path di luar folder kerja, di .git, atau file rahasia; pakai mode interaktif",
                     };
                     if self.on_reject_continue && self.rejects < REJECT_MAX {
@@ -4061,7 +4062,7 @@ fn detail(p: &Prepared) -> Detail {
         Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Job { .. } | Action::Pdf { .. } | Action::Look { .. } => vec![],
         Action::Task { task, .. } => task.lines().map(|l| (' ', 0, l.to_string())).collect(),
         Action::Ask { .. } => vec![],
-        Action::Web { lines, .. } | Action::Telegram { lines, .. } => lines.iter().map(|l| (' ', 0, l.clone())).collect(),
+        Action::Web { lines, .. } | Action::Telegram { lines, .. } | Action::Browser { lines, .. } => lines.iter().map(|l| (' ', 0, l.clone())).collect(),
         // Perintah selalu tampil utuh: pengguna menyetujui apa yang ia lihat.
         Action::Bash { script: Some((lang, code)), .. } =>
             std::iter::once(('$', 0, format!("{lang} -"))).chain(code.lines().map(|l| (' ', 0, l.to_string()))).collect(),

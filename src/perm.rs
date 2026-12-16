@@ -14,6 +14,7 @@ pub struct Perm {
     pub allow_web: bool,
     /// Kirim ke Telegram pemilik (tool `telegram`); tidak ikut `allow_web`.
     pub allow_telegram: bool,
+    pub allow_browser: bool,
     /// Mode auto: semua disetujui kecuali path yang dijaga. Dibagi dengan UI agar
     /// Shift+Tab berlaku seketika, juga di tengah giliran.
     pub all: Arc<AtomicBool>,
@@ -236,6 +237,7 @@ impl Perm {
             Action::Task { .. } | Action::Ask { .. } => true,
             Action::Web { .. } => self.allow_web,
             Action::Telegram { .. } => self.allow_telegram && !p.guarded,
+            Action::Browser { .. } => self.allow_browser,
             // Memori untuk semua proyek tidak ikut izin edit folder ini.
             Action::Write { .. } if p.memory && self.allow_memory => true,
             Action::Write { .. } => self.allow_edit && !p.guarded,
@@ -310,6 +312,7 @@ impl Perm {
             Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Job { .. } | Action::Pdf { .. } | Action::Look { .. } | Action::Task { .. } | Action::Ask { .. } => None,
             Action::Web { .. } => Some("Ya, selalu untuk akses internet selama sesi"),
             Action::Telegram { .. } => Some("Ya, selalu untuk kirim ke Telegram saya selama sesi"),
+            Action::Browser { .. } => Some("Ya, selalu untuk browser (ekstensi llmy) selama sesi"),
             Action::Write { .. } => Some("Ya, selalu untuk edit di folder ini selama sesi"),
             Action::Bash { .. } => Some("Ya, selalu untuk perintah persis ini selama sesi"),
         }
@@ -322,6 +325,7 @@ impl Perm {
             Action::Read { .. } | Action::List { .. } | Action::Grep { .. } | Action::Essence { .. } | Action::Job { .. } | Action::Pdf { .. } | Action::Look { .. } | Action::Task { .. } | Action::Ask { .. } => {}
             Action::Web { .. } => self.allow_web = true,
             Action::Telegram { .. } => self.allow_telegram = true,
+            Action::Browser { .. } => self.allow_browser = true,
             Action::Write { .. } => self.allow_edit = true,
             Action::Bash { cmd, .. } => {
                 self.bash_exact.insert(cmd.clone());

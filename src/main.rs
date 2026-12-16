@@ -7,6 +7,7 @@ mod bib;
 mod review;
 mod job;
 mod bdi;
+mod chrome;
 mod cancel;
 mod dasar;
 mod detect;
@@ -76,6 +77,9 @@ Pakai:
                            urutan dua kolom, halaman, bagian menurut judul, find, daftar pustaka + DOI). Di dalam llmy: /pdf
   llmy tectonic [install|status|remove]  mesin LaTeX llmy (Tectonic, binary resmi, tanpa admin). LaTeX diperiksa dengan
                            Tectonic; LLMY_LATEX=pdflatex memakai TeX sistem. Di dalam llmy: /tectonic
+  llmy chrome [install|status|remove]  ekstensi Chrome llmy (https://github.com/llm-y/extensions): tool browser untuk
+                           membuka, membaca, mengisi, dan mengeklik halaman di Chrome Anda (hanya tab grup "llmy"). install
+                           mendaftarkan llmy sebagai host native messaging di Chrome, Chromium, Brave, Edge
   llmy skill [daftar|cari <kata>|pasang <nama>... [-g]|hapus <nama>]  Agent Skills dari https://ll.my.id/skill ke
                            .agents/skills (-g: semua proyek); skill dari llm-y/instruction juga memasang instruksi intinya
                            (AGENTS.md bila belum ada). Di dalam llmy: /skill; ditawarkan bila permintaan cocok (LLMY_SKILL_OFFER=off)
@@ -114,7 +118,7 @@ Opsi:
   -r, --resume <id>    lanjutkan sesi tertentu
       --sessions       daftar sesi di folder ini
       --no-session     jangan simpan sesi
-      --allow <daftar> tanpa tanya: edit, bash, memory, web, telegram, atau all (pisahkan dengan koma)
+      --allow <daftar> tanpa tanya: edit, bash, memory, web, telegram, browser, atau all (pisahkan dengan koma)
       --allow-bash <awalan,...>  bash tanpa tanya hanya untuk perintah yang diawali salah satu awalan ini (dipisah
                        koma), mis. './cekinbox.sh,./notif.sh'. Tiap perintah dalam ; && | dan for...do harus cocok;
                        $(...), backtick, <(...), dan pengalihan ke berkas (> x, >> x, 2> x, &> x; /dev/null dan 2>&1 boleh)
@@ -321,6 +325,7 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
                         "memory" => o.perm.allow_memory = true,
                         "web" => o.perm.allow_web = true,
                         "telegram" => o.perm.allow_telegram = true,
+                        "browser" => o.perm.allow_browser = true,
                         "all" => o.perm.all.store(true, std::sync::atomic::Ordering::Relaxed),
                         _ => return Err(format!("--allow tidak mengenal `{s}`")),
                     }
@@ -362,6 +367,13 @@ fn main() {
     // Dipanggil sudo lewat SUDO_ASKPASS (askpass.rs): secepat mungkin, tanpa keluaran lain.
     if sub(1) == Some("askpass") {
         std::process::exit(askpass::client(&raw_args[2..]));
+    }
+    // Dijalankan Chrome sebagai host native messaging (argumen: origin ekstensi; Windows menambah --parent-window).
+    if sub(1).is_some_and(|a| a.starts_with("chrome-extension://")) {
+        std::process::exit(chrome::host());
+    }
+    if sub(1) == Some("chrome") {
+        std::process::exit(chrome::cli(&raw_args[2..]));
     }
     if sub(1) == Some("setup") || (sub(1) == Some("api") && sub(2) == Some("setup")) {
         std::process::exit(setup::cli());
