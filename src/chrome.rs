@@ -206,6 +206,92 @@ pub fn call(tool: &str, args: &Value, secs: u64) -> Result<Value, String> {
     }
 }
 
+// ---------- unduh ekstensi (rilis repo extensions) ----------
+
+const EXT_URL: &str = "https://github.com/llm-y/extensions/releases/latest/download/";
+
+fn ext_base() -> String {
+    let b = std::env::var("LLMY_CHROME_EXT_URL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| EXT_URL.into());
+    if b.ends_with('/') { b } else { format!("{b}/") }
+}
+
+/// Folder ekstensi yang diunduh llmy (dipilih pengguna di Load unpacked; diperbarui di tempat oleh `llmy chrome install`).
+pub fn ext_dir() -> Option<PathBuf> {
+    dir().map(|d| d.join("llmy-chrome"))
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = vec![];
+    let (mut acc, mut n) = (0u32, 0);
+    for c in s.bytes().filter(|c| !c.is_ascii_whitespace() && *c != b'=') {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32;
+        acc = acc << 6 | v;
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((acc >> n) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// ID ekstensi dari `key` manifest: sha256 DER, 32 hex pertama, 0-f -> a-p.
+fn id_from_key(key: &str) -> Option<String> {
+    let h = crate::update::sha256(&b64_decode(key)?);
+    Some(h[..16].iter().flat_map(|b| [b >> 4, b & 15]).map(|x| (b'a' + x) as char).collect())
+}
+
+fn sh(c: &mut std::process::Command, what: &str) -> Result<(), String> {
+    let o = c.output().map_err(|e| format!("{what}: {e}"))?;
+    if o.status.success() { Ok(()) } else { Err(format!("{what}: {}", String::from_utf8_lossy(&o.stderr).trim())) }
+}
+
+/// Unduh `llmy-chrome.tar.gz` + `SHA256SUMS` rilis terbaru, cek checksum dan ID, lalu ganti folder `ext_dir()`. -> (folder, versi).
+fn fetch_ext() -> Result<(PathBuf, String), String> {
+    let d = dir().ok_or("tidak ada folder state")?;
+    let tmp = d.join(format!("unduh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let r = (|| {
+        let base = ext_base();
+        let arch = tmp.join("llmy-chrome.tar.gz");
+        let sums = tmp.join("SHA256SUMS");
+        for (f, name) in [(&arch, "llmy-chrome.tar.gz"), (&sums, "SHA256SUMS")] {
+            sh(std::process::Command::new("curl").args(["-fsSL", "--retry", "2", "-o"]).arg(f).arg(format!("{base}{name}")), "curl")?;
+        }
+        let want = std::fs::read_to_string(&sums).ok().and_then(|t| {
+            t.lines().find_map(|l| l.strip_suffix("  llmy-chrome.tar.gz").map(str::trim).map(str::to_lowercase))
+        }).ok_or("SHA256SUMS tidak memuat llmy-chrome.tar.gz")?;
+        let got = crate::update::hex(&crate::update::sha256(&std::fs::read(&arch).map_err(|e| e.to_string())?));
+        if got != want {
+            return Err(format!("checksum llmy-chrome.tar.gz tidak cocok ({got} != {want})"));
+        }
+        sh(std::process::Command::new("tar").arg("-xzf").arg(&arch).arg("-C").arg(&tmp), "tar")?;
+        let src = tmp.join("llmy-chrome");
+        let man: Value = std::fs::read_to_string(src.join("manifest.json")).ok().and_then(|t| serde_json::from_str(&t).ok())
+            .ok_or("manifest.json tidak ada di arsip")?;
+        let id = man["key"].as_str().and_then(id_from_key).unwrap_or_default();
+        if id != ext_id() {
+            return Err(format!("ID ekstensi di arsip {id}, bukan {}", ext_id()));
+        }
+        let dst = ext_dir().ok_or("tidak ada folder state")?;
+        if dst.exists() {
+            std::fs::remove_dir_all(&dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+        }
+        std::fs::rename(&src, &dst).map_err(|e| e.to_string())?;
+        Ok((dst, man["version"].as_str().unwrap_or("?").to_string()))
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    r
+}
+
 // ---------- pemasangan manifest host ----------
 
 /// Folder `NativeMessagingHosts` per browser (dokumentasi Chrome/Chromium/Edge/Brave). Windows memakai registry.
@@ -289,9 +375,27 @@ pub fn cli(args: &[String]) -> i32 {
         Some("install") => match install() {
             Ok(v) => {
                 for f in &v {
-                    println!("terpasang: {f}");
+                    println!("host terdaftar: {f}");
                 }
-                println!("ID ekstensi yang diizinkan: {}\nPasang ekstensinya (chrome://extensions -> Load unpacked, folder extensions), lalu buka ulang Chrome.", ext_id());
+                let offline = args.iter().any(|a| a == "--no-download") || ext_base() == "off/";
+                let folder = if offline {
+                    None
+                } else {
+                    match fetch_ext() {
+                        Ok((p, ver)) => {
+                            println!("ekstensi v{ver}: {}", p.display());
+                            Some(p)
+                        }
+                        Err(e) => {
+                            eprintln!("llmy chrome install: unduh ekstensi gagal ({e}); unduh manual dari https://ll.my.id/extensions/");
+                            None
+                        }
+                    }
+                };
+                let f = folder.or_else(|| ext_dir().filter(|p| p.join("manifest.json").exists()))
+                    .map_or("folder ekstensi (hasil ekstrak llmy-chrome.zip)".to_string(), |p| p.display().to_string());
+                println!("\nSekali saja: buka chrome://extensions, nyalakan Developer mode, Load unpacked, pilih\n  {f}\nlalu buka ulang Chrome. \
+                          Sudah pernah? Tekan tombol muat ulang ekstensi llmy di chrome://extensions.\nID ekstensi: {}", ext_id());
                 0
             }
             Err(e) => {
@@ -314,7 +418,7 @@ pub fn cli(args: &[String]) -> i32 {
             0
         }
         Some(x) => {
-            eprintln!("llmy chrome: perintah tidak dikenal `{x}` (install, status, remove)");
+            eprintln!("llmy chrome: perintah tidak dikenal `{x}` (install [--no-download], status, remove)");
             2
         }
     }
@@ -465,6 +569,15 @@ mod tests {
         assert_eq!(m["allowed_origins"][0], format!("chrome-extension://{}/", ext_id()));
         assert_ne!(token(), token());
         assert_eq!(token().len(), 32);
+    }
+
+    #[test]
+    fn id_ekstensi_dari_key_manifest() {
+        // `key` manifest ekstensi llmy (repo extensions) -> ID tetap.
+        let key = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv8NyL0lWWCsJih7BWXG3xYLRb/31UsivojadTZrhjxj5UF4FZqbtl3sMm4y4oBOwxW562WgYDHe3u7tXE3bUR90WQoj+sN3BdZ9GuWaOM9aXlGy8QPakuYXSRS/dX8+3/uG34ilIVeLKJa25nmUqtzAe3c4ay6wcH9XftsZ8qNNrTPtUGo4PJ5QzVMgSg5fM6LGAeCn5If2blZE+RSzg9/yfIZ7aWuQxmSNMPHCQOb2IzHnV2/5zCWckmcbQSXir75MYM1UvqD9nMdBYPJrqUzfPPsXyIDLHie7pSoPJm7p0RzaP99mn4xzleECVaBeRU/pqUCirTDln7vsMnNcDwQIDAQAB";
+        assert_eq!(id_from_key(key).as_deref(), Some(EXT_ID));
+        assert_eq!(b64_decode("aGFp").unwrap(), b"hai");
+        assert!(b64_decode("a*b").is_none());
     }
 
     #[test]

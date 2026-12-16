@@ -79,7 +79,8 @@ Pakai:
                            Tectonic; LLMY_LATEX=pdflatex memakai TeX sistem. Di dalam llmy: /tectonic
   llmy chrome [install|status|remove]  ekstensi Chrome llmy (https://github.com/llm-y/extensions): tool browser untuk
                            membuka, membaca, mengisi, dan mengeklik halaman di Chrome Anda (hanya tab di grup llmy). install
-                           mendaftarkan llmy sebagai host native messaging di Chrome, Chromium, Brave, Edge
+                           mendaftarkan llmy sebagai host native messaging di Chrome, Chromium, Brave, Edge, lalu mengunduh
+                           ekstensinya ke folder state untuk Load unpacked (--no-download: hanya mendaftarkan)
   llmy skill [daftar|cari <kata>|pasang <nama>... [-g]|hapus <nama>]  Agent Skills dari https://ll.my.id/skill ke
                            .agents/skills (-g: semua proyek); skill dari llm-y/instruction juga memasang instruksi intinya
                            (AGENTS.md bila belum ada). Di dalam llmy: /skill; ditawarkan bila permintaan cocok (LLMY_SKILL_OFFER=off)
