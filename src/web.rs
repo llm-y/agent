@@ -1516,6 +1516,55 @@ fn berita(a: &Value, max: usize, cancel: &Cancel) -> Result<Output, String> {
 
 /// Alamat Crossref (`.../works`), DataCite (`.../dois`), dan OpenAlex (`.../works`). Khusus uji: `LLMY_REGISTRI_UJI`
 /// mengarahkan ketiganya ke server tiruan (`<base>/crossref/works`, `<base>/datacite/dois`, `<base>/openalex/works`).
+/// doi.org/ra (agensi pendaftar) dan doi.org (content negotiation CSL); `LLMY_REGISTRI_UJI` untuk server tiruan.
+fn doi_org() -> (String, String) {
+    match crate::provider::env("LLMY_REGISTRI_UJI") {
+        Some(b) => (format!("{b}/ra"), format!("{b}/doiorg")),
+        None => ("https://doi.org/ra".into(), "https://doi.org".into()),
+    }
+}
+
+/// Agensi pendaftar DOI menurut doi.org/ra. Ok(None) = DOI tidak ada ("DOI does not exist"/"Invalid DOI").
+fn doi_ra(d: &str, cancel: &Cancel) -> Result<Option<String>, String> {
+    let (ra, _) = doi_org();
+    let v = get_json(&format!("{ra}/{}", doi_path(d)), &[], cancel)?;
+    let x = &v[0];
+    if let Some(r) = x["RA"].as_str() {
+        return Ok(Some(r.to_string()));
+    }
+    match x["status"].as_str() {
+        Some("DOI does not exist" | "Invalid DOI") => Ok(None),
+        s => Err(format!("doi.org/ra: {}", s.unwrap_or("balasan tidak dikenal"))),
+    }
+}
+
+/// Metadata CSL lewat content negotiation doi.org untuk agensi selain Crossref/DataCite (mEDRA, JaLC, KISTI, Airiti, ...).
+/// Pengalihan diikuti manual dengan header `Accept` saja (bukan rahasia; `fetch` sendiri tidak membawa header ke host lain).
+/// Agensi tanpa content negotiation (404/406/415) -> terdaftar tanpa judul (judul tidak dinilai).
+fn csl_meta(d: &str, cancel: &Cancel) -> Result<Meta, String> {
+    let (_, org) = doi_org();
+    let accept = [("Accept", "application/vnd.citationstyles.csl+json".to_string())];
+    let mut url = format!("{org}/{}", doi_path(d));
+    for _ in 0..5 {
+        match fetch("GET", &url, &accept, "", false, cancel) {
+            Ok(r) => {
+                let v: Value = serde_json::from_str(&r.body).map_err(|e| format!("CSL bukan JSON: {e}"))?;
+                let title = v["title"].as_str().map(String::from).or_else(|| v["title"][0].as_str().map(String::from)).unwrap_or_default();
+                let year = ["issued", "published-print", "published-online", "created"].iter().find_map(|k| year_of(&v[*k]["date-parts"][0][0]));
+                let family = j(&v["author"][0]["family"]);
+                return Ok(Meta { title, year, family });
+            }
+            Err(e) if e.starts_with("HTTP 3") && e.contains("dialihkan ke ") => {
+                let loc = e.split("dialihkan ke ").nth(1).unwrap_or("").trim().to_string();
+                url = if loc.starts_with("http") { loc } else { format!("{}{loc}", split_url(&url)?.base) };
+            }
+            Err(e) if ["HTTP 404", "HTTP 406", "HTTP 415"].iter().any(|c| e.starts_with(c)) => return Ok(Meta { title: String::new(), year: None, family: String::new() }),
+            Err(e) => return Err(e),
+        }
+    }
+    Err("CSL: terlalu banyak pengalihan".into())
+}
+
 fn registries() -> (String, String, String) {
     match crate::provider::env("LLMY_REGISTRI_UJI") {
         Some(b) => (format!("{b}/crossref/works"), format!("{b}/datacite/dois"), format!("{b}/openalex/works")),
@@ -1571,7 +1620,13 @@ pub fn doi_meta(d: &str, cancel: &Cancel) -> Result<Option<Meta>, String> {
             };
             Ok(Some(Meta { title: j(&a["titles"][0]["title"]), year: year_of(&a["publicationYear"]), family }))
         }
-        Err(e) if e.starts_with("HTTP 404") => Ok(None),
+        // Tidak ada di Crossref maupun DataCite: tanya doi.org/ra (penilai v2 R1; sensus A0: 8 DOI mEDRA/Airiti/ISTIC sah dinilai
+        // tidak terdaftar). Agensi lain -> metadata CSL; tidak ada di mana pun -> Ok(None).
+        Err(e) if e.starts_with("HTTP 404") => match doi_ra(d, cancel)? {
+            None => Ok(None),
+            Some(ra) if ra == "Crossref" || ra == "DataCite" => Err(format!("terdaftar di {ra} menurut doi.org/ra, tetapi API {ra} membalas 404")),
+            Some(_) => csl_meta(d, cancel).map(Some),
+        },
         Err(e) => Err(e),
     }
 }

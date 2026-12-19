@@ -60,6 +60,8 @@ pub struct Turn {
     pub tok_in: u64,
     pub tok_out: u64,
     pub tok_cache: u64,
+    /// Mode `LLMY_SUMBER=tegakkan`: DOI yang dibuang llmy dari jawaban/berkas.
+    pub src_removed: u32,
     /// Rekaman OpenAlex dari pencarian sebelum menulis (`pracari`, E16).
     pub pracari: u32,
     /// Tool yang ditolak (izin tidak ada di -p, ditolak pengguna, atau `--deny-bash`) dan gerbang `--gate-cmd` yang gagal.
@@ -94,6 +96,7 @@ fn counters(t: &Turn) -> Value {
     v["tok_in"] = t.tok_in.into();
     v["tok_out"] = t.tok_out.into();
     v["tok_cache"] = t.tok_cache.into();
+    v["src_removed"] = t.src_removed.into();
     v
 }
 

@@ -22,6 +22,9 @@ pub enum Mode {
     Mark,
     On,
     Strict,
+    /// `tegakkan` (naskah A, 2026-12-19): seperti `on`, tetapi DOI yang masih gagal sesudah dikembalikan ke model dibuang llmy
+    /// sendiri dari jawaban dan berkas giliran itu (butir/kalimat/blok `\bibitem`/entri `.bib` + kuncinya di `\cite`), bukan ditandai.
+    Enforce,
 }
 
 impl Mode {
@@ -30,13 +33,14 @@ impl Mode {
             Some("off") => Mode::Off,
             Some("tandai") => Mode::Mark,
             Some("ketat") => Mode::Strict,
+            Some("tegakkan") => Mode::Enforce,
             _ => Mode::On,
         }
     }
 
     /// DOI yang gagal dikembalikan ke model (sekali) sebelum ditandai.
     pub fn feeds(self) -> bool {
-        matches!(self, Mode::On | Mode::Strict)
+        matches!(self, Mode::On | Mode::Strict | Mode::Enforce)
     }
 }
 
@@ -301,9 +305,57 @@ fn context(answer: &str, doi: &str) -> String {
 
 /// Blok rujukan untuk setiap kemunculan DOI. Judul dianggap cocok bila salah satunya cocok: E15b, DOI yang benar
 /// muncul lebih dulu di kalimat paragraf (tanpa judul), lalu di daftar pustaka dengan judulnya.
+/// Kemunculan sebagai kunci `\cite{...}` di prosa (`\cite{10.1007/...}`) tidak punya judul pembanding: konteksnya kosong
+/// (tidak dinilai). Penilai v2 R4; sensus A0: 2 tanda palsu. Kemunculan dicari dengan batas (`find_doi`), bukan substring.
 fn contexts(answer: &str, doi: &str) -> Vec<String> {
     let lines: Vec<String> = answer.lines().map(|l| l.to_lowercase().replace("\\_", "_")).collect();
-    lines.iter().enumerate().filter(|(_, l)| l.contains(doi)).map(|(i, _)| block(&lines, i, doi)).collect()
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let pos = find_doi(l, doi);
+            if pos.is_empty() {
+                None
+            } else if pos.iter().all(|p| in_cite(&l[..*p])) {
+                Some(String::new())
+            } else {
+                Some(block(&lines, i, doi))
+            }
+        })
+        .collect()
+}
+
+/// Posisi kemunculan DOI `doi` di `line` (keduanya huruf kecil) dengan batas: tidak didahului huruf/angka/`.`/`-`, tidak diikuti
+/// huruf/angka/`_`/`/`/`-` atau `.` + huruf/angka (`10.1000/x.1` bukan kemunculan di dalam `10.1000/x.12`; titik akhir kalimat boleh).
+pub fn find_doi(line: &str, doi: &str) -> Vec<usize> {
+    let mut out = vec![];
+    if doi.is_empty() {
+        return out;
+    }
+    let mut from = 0;
+    while let Some(p) = line[from..].find(doi) {
+        let (a, b) = (from + p, from + p + doi.len());
+        let before = line[..a].chars().next_back();
+        let mut after = line[b..].chars();
+        let ok_before = !before.is_some_and(|c| c.is_alphanumeric() || c == '.' || c == '-');
+        let ok_after = match after.next() {
+            None => true,
+            Some(c) if c.is_alphanumeric() || matches!(c, '/' | '-' | '_') => false,
+            Some('.') => !after.next().is_some_and(char::is_alphanumeric),
+            _ => true,
+        };
+        if ok_before && ok_after {
+            out.push(a);
+        }
+        from = b;
+    }
+    out
+}
+
+/// Teks sebelum kemunculan berakhir di dalam kurung kunci `\cite...{` yang belum ditutup.
+fn in_cite(prefix: &str) -> bool {
+    static CITE_OPEN: OnceLock<Regex> = OnceLock::new();
+    re(&CITE_OPEN, r"\\[a-z]*cite[a-z]*\*?(\[[^\]]*\])*\{[^{}]*$").is_match(prefix)
 }
 
 fn block(lines: &[String], i: usize, doi: &str) -> String {
@@ -481,7 +533,12 @@ fn check_one(d: &Doc, all: &[&str], sources: &HashSet<String>, online: bool, str
         .into_iter()
         .filter(|x| !d.skip.contains(x))
         .map(|doi| {
-            let ctx: Vec<String> = all.iter().flat_map(|t| contexts(t, &doi)).collect();
+            // Kemunculan `\\cite{DOI}` (konteks kosong) hanya berarti "tidak dinilai" bila semua kemunculan begitu; ada konteks
+            // berteks -> hanya itu yang dinilai (penilai v2 R4).
+            let mut ctx: Vec<String> = all.iter().flat_map(|t| contexts(t, &doi)).collect();
+            if ctx.iter().any(|c| !c.is_empty()) {
+                ctx.retain(|c| !c.is_empty());
+            }
             let fits = |t: &str, min: usize| ctx.iter().any(|c| title_fits(t, c, min));
             // Ketat: tidak ada blok yang cocok, dan setidaknya satu bertentangan (judul, tahun, atau penulis pertama).
             let differs = |m: &crate::web::Meta, min: usize| {
@@ -492,8 +549,11 @@ fn check_one(d: &Doc, all: &[&str], sources: &HashSet<String>, online: bool, str
             let status = if sources.contains(&doi) {
                 // Bersumber tetap dicek judulnya (E15b: model membaca judul asli lewat tool doi lalu menempelkan DOI itu
                 // ke judul lain). Hanya bila teksnya cukup panjang untuk memuat judul (>= SOURCED_MIN kata), supaya
-                // rujukan singkat "Li et al. (2020), IEEE SPM" tidak dianggap salah. Tidak terdaftar tetap bersumber (DOI lokal).
+                // rujukan singkat "Li et al. (2020), IEEE SPM" tidak dianggap salah. Tidak ada di registry mana pun (doi.org/ra:
+                // "DOI does not exist") = tidak terdaftar walau bersumber: E20 `penuh`, rekaman OpenAlex memuat DOI yang 404 di doi.org
+                // (10.26858/pdr.v8i2.69476, 10.35816/jiksh.v11i2.528), dulu lolos sebagai bersumber.
                 match online.then(&mut lookup) {
+                    Some(Ok(None)) => Status::Missing,
                     Some(Ok(Some(m))) if strict && differs(&m, SOURCED_MIN) => Status::Differs(describe(&m)),
                     Some(Ok(Some(m))) if !strict && !fits(&m.title, SOURCED_MIN) => Status::Mismatch(m.title),
                     _ => Status::Sourced,
@@ -618,6 +678,129 @@ pub fn warning(f: &[Finding]) -> Option<String> {
         }
     }
     (!lines.is_empty()).then(|| format!("⚠ Periksa sumber: DOI berikut belum terkonfirmasi; jangan dipakai sebelum dicek.\n{}", lines.join("\n")))
+}
+
+/// DOI yang dibuang mode `tegakkan`: terbukti salah (tidak terdaftar, judul/data lain). Belum diperiksa, entri tanpa DOI, dan
+/// "tidak terindeks" tidak dibuang: llmy hanya membuang yang terbukti.
+pub fn removable(f: &[Finding]) -> Vec<String> {
+    let mut out: Vec<String> = f.iter().filter(|x| matches!(x.status, Status::Missing | Status::Mismatch(_) | Status::Differs(_)))
+        .map(|x| x.doi.clone()).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Mode `tegakkan`: teks tanpa rujukan ber-DOI `bad`. Blok `\bibitem` utuh; baris butir (`1.`, `[1]`, `-`, `*`) utuh; di prosa
+/// hanya kalimat yang memuat DOI itu. Sama dengan pemeriksa `pasca` E23 (`scripts/pasca.py`).
+pub fn strip_refs(text: &str, bad: &[String]) -> String {
+    static ITEM: OnceLock<Regex> = OnceLock::new();
+    if bad.is_empty() {
+        return text.to_string();
+    }
+    let hit = |l: &str| {
+        let low = l.to_lowercase().replace("\\_", "_");
+        bad.iter().filter(|d| !find_doi(&low, d).is_empty()).cloned().collect::<Vec<String>>()
+    };
+    // Blok \bibitem yang memuat DOI buruk dibuang utuh (DOI biasanya di baris sesudah \bibitem).
+    let mut kept: Vec<String> = vec![];
+    let mut blok: Option<Vec<&str>> = None;
+    let flush = |blok: &mut Option<Vec<&str>>, kept: &mut Vec<String>| {
+        if let Some(b) = blok.take()
+            && b.iter().all(|l| hit(l).is_empty())
+        {
+            kept.extend(b.iter().map(|l| l.to_string()));
+        }
+    };
+    for l in text.lines() {
+        let s = l.trim_start();
+        if s.starts_with("\\bibitem") || s.starts_with("\\end{thebibliography}") {
+            flush(&mut blok, &mut kept);
+            if s.starts_with("\\bibitem") {
+                blok = Some(vec![l]);
+            } else {
+                kept.push(l.to_string());
+            }
+            continue;
+        }
+        match &mut blok {
+            Some(b) => b.push(l),
+            None => kept.push(l.to_string()),
+        }
+    }
+    flush(&mut blok, &mut kept);
+    let mut out = vec![];
+    for l in kept {
+        let ds = hit(&l);
+        if ds.is_empty() {
+            out.push(l);
+            continue;
+        }
+        if re(&ITEM, r"^\s*(\d+[.)]|\[\d+\]|[-*•+]\s)").is_match(&l) {
+            continue;
+        }
+        let mut line = l.replace("\\_", "_");
+        for d in &ds {
+            line = strip_sentence(&line, d);
+        }
+        if !line.trim().is_empty() {
+            out.push(line);
+        }
+    }
+    let mut s = out.join("\n");
+    if text.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
+/// Kalimat yang memuat DOI `d` dibuang dari satu baris prosa (batas kalimat: `. `, `! `, `? `). Bila huruf kecilnya mengubah
+/// panjang byte (aksara tertentu), seluruh baris dibuang.
+fn strip_sentence(line: &str, d: &str) -> String {
+    let low = line.to_lowercase();
+    if low.len() != line.len() {
+        return String::new();
+    }
+    let Some(&a) = find_doi(&low, d).first() else { return line.to_string() };
+    let start = line[..a].rmatch_indices(['.', '!', '?']).find(|(i, _)| line[i + 1..].starts_with(char::is_whitespace))
+        .map_or(0, |(i, _)| i + 2);
+    let tail = &line[a + d.len()..];
+    let end = tail.match_indices(['.', '!', '?']).find(|(i, _)| tail[i + 1..].is_empty() || tail[i + 1..].starts_with(char::is_whitespace))
+        .map_or(line.len(), |(i, _)| a + d.len() + i + 1);
+    format!("{}{}", &line[..start.min(a)], line[end..].trim_start_matches(' ')).trim_end().to_string()
+}
+
+/// Mode `tegakkan`: entri `.bib` yang memuat DOI `bad` dibuang; mengembalikan (isi baru, kunci yang dibuang).
+pub fn strip_bib(text: &str, bad: &[String]) -> (String, Vec<String>) {
+    let mut out = text.to_string();
+    let mut keys = vec![];
+    for e in bib_entries(text) {
+        let low = e.text.to_lowercase().replace("\\_", "_");
+        if bad.iter().any(|d| low.lines().any(|l| !find_doi(l, d).is_empty())) {
+            out = out.replacen(&e.text, "", 1);
+            keys.push(e.key.clone());
+        }
+    }
+    if !keys.is_empty() {
+        // Baris kosong berlebih bekas entri yang dibuang.
+        while out.contains("\n\n\n") {
+            out = out.replace("\n\n\n", "\n\n");
+        }
+    }
+    (out, keys)
+}
+
+/// Mode `tegakkan`: kunci `keys` dibuang dari `\cite{...}` (dan variannya); `\cite{}` yang jadi kosong ikut dibuang.
+pub fn strip_cites(tex: &str, keys: &[String]) -> String {
+    static CITE: OnceLock<Regex> = OnceLock::new();
+    if keys.is_empty() {
+        return tex.to_string();
+    }
+    re(&CITE, r"(~?)\\([a-zA-Z]*cite[a-zA-Z]*\*?)((?:\[[^\]]*\])*)\{([^}]*)\}")
+        .replace_all(tex, |c: &regex_lite::Captures| {
+            let rest: Vec<&str> = c[4].split(',').map(str::trim).filter(|k| !k.is_empty() && !keys.iter().any(|x| x == k)).collect();
+            if rest.is_empty() { String::new() } else { format!("{}\\{}{}{{{}}}", &c[1], &c[2], &c[3], rest.join(",")) }
+        })
+        .into_owned()
 }
 
 #[cfg(test)]
@@ -873,5 +1056,85 @@ mod tests {
         assert!(matches!(f[2].status, Status::Mismatch(_)), "DOI Green AI ditempel ke judul lain");
         assert_eq!(f[3].status, Status::Missing);
         println!("{}\n{}", feedback(&f), warning(&f).unwrap());
+    }
+
+    // ---- Naskah A (2026-12-19): sumber tak terdaftar, batas DOI, \cite{DOI}, mode tegakkan ----
+
+    fn meta(t: &str) -> crate::web::Meta {
+        crate::web::Meta { title: t.into(), year: Some(2020), family: "Lewis".into() }
+    }
+
+    fn doc0(t: &str) -> Doc<'_> {
+        Doc { file: None, text: t, skip: HashSet::new(), old_keys: HashSet::new() }
+    }
+
+    #[test]
+    fn doi_bersumber_yang_tidak_ada_di_registry_tetap_tidak_terdaftar() {
+        // E20 penuh: rekaman OpenAlex memuat DOI yang 404 di doi.org; dulu lolos sebagai "bersumber".
+        let d = "10.26858/pdr.v8i2.69476";
+        let t = format!("1. Tamrin (2025). Community-Based Natural Disaster Mitigation. https://doi.org/{d}");
+        let src: HashSet<String> = [d.to_string()].into();
+        let mut reg = HashMap::from([(d.to_string(), Ok(None))]);
+        let f = check_docs_in(&[doc0(&t)], &src, true, false, &Cancel::default(), &mut reg);
+        assert_eq!(f[0].status, Status::Missing, "{f:?}");
+        // Bersumber dan terdaftar dengan judul cocok tetap Sourced.
+        let mut reg = HashMap::from([(d.to_string(), Ok(Some(meta("Community-Based Natural Disaster Mitigation Participation Model"))))]);
+        assert_eq!(check_docs_in(&[doc0(&t)], &src, true, false, &Cancel::default(), &mut reg)[0].status, Status::Sourced);
+    }
+
+    #[test]
+    fn kemunculan_doi_dengan_batas() {
+        assert_eq!(find_doi("see 10.1000/a.1.", "10.1000/a.1"), vec![4]);
+        assert!(find_doi("10.1000/a.12 only", "10.1000/a.1").is_empty());
+        assert_eq!(find_doi("https://doi.org/10.1000/a.1)", "10.1000/a.1").len(), 1);
+        assert!(find_doi("x10.1000/a.1", "10.1000/a.1").is_empty());
+        assert!(find_doi("10.1000/a.1_v2", "10.1000/a.1").is_empty());
+        // Konteks DOI pendek tidak diambil dari baris DOI yang lebih panjang: judul lain di sana tidak membuatnya "cocok".
+        let t = "1. Retrieval augmented generation for knowledge tasks. 10.1000/a.12\n\n2. Plastic waste and recycling policy review. 10.1000/a.1";
+        let mut reg = HashMap::from([(String::from("10.1000/a.1"), Ok(Some(meta("Retrieval augmented generation for knowledge tasks"))))]);
+        reg.insert("10.1000/a.12".into(), Ok(Some(meta("Retrieval augmented generation for knowledge tasks"))));
+        let f = check_docs_in(&[doc0(t)], &HashSet::new(), true, false, &Cancel::default(), &mut reg);
+        let a1 = f.iter().find(|x| x.doi == "10.1000/a.1").unwrap();
+        assert!(matches!(a1.status, Status::Mismatch(_)), "{f:?}");
+    }
+
+    #[test]
+    fn cite_doi_di_prosa_tidak_dinilai_judulnya() {
+        // Sensus A0: \cite{DOI} di kalimat, klaim konsisten, tetapi kalimat bukan judul.
+        let d = "10.1007/978-3-030-10925-7_4";
+        let t = format!("Physical attacks still fool detectors \\cite{{{d}}}, and more text follows here.");
+        let mut reg = HashMap::from([(d.to_string(), Ok(Some(meta("Robust physical-world attacks on deep learning models"))))]);
+        assert_eq!(check_docs_in(&[doc0(&t)], &HashSet::new(), true, false, &Cancel::default(), &mut reg)[0].status, Status::Registered);
+        // DOI yang sama juga di daftar pustaka dengan judul lain: tetap dinilai dan beda.
+        let t2 = format!("{t}\n\nReferences\n\n1. Plastic waste and recycling policy review. https://doi.org/{d}");
+        assert!(matches!(check_docs_in(&[doc0(&t2)], &HashSet::new(), true, false, &Cancel::default(), &mut reg)[0].status, Status::Mismatch(_)));
+    }
+
+    #[test]
+    fn tegakkan_membuang_rujukan_buruk_saja() {
+        let bad = vec!["10.9999/fake.7".to_string()];
+        let j = "Daftar:\n\n1. Lewis (2020). RAG. https://doi.org/10.1000/a.1\n2. Siapa (2021). Lain sekali. https://doi.org/10.9999/fake.7\n3. Lain. B. 10.1000/b.2\n";
+        let o = strip_refs(j, &bad);
+        assert!(!o.contains("fake.7") && !o.contains("Siapa") && o.contains("10.1000/a.1") && o.contains("10.1000/b.2") && o.ends_with('\n'), "{o}");
+        let p = "First claim stays. RAG improves recall (doi:10.9999/fake.7). Another claim stands.";
+        assert_eq!(strip_refs(p, &bad), "First claim stays. Another claim stands.");
+        let tb = "\\begin{thebibliography}{9}\n\\bibitem{a}\nLewis. RAG. doi: 10.1000/a.1\n\\bibitem{x}\nSiapa. Lain.\ndoi: 10.9999/fake.7\n\\end{thebibliography}\n";
+        let o = strip_refs(tb, &bad);
+        assert!(!o.contains("Siapa") && o.contains("\\bibitem{a}") && o.contains("\\end{thebibliography}"), "{o}");
+        let bib = "@article{Lewis2020,\n  title = {RAG},\n  doi = {10.1000/a.1}\n}\n\n@article{Palsu2021,\n  title = {Lain},\n  doi = {10.9999/fake.7}\n}\n";
+        let (b, keys) = strip_bib(bib, &bad);
+        assert!(b.contains("Lewis2020") && !b.contains("Palsu2021") && keys == vec!["Palsu2021".to_string()], "{b}");
+        let tex = "A~\\cite{Lewis2020,Palsu2021} and B \\citep[p.~2]{Palsu2021}. C.";
+        assert_eq!(strip_cites(tex, &keys), "A~\\cite{Lewis2020} and B . C.");
+        // Tanpa DOI buruk: teks tidak berubah sama sekali.
+        assert_eq!(strip_refs(j, &[]), j);
+    }
+
+    #[test]
+    fn hanya_yang_terbukti_salah_yang_dibuang() {
+        let f = |doi: &str, status: Status| Finding { doi: doi.into(), file: None, status, index: vec![] };
+        let all = [f("a", Status::Missing), f("b", Status::Mismatch("x".into())), f("c", Status::Differs("y".into())),
+                   f("d", Status::Unchecked("jaringan".into())), f("e", Status::Registered), f("@k", Status::NoDoi), f("a", Status::Missing)];
+        assert_eq!(removable(&all), vec!["a".to_string(), "b".into(), "c".into()]);
     }
 }

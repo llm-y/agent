@@ -182,7 +182,8 @@ LINKUP_API_KEY, FIRECRAWL_API_KEY, SCOPUS_API_KEY, BRIGHTDATA_API_KEY + BRIGHTDA
 tersimpan lewat `llmy setup`; wos dengan WOS_API_KEY. GITHUB_TOKEN opsional untuk github; OPENALEX_API_KEY opsional (gratis) untuk openalex.
 Gerbang sumber: DOI di jawaban akhir diperiksa ke Crossref/DataCite (dan Scopus/WoS bila disebut) tanpa
 memanggil model; yang gagal dikembalikan sekali lalu ditandai. LLMY_SUMBER=tandai hanya menandai, off mematikan;
-LLMY_SUMBER=ketat juga mencocokkan tahun dan penulis pertama dan mewajibkan DOI di entri .bib baru.
+LLMY_SUMBER=ketat juga mencocokkan tahun dan penulis pertama dan mewajibkan DOI di entri .bib baru;
+LLMY_SUMBER=tegakkan membuang sendiri rujukan yang masih gagal sesudah dikembalikan (jawaban dan berkas giliran itu).
 File .bib hanya menerima entri yang diambil llmy dari registry lewat tool bibtex (DOI: Crossref/DataCite; id OpenAlex;
 EID Scopus); entri ketikan model ditolak atau dikembalikan, begitu juga \\bibitem dan entri filecontents yang diketik di .tex.
 Entri lama di .bib yang dibaca/ditulis llmy diperiksa ke Crossref, DataCite, OpenAlex, dan Scopus (bila web diizinkan); yang belum

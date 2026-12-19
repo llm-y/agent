@@ -3462,10 +3462,74 @@ impl Agent {
             self.stat.source_fail += 1;
             return Some(crate::sumber::feedback(&f));
         }
+        let mut f = f;
+        if self.source == crate::sumber::Mode::Enforce {
+            let gone = crate::sumber::removable(&f);
+            if !gone.is_empty() {
+                self.enforce_sources(&gone, answer, &files);
+                f.retain(|x| !gone.contains(&x.doi));
+            }
+        }
         if let Some(w) = crate::sumber::warning(&f) {
             self.send(Ev::Info(w));
         }
         None
+    }
+
+    /// Mode `tegakkan`: llmy sendiri membuang rujukan ber-DOI `gone` (terbukti tidak terdaftar atau berjudul lain sesudah model
+    /// diberi kesempatan memperbaiki) dari jawaban akhir dan berkas yang ditulis giliran ini. DOI yang sudah ada di berkas sebelum
+    /// giliran tidak disentuh. Jawaban yang berubah: pesan asisten terakhir diganti (blok/thinking asli dibuang, aturan riwayat
+    /// Claude), sesi disimpan ulang, dan jawaban bersih dikirim lagi sebagai teks akhir (`-p --json`: `result`).
+    fn enforce_sources(&mut self, gone: &[String], answer: &str, files: &[(String, String, std::collections::HashSet<String>, std::collections::HashSet<String>)]) {
+        let is_bib = |n: &str| n.to_lowercase().ends_with(".bib");
+        let mut changed: Vec<(String, String)> = vec![];
+        let mut keys = vec![];
+        for (name, text, skip, _) in files.iter().filter(|x| is_bib(&x.0)) {
+            let bad: Vec<String> = gone.iter().filter(|d| !skip.contains(*d)).cloned().collect();
+            let (t, k) = crate::sumber::strip_bib(text, &bad);
+            keys.extend(k);
+            if t != *text {
+                changed.push((name.clone(), t));
+            }
+        }
+        for (name, text, skip, _) in files.iter().filter(|x| !is_bib(&x.0)) {
+            let bad: Vec<String> = gone.iter().filter(|d| !skip.contains(*d)).cloned().collect();
+            let mut t = crate::sumber::strip_refs(text, &bad);
+            if name.to_lowercase().ends_with(".tex") {
+                t = crate::sumber::strip_cites(&t, &keys);
+            }
+            if t != *text {
+                changed.push((name.clone(), t));
+            }
+        }
+        for (name, t) in &changed {
+            let _ = std::fs::write(self.cwd.join(name), t);
+        }
+        let clean = crate::sumber::strip_refs(answer, gone);
+        let answer_changed = !answer.trim().is_empty() && clean != answer;
+        if answer_changed && let Some(i) = self.msgs.iter().rposition(|m| m["role"] == "assistant") {
+            if let Some(o) = self.msgs[i].as_object_mut() {
+                for k in ["blocks", "parts", "thinking", "reasoning"] {
+                    o.remove(k);
+                }
+            }
+            self.msgs[i]["content"] = json!(clean);
+            strip_thinking(&mut self.msgs);
+            self.save(|s, m| s.set(m));
+        }
+        self.stat.src_removed += gone.len() as u32;
+        self.send(Ev::Tool { title: "tegakkan sumber".into(), detail: gone.iter().take(12).map(|d| ('·', 0, d.clone())).collect() });
+        let mut what = vec![];
+        if answer_changed {
+            what.push("jawaban".to_string());
+        }
+        what.extend(changed.iter().map(|(n, _)| n.clone()));
+        self.send(Ev::ToolDone { ok: true, summary: format!("{} DOI tidak terverifikasi dibuang dari {}", gone.len(),
+                                                            if what.is_empty() { "-".into() } else { what.join(", ") }) });
+        if answer_changed {
+            self.send(Ev::Text(clean));
+            self.send(Ev::EndText);
+        }
     }
 
     /// Uji proyek untuk file yang berubah di giliran ini, bila belum lulus untuk isi yang sama.
