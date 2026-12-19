@@ -198,6 +198,13 @@ pub fn chat(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode, cancel: &Ca
             return Err(v["error"]["message"].as_str().unwrap_or("kesalahan server").to_string());
         }
         let u = &v["usageMetadata"];
+        if u.is_object() {
+            out.usage = crate::provider::Usage {
+                input: u["promptTokenCount"].as_u64().unwrap_or(0),
+                output: u["candidatesTokenCount"].as_u64().unwrap_or(0) + u["thoughtsTokenCount"].as_u64().unwrap_or(0),
+                cache: u["cachedContentTokenCount"].as_u64().unwrap_or(0),
+            };
+        }
         if let Some(n) = u["totalTokenCount"].as_u64() {
             out.tokens = n;
         } else if u.is_object() {

@@ -631,7 +631,7 @@ pub fn cli(args: &[String]) -> i32 {
                         let (what, img) = take_images().into_iter().next().ok_or("render gagal")?;
                         let mut p = crate::provider::Provider::with_options(&spec, None, None, None, Default::default())?;
                         let t0 = std::time::Instant::now();
-                        let (t, _) = crate::vision::transcribe(&mut p, &img, &what, &cancel)?;
+                        let (t, ..) = crate::vision::transcribe(&mut p, &img, &what, &cancel)?;
                         eprintln!("{} · {:.1} dtk", p.label(), t0.elapsed().as_secs_f32());
                         Ok(t)
                     }),

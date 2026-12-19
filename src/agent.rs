@@ -787,9 +787,8 @@ impl Agent {
             self.send(Ev::Tool { title: format!("salin {what} ({label})"), detail: vec![] });
             let mut p = self.eyes[i].clone();
             match crate::vision::transcribe(&mut p, img, what, &self.cancel) {
-                Ok((t, tok)) => {
-                    self.stat.calls += 1;
-                    self.stat.tokens_total += tok;
+                Ok((t, tok, u)) => {
+                    self.stat.count(tok, u);
                     self.send(Ev::ToolDone { ok: true, summary: format!("{} karakter", t.chars().count()) });
                     if let Some(f) = &file {
                         let _ = std::fs::create_dir_all(f.parent().unwrap_or(f));
@@ -1560,8 +1559,7 @@ impl Agent {
                 self.ratio = (sent as f64 / r.tokens as f64).clamp(1.2, 4.5);
             }
             self.used = r.tokens;
-            self.stat.calls += 1;
-            self.stat.tokens_total += r.tokens;
+            self.stat.count(r.tokens, r.usage);
             self.status();
             let mut m = json!({"role":"assistant","content":r.content});
             if !r.thinking.is_empty() {
@@ -2937,8 +2935,7 @@ impl Agent {
             match p.chat(&msgs, &Value::Null, Mode::Summary, &self.cancel, &mut |_| {}) {
                 Ok(r) => {
                     self.stat.review += 1;
-                    self.stat.calls += 1;
-                    self.stat.tokens_total += r.tokens;
+                    self.stat.count(r.tokens, r.usage);
                     return match crate::review::parse(&r.content) {
                         crate::review::Verdict::Revise(items) => {
                             self.stat.review_revise += 1;
@@ -3316,8 +3313,7 @@ impl Agent {
         self.send(Ev::Work("Menyusun kueri rujukan"));
         let q = match p.chat(&msgs, &Value::Null, Mode::Summary, &self.cancel, &mut |_| {}) {
             Ok(r) => {
-                self.stat.calls += 1;
-                self.stat.tokens_total += r.tokens;
+                self.stat.count(r.tokens, r.usage);
                 crate::pracari::clean_query(&r.content)
             }
             Err(e) => {

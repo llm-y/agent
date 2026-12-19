@@ -77,6 +77,16 @@ fn convert(msgs: &[Value], echo: bool) -> Vec<Value> {
     out
 }
 
+/// `usage` OpenAI-kompatibel: `prompt_tokens` (termasuk cache), `completion_tokens`, cache dari `prompt_tokens_details.cached_tokens`
+/// (OpenAI, vLLM) atau `prompt_cache_hit_tokens` (DeepSeek).
+pub fn usage(u: &Value) -> crate::provider::Usage {
+    crate::provider::Usage {
+        input: u["prompt_tokens"].as_u64().unwrap_or(0),
+        output: u["completion_tokens"].as_u64().unwrap_or(0),
+        cache: u["prompt_tokens_details"]["cached_tokens"].as_u64().or_else(|| u["prompt_cache_hit_tokens"].as_u64()).unwrap_or(0),
+    }
+}
+
 pub fn chat(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode, cancel: &Cancel, on: &mut dyn FnMut(Delta)) -> Result<Reply, Fail> {
     let with_tools = mode == Mode::Turn && tools.is_array();
     let mut body = json!({
@@ -126,6 +136,7 @@ pub fn chat(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode, cancel: &Ca
         }
         if let Some(n) = v["usage"]["total_tokens"].as_u64() {
             out.tokens = n;
+            out.usage = usage(&v["usage"]);
         }
         let c = &v["choices"][0];
         let m = &c["delta"];
@@ -236,5 +247,19 @@ mod tests {
         assert!(o[0]["reasoning_content"].is_null());
         let o = json!(convert(&m, false)).to_string();
         assert!(!o.contains("reasoning") && !o.contains('T'));
+    }
+}
+
+#[cfg(test)]
+mod uji_usage {
+    use serde_json::json;
+
+    #[test]
+    fn usage_openai_dan_deepseek() {
+        let u = super::usage(&json!({"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150, "prompt_tokens_details": {"cached_tokens": 64}}));
+        assert_eq!(u, crate::provider::Usage { input: 120, output: 30, cache: 64 });
+        let d = super::usage(&json!({"prompt_tokens": 50, "completion_tokens": 5, "prompt_cache_hit_tokens": 40}));
+        assert_eq!(d, crate::provider::Usage { input: 50, output: 5, cache: 40 });
+        assert_eq!(super::usage(&json!({"total_tokens": 9})), crate::provider::Usage::default());
     }
 }

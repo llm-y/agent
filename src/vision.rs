@@ -111,7 +111,7 @@ pub fn specs(choice: &str, main: Option<&Provider>) -> Vec<String> {
 }
 
 /// Salin satu gambar dengan model pembantu `p`. `what` menjelaskan asal gambar (mis. "Page 3 of artikel.pdf").
-pub fn transcribe(p: &mut Provider, image: &str, what: &str, cancel: &Cancel) -> Result<(String, u64), String> {
+pub fn transcribe(p: &mut Provider, image: &str, what: &str, cancel: &Cancel) -> Result<(String, u64, crate::provider::Usage), String> {
     let msgs = vec![json!({"role":"system","content":SYS}), json!({"role":"user","content":format!("{what}. Transcribe it."),"images":[image]})];
     p.temperature = Some(0.0);
     // W07: salinan halaman tabel qwen3.5:9b terpotong di 1.200 token (522 dari 813 kata).
@@ -123,7 +123,7 @@ pub fn transcribe(p: &mut Provider, image: &str, what: &str, cancel: &Cancel) ->
     if t.is_empty() {
         return Err("jawaban kosong".into());
     }
-    Ok((t.to_string(), r.tokens))
+    Ok((t.to_string(), r.tokens, r.usage))
 }
 
 /// Cache salinan di folder state (gambar sama + model sama -> salinan sama; halaman PDF dirender deterministik).
@@ -158,7 +158,7 @@ pub fn cli(args: &[String]) -> i32 {
         }
         let mut p = Provider::with_options(&spec, None, None, None, Default::default())?;
         let t0 = std::time::Instant::now();
-        let (t, _) = transcribe(&mut p, &img, &what, &Cancel::default())?;
+        let (t, ..) = transcribe(&mut p, &img, &what, &Cancel::default())?;
         eprintln!("{} · {:.1} dtk", p.label(), t0.elapsed().as_secs_f32());
         Ok(t)
     });

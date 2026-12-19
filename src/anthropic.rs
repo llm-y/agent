@@ -256,7 +256,9 @@ impl Stream {
     }
 
     fn reply(mut self) -> Reply {
-        let mut out = Reply { tokens: self.usage.iter().sum(), ..Default::default() };
+        let [inp, create, read, output] = self.usage;
+        let usage = crate::provider::Usage { input: inp + create + read, output, cache: read };
+        let mut out = Reply { tokens: self.usage.iter().sum(), usage, ..Default::default() };
         // Setelah fallback di tengah jawaban: thinking dan tool_use sebelum batas tidak
         // boleh dikirim balik, dan tool-nya tidak boleh dijalankan.
         if let Some(f) = self.blocks.iter().rposition(|b| b["type"] == "fallback") {
@@ -396,6 +398,8 @@ mod tests {
         assert!(r.is_ok() && s.done);
         let o = s.reply();
         assert_eq!((t.as_str(), o.content.as_str(), o.tokens), ("halo", "halo", 120));
+        // Naskah A P3: masukan termasuk cache (10 + 0 + 90), keluaran dari message_delta terakhir.
+        assert_eq!(o.usage, crate::provider::Usage { input: 100, output: 20, cache: 90 });
         assert_eq!(o.calls[0], json!({"id":"t1","function":{"name":"read","arguments":{"path":"a"}}}));
         assert_eq!(o.blocks.unwrap()[0], json!({"type":"thinking","thinking":"hm","signature":"SIG"}));
     }

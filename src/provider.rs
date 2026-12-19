@@ -37,6 +37,15 @@ pub enum Mode {
     Summary,
 }
 
+/// Token satu panggilan menurut laporan server (0 = tidak dilaporkan). `input` termasuk token yang dibaca dari cache prompt;
+/// `cache` adalah bagian dari `input` (naskah A P3: proksi biaya butuh masuk dan keluar terpisah).
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub cache: u64,
+}
+
 #[derive(Default)]
 pub struct Reply {
     pub content: String,
@@ -49,6 +58,7 @@ pub struct Reply {
     /// Part asli Gemini (`thought` / `thoughtSignature`).
     pub parts: Option<Value>,
     pub tokens: u64,
+    pub usage: Usage,
     /// "length" = terpotong, "refusal" = ditolak, lainnya = selesai.
     pub done_reason: String,
     pub note: Option<String>,

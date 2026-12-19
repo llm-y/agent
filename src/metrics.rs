@@ -56,12 +56,57 @@ pub struct Turn {
     /// Jumlah panggilan model dan total token yang diproses (masukan + keluaran, semua panggilan).
     pub calls: u32,
     pub tokens_total: u64,
+    /// Token masuk (termasuk cache), keluar, dan yang dibaca dari cache prompt, menurut laporan server (naskah A P3).
+    pub tok_in: u64,
+    pub tok_out: u64,
+    pub tok_cache: u64,
     /// Rekaman OpenAlex dari pencarian sebelum menulis (`pracari`, E16).
     pub pracari: u32,
     /// Tool yang ditolak (izin tidak ada di -p, ditolak pengguna, atau `--deny-bash`) dan gerbang `--gate-cmd` yang gagal.
     pub denied: u32,
     pub gate_cmd_fail: u32,
     pub start: Option<Instant>,
+}
+
+impl Turn {
+    /// Satu panggilan model. Bila `LLMY_METRICS_LIVE=<berkas>`, angka giliran ini ditulis ulang ke berkas itu sesudah setiap panggilan:
+    /// jalan yang dihentikan dari luar (timeout eksperimen, B0: E12 kehilangan metrik timeout) tetap punya metrik.
+    pub fn count(&mut self, tokens: u64, u: crate::provider::Usage) {
+        self.calls += 1;
+        self.tokens_total += tokens;
+        self.tok_in += u.input;
+        self.tok_out += u.output;
+        self.tok_cache += u.cache;
+        live(self);
+    }
+}
+
+/// Angka per giliran (tanpa isi): dipakai `write` dan `live`.
+fn counters(t: &Turn) -> Value {
+    let mut v = json!({
+        "steps": t.steps, "tool_fail": t.tool_fail, "check_pass": t.check_pass, "check_fail": t.check_fail,
+        "gate_pass": t.gate_pass, "gate_fail": t.gate_fail, "subagents": t.subagents,
+        "repaired_args": t.repaired_args, "loose_edits": t.loose_edits, "iface_warn": t.iface_warn, "iface_block": t.iface_block, "bib_block": t.bib_block, "review": t.review, "cite_missing": t.cite_missing, "bib_unverified": t.bib_unverified, "review_revise": t.review_revise, "cycles": t.cycles, "effort_up": t.effort_up, "ask": t.ask, "ask_text": t.ask_text, "skill": t.skill, "reread_same": t.reread_same, "reread_diff": t.reread_diff, "restored": t.restored, "scripts": t.scripts, "dois": t.dois, "dois_bad": t.dois_bad, "source_fail": t.source_fail, "ground_bad": t.ground_bad, "ground_fail": t.ground_fail, "calls": t.calls, "tokens_total": t.tokens_total, "pracari": t.pracari,
+    });
+    // json! dibatasi kedalaman rekursi makronya: kolom baru ditambahkan di luar.
+    v["denied"] = t.denied.into();
+    v["gate_cmd_fail"] = t.gate_cmd_fail.into();
+    v["tok_in"] = t.tok_in.into();
+    v["tok_out"] = t.tok_out.into();
+    v["tok_cache"] = t.tok_cache.into();
+    v
+}
+
+/// `LLMY_METRICS_LIVE`: angka sementara giliran berjalan, ditulis atomik (berkas sementara lalu rename). Tidak bergantung `LLMY_METRICS`.
+pub fn live(t: &Turn) {
+    let Some(p) = crate::provider::env("LLMY_METRICS_LIVE").filter(|p| !p.is_empty()) else { return };
+    let mut v = counters(t);
+    v["secs"] = ((t.start.map_or(0.0, |s| s.elapsed().as_secs_f64()) * 10.0).round() / 10.0).into();
+    v["partial"] = true.into();
+    let tmp = format!("{p}.tmp-{}", std::process::id());
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &p);
+    }
 }
 
 pub fn file() -> Option<PathBuf> {
@@ -82,17 +127,14 @@ pub fn write(t: &Turn, model: &str, flow: &str, end: &str, tokens: u64) {
         let _ = sys::private_dir(d);
     }
     let secs = t.start.map_or(0.0, |s| s.elapsed().as_secs_f64());
-    let v = json!({
-        "t": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
-        "v": crate::VERSION, "model": model, "flow": flow, "end": end, "secs": (secs * 10.0).round() / 10.0, "tokens": tokens,
-        "steps": t.steps, "tool_fail": t.tool_fail, "check_pass": t.check_pass, "check_fail": t.check_fail,
-        "gate_pass": t.gate_pass, "gate_fail": t.gate_fail, "subagents": t.subagents,
-        "repaired_args": t.repaired_args, "loose_edits": t.loose_edits, "iface_warn": t.iface_warn, "iface_block": t.iface_block, "bib_block": t.bib_block, "review": t.review, "cite_missing": t.cite_missing, "bib_unverified": t.bib_unverified, "review_revise": t.review_revise, "cycles": t.cycles, "effort_up": t.effort_up, "ask": t.ask, "ask_text": t.ask_text, "skill": t.skill, "reread_same": t.reread_same, "reread_diff": t.reread_diff, "restored": t.restored, "scripts": t.scripts, "dois": t.dois, "dois_bad": t.dois_bad, "source_fail": t.source_fail, "ground_bad": t.ground_bad, "ground_fail": t.ground_fail, "calls": t.calls, "tokens_total": t.tokens_total, "pracari": t.pracari,
-    });
-    // json! dibatasi kedalaman rekursi makronya: kolom baru ditambahkan di luar.
-    let mut v = v;
-    v["denied"] = t.denied.into();
-    v["gate_cmd_fail"] = t.gate_cmd_fail.into();
+    let mut v = counters(t);
+    v["t"] = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()).into();
+    v["v"] = crate::VERSION.into();
+    v["model"] = model.into();
+    v["flow"] = flow.into();
+    v["end"] = end.into();
+    v["secs"] = ((secs * 10.0).round() / 10.0).into();
+    v["tokens"] = tokens.into();
     let open = std::fs::OpenOptions::new().create(true).append(true).open(&f);
     if let Ok(mut h) = open {
         let _ = writeln!(h, "{v}");

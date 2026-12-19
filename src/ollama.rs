@@ -76,7 +76,9 @@ fn once(
         if v["done"].as_bool() == Some(true) {
             done = true;
             out.done_reason = v["done_reason"].as_str().unwrap_or("").into();
-            out.tokens = v["prompt_eval_count"].as_u64().unwrap_or(0) + v["eval_count"].as_u64().unwrap_or(0);
+            out.usage.input = v["prompt_eval_count"].as_u64().unwrap_or(0);
+            out.usage.output = v["eval_count"].as_u64().unwrap_or(0);
+            out.tokens = out.usage.input + out.usage.output;
         }
         Ok(())
     })?;
