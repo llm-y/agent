@@ -8,6 +8,7 @@ mod review;
 mod job;
 mod bdi;
 mod chrome;
+mod desktop;
 mod cancel;
 mod dasar;
 mod detect;
@@ -77,6 +78,8 @@ Pakai:
                            urutan dua kolom, halaman, bagian menurut judul, find, daftar pustaka + DOI). Di dalam llmy: /pdf
   llmy tectonic [install|status|remove]  mesin LaTeX llmy (Tectonic, binary resmi, tanpa admin). LaTeX diperiksa dengan
                            Tectonic; LLMY_LATEX=pdflatex memakai TeX sistem. Di dalam llmy: /tectonic
+  llmy m0x [install|status|remove]     m0x (https://github.com/n0z0/m0x): tool desktop untuk mouse, keyboard, dan tangkapan layar;
+                                       izin sendiri --allow desktop (tidak ikut --auto)
   llmy chrome [install|status|remove]  ekstensi Chrome llmy (https://github.com/llm-y/extensions): tool browser untuk
                            membuka, membaca, mengisi, dan mengeklik halaman di Chrome Anda (hanya tab di grup llmy). install
                            mendaftarkan llmy sebagai host native messaging di Chrome, Chromium, Brave, Edge, lalu mengunduh
@@ -328,6 +331,7 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
                         "web" => o.perm.allow_web = true,
                         "telegram" => o.perm.allow_telegram = true,
                         "browser" => o.perm.allow_browser = true,
+                        "desktop" => o.perm.allow_desktop = true,
                         "all" => o.perm.all.store(true, std::sync::atomic::Ordering::Relaxed),
                         _ => return Err(format!("--allow tidak mengenal `{s}`")),
                     }
@@ -394,6 +398,9 @@ fn main() {
     }
     if sub(1) == Some("tectonic") {
         std::process::exit(tectonic::cli(&raw_args[2..]));
+    }
+    if sub(1) == Some("m0x") {
+        std::process::exit(desktop::cli(&raw_args[2..]));
     }
     if sub(1) == Some("skill") {
         std::process::exit(katalog::cli(&raw_args[2..]));
