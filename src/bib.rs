@@ -148,6 +148,92 @@ pub fn violations(old: &str, new: &str, fetched: &[Fields]) -> Vec<String> {
 
 /// Daftar pustaka yang diketik langsung di naskah `.tex`: `\\bibitem` baru (lingkungan `thebibliography`) dan entri BibTeX di
 /// `filecontents` yang tidak berasal dari registry. Yang sudah ada di isi lama dibiarkan.
+/// Entri ketikan di `new` (tidak dari `old` maupun `fetched`): (teks entri, field). None bila ada pelanggaran yang tidak bisa
+/// diganti entri resmi (entri rusak, `@x(`), sehingga penolakan biasa berlaku.
+pub fn typed(old: &str, new: &str, fetched: &[Fields]) -> Option<Vec<(String, Fields)>> {
+    let mut pool: Vec<Fields> = entries(old).into_iter().filter_map(|(_, f)| f).collect();
+    pool.extend(fetched.iter().cloned());
+    let mut out = vec![];
+    for (text, f) in entries(new) {
+        if old.contains(&text) {
+            continue;
+        }
+        match f {
+            Some(f) if from_pool(&f, &pool) => {}
+            Some(f) => out.push((text, f)),
+            None => return None,
+        }
+    }
+    hidden(new).iter().all(|h| hidden(old).contains(h)).then_some(out)
+}
+
+/// Judul sama dengan ketat (untuk mengganti entri ketikan dengan entri resmi, bukan sekadar memeriksa): >= 3 kata penting di
+/// keduanya dan >= 80% kata masing-masing ada di yang lain; judul lebih pendek harus sama persis (huruf dan angka saja).
+pub fn strict_title(a: &str, b: &str) -> bool {
+    let (x, y) = (title_words(a), title_words(b));
+    if x.len() < 3 || y.len() < 3 {
+        let flat = |s: &str| crate::sumber::fold(s).chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+        return !flat(a).is_empty() && flat(a) == flat(b);
+    }
+    let hit = x.intersection(&y).count();
+    hit * 5 >= x.len() * 4 && hit * 5 >= y.len() * 4
+}
+
+/// Penulis pertama cocok: kosong di salah satu sisi tidak dinilai; selain itu nama keluarga yang dilipat sama atau saling memuat.
+fn same_family(typed: &str, reg: &str) -> bool {
+    let r: String = crate::sumber::fold(reg).chars().filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace()).collect();
+    typed.is_empty() || r.trim().is_empty() || r.split_whitespace().any(|w| w == typed || (w.len() >= 4 && typed.contains(w)))
+}
+
+/// Entri resmi untuk entri ketikan model (penjaga `.bib` yang mengambil sendiri, 2026-12-20: E21 `cek` 18/26 timeout melibatkan
+/// entri yang ditolak penjaga). Lewat DOI di entri bila judul registry sama (ketat) dan tahun +-1; selain itu judul dicari di
+/// OpenAlex: judul sama (ketat), tahun +-1 dan penulis pertama cocok bila ditulis -> entri resmi Crossref/DataCite lewat DOI rekaman,
+/// atau entri dari rekaman OpenAlex bila tanpa DOI. Tanpa judul tidak diganti (DOI saja bisa menunjuk karya lain). (teks mentah,
+/// sumber) atau None.
+pub fn official_for(entry: &str, cancel: &crate::cancel::Cancel) -> Option<(String, String)> {
+    let title = crate::sumber::bib_field(entry, "title").unwrap_or_default();
+    if title.trim().is_empty() {
+        return None;
+    }
+    let year: Option<u32> = crate::sumber::bib_field(entry, "year").and_then(|y| y.trim().get(..4)?.parse().ok());
+    let year_ok = |r: Option<u32>| match (year, r) {
+        (Some(a), Some(b)) => a.abs_diff(b) <= 1,
+        _ => true,
+    };
+    let fam = first_family(entry);
+    if let Some(d) = crate::sumber::bib_field(entry, "doi").and_then(|d| crate::sumber::dois(&d).into_iter().next())
+        && let Ok(Some(m)) = crate::web::doi_meta(&d, cancel)
+        && strict_title(&m.title, &title)
+        && year_ok(m.year)
+        && same_family(&fam, &m.family)
+        && let Ok(Some(raw)) = crate::web::doi_bib(&d, cancel)
+    {
+        return Some((raw, format!("DOI {d}")));
+    }
+    for (id, t, d) in crate::web::openalex_titles(&title, cancel).ok()? {
+        if !strict_title(&t, &title) {
+            continue;
+        }
+        let w = id.rsplit('/').next().unwrap_or(&id).to_string();
+        let Ok(Some(rec)) = crate::web::openalex_work(&w, cancel) else { continue };
+        let y = rec["publication_year"].as_u64().map(|y| y as u32);
+        let first = rec["authorships"][0]["author"]["display_name"].as_str().unwrap_or("");
+        if !year_ok(y) || !same_family(&fam, first) {
+            continue;
+        }
+        let d = bare_doi(&d);
+        if !d.is_empty()
+            && let Ok(Some(raw)) = crate::web::doi_bib(&d, cancel)
+        {
+            return Some((raw, format!("OpenAlex {w}, DOI {d}")));
+        }
+        if let Some(raw) = from_openalex(&rec) {
+            return Some((raw, format!("OpenAlex {w}")));
+        }
+    }
+    None
+}
+
 pub fn tex_violations(old: &str, new: &str, fetched: &[Fields]) -> Vec<String> {
     static ITEM: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
     static FC: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
@@ -588,6 +674,30 @@ pub fn from_scopus(e: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn judul_ketat_untuk_mengganti_entri() {
+        assert!(strict_title("Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks", "Retrieval augmented generation for knowledge intensive NLP tasks"));
+        // Sebagian kata saja (pemeriksaan biasa menerima 50%): tidak cukup untuk mengganti.
+        assert!(!strict_title("Retrieval augmented generation for knowledge intensive NLP tasks", "Retrieval augmented generation survey of methods"));
+        // Judul pendek harus sama persis (huruf dan angka).
+        assert!(strict_title("Green {AI}", "Green AI") && !strict_title("Green AI", "Green AI systems"));
+        assert!(!strict_title("", ""));
+        assert!(same_family("schwartz", "Roy Schwartz") && same_family("", "Lee") && !same_family("smith", "Roy Schwartz"));
+    }
+
+    #[test]
+    fn entri_ketikan_dikenali_untuk_diganti() {
+        let resmi = "@article{Schwartz_2020, title={Green AI}, doi={10.1145/3381831}, year={2020}}";
+        let f = parse(resmi).unwrap();
+        let baru = format!("{resmi}\n\n@article{{lee2021, title = {{Deep learning for villages}}, year = {{2021}}}}\n");
+        let t = typed("", &baru, &[f]).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].1.key, "lee2021");
+        // Entri rusak / bentuk @x( tidak bisa diganti: penolakan biasa.
+        assert!(typed("", "@article(x, title={A})\n", &[]).is_none());
+        assert!(typed("", "@article{x, title={A}\n", &[]).is_none());
+    }
+
     use super::*;
     use serde_json::json;
 

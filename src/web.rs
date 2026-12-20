@@ -1739,7 +1739,7 @@ fn strip_tags(s: &str) -> String {
 /// Entri mentah (kunci dirapikan oleh agent saat menulis file); DOI yang tidak terdaftar dicatat dengan kalimat
 /// `sumber::UNREGISTERED`, supaya tidak dihitung bersumber.
 /// Entri BibTeX resmi sebuah DOI: Crossref (`transform`), lalu DataCite. Ok(None) = tidak terdaftar di keduanya.
-fn doi_bib(d: &str, cancel: &Cancel) -> Result<Option<String>, String> {
+pub(crate) fn doi_bib(d: &str, cancel: &Cancel) -> Result<Option<String>, String> {
     let (cr, dc, _) = registries();
     let r = match get_text(&format!("{cr}/{}/transform/application/x-bibtex", doi_path(d)), &[], cancel) {
         Ok(t) => Ok(Some(t)),

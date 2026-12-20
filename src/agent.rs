@@ -2316,6 +2316,7 @@ impl Agent {
             args["_vision"] = json!(own || !self.eyes.is_empty());
             args["_eyes"] = json!(!own && !self.eyes.is_empty());
         }
+        let resolved = self.bib_resolve(&mut p);
         if let Some(e) = self.bib_block(&p) {
             self.send(Ev::Tool { title: p.title.clone(), detail: vec![] });
             self.send(Ev::ToolDone { ok: false, summary: "ditolak: rujukan bukan dari registry".into() });
@@ -2466,6 +2467,12 @@ impl Agent {
             if let Some(n) = self.iface_note(&path, &new) {
                 o.text += &n;
             }
+        }
+        if o.ok
+            && let Some(n) = &resolved
+        {
+            o.text += n;
+            o.summary += " · entri resmi registry";
         }
         if o.ok && !saved.is_empty() {
             // Dengan isi lengkap, model bisa mengganti fakta yang bertentangan.
@@ -3048,6 +3055,44 @@ impl Agent {
             o.text += &format!("\n\n{m}");
         }
         o
+    }
+
+    /// Penjaga `.bib` yang mengambil sendiri (2026-12-20): entri ketikan di `write`/`edit` `.bib` diganti entri resmi registry
+    /// (`bib::official_for`, kunci model dipertahankan agar `\cite` tetap sah) bila semuanya ketemu; selain itu tidak diubah dan
+    /// `bib_block` menolak seperti biasa. Hanya bila tool internet boleh dipakai tanpa bertanya; maks. 10 entri per tulisan.
+    /// Some(catatan untuk model) bila diganti.
+    fn bib_resolve(&mut self, p: &mut Prepared) -> Option<String> {
+        if !crate::bib::on() || p.memory || !(self.perm.is_all() || self.perm.allow_web) {
+            return None;
+        }
+        let Action::Write { path, old, new, .. } = &mut p.action else { return None };
+        if !crate::bib::is_bib(path) {
+            return None;
+        }
+        let typed = crate::bib::typed(old.as_deref().unwrap_or(""), new, &self.bib_ok)?;
+        if typed.is_empty() || typed.len() > 10 {
+            return None;
+        }
+        let mut out = new.clone();
+        let (mut add, mut notes) = (vec![], vec![]);
+        for (text, f) in &typed {
+            self.send(Ev::Tool { title: format!("cari entri resmi {}", f.key), detail: vec![] });
+            let got = crate::bib::official_for(text, &self.cancel)
+                .and_then(|(raw, src)| crate::sumber::pretty_bib(&raw, &f.key).map(|e| (e, src)));
+            let Some((entry, src)) = got else {
+                self.send(Ev::ToolDone { ok: false, summary: "tidak ketemu".into() });
+                return None;
+            };
+            self.send(Ev::ToolDone { ok: true, summary: src.clone() });
+            let title = crate::sumber::bib_field(&entry, "title").unwrap_or_default();
+            notes.push(format!("- {}: {} ({src})", f.key, title.chars().take(100).collect::<String>()));
+            out = out.replacen(text.as_str(), &entry, 1);
+            add.extend(crate::bib::parse(&entry));
+        }
+        *new = out;
+        self.bib_ok.extend(add);
+        self.stat.bib_resolved += typed.len() as u32;
+        Some(format!("\n[llmy replaced {} BibTeX entries you typed with the official registry entries (same keys, so your \\cite                       commands still work):\n{}\nDo not change their fields; use the bibtex tool to add more.]", typed.len(), notes.join("\n")))
     }
 
     /// Penjaga `.bib` sebelum menulis: entri baru atau yang diubah harus berasal dari registry (`bib.rs`).
