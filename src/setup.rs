@@ -1043,6 +1043,8 @@ pub enum Need {
     Tectonic,
     /// Pembaca PDF (`pdf.rs`).
     Pdfium,
+    /// Kontrol desktop lewat m0x (`desktop.rs`): tool `desktop` hanya ada bila m0x terpasang.
+    M0x,
     /// Program `git` untuk perintah git dari `bash` (snapshot llmy sendiri tidak memerlukannya).
     Git,
     /// Kunci provider gratis (`setup::FREE` menurut nama), disimpan di profilnya tanpa mengubah provider bawaan.
@@ -1066,6 +1068,7 @@ impl Need {
             Need::Searxng => "SEARXNG",
             Need::Tectonic => "TECTONIC",
             Need::Pdfium => "PDFIUM",
+            Need::M0x => "M0X",
             Need::Git => "GIT",
             Need::Vision => "VISION",
             Need::Update => "UPDATE",
@@ -1081,6 +1084,7 @@ impl Need {
             Need::Searxng => "Pencarian web (SearXNG)".into(),
             Need::Tectonic => "LaTeX (Tectonic)".into(),
             Need::Pdfium => "Pembaca PDF (PDFium)".into(),
+            Need::M0x => "Kontrol desktop (m0x)".into(),
             Need::Git => "git".into(),
             Need::Vision => "Membaca gambar".into(),
             Need::Update => "Pembaruan llmy".into(),
@@ -1184,6 +1188,7 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
         Need::Searxng => "pasang otomatis (±300 MB, tanpa admin) atau isi alamat".into(),
         Need::Tectonic => "unduh Tectonic (±20 MB, tanpa admin); paket LaTeX diunduh saat dipakai".into(),
         Need::Pdfium => "unduh PDFium dari pdfium-binaries (±8 MB, tanpa admin)".into(),
+        Need::M0x => "unduh m0x terbaru (tanpa admin, cek sha256)".into(),
         Need::Vision | Need::Update | Need::Skill(_) => String::new(),
         Need::ProviderKey(p) => find(p).map_or(String::new(), |f| format!("buat kunci di {}", f.key_url)),
         Need::Git => match crate::git::install_plan() {
@@ -1248,6 +1253,13 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
                     Some(match crate::git::install(pw.as_deref()) {
                         Ok(v) => (true, format!("✓ git terpasang: {v}")),
                         Err(e) => (false, format!("✗ git: {e}")),
+                    })
+                }
+                Need::M0x => {
+                    scr.draw(&[(DIM, "Mengunduh m0x terbaru…".to_string())]);
+                    Some(match crate::desktop::install(&Cancel::default()) {
+                        Ok((p, tag)) => (true, format!("✓ m0x {tag} terpasang: {}", p.display())),
+                        Err(e) => (false, format!("✗ m0x: {e}")),
                     })
                 }
                 Need::Tectonic => {

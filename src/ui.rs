@@ -28,7 +28,7 @@ const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'
 /// berjalan tidak ikut menyetujui.
 const ASK_GUARD: Duration = Duration::from_millis(500);
 
-const COMMANDS: [(&str, &str); 24] = [
+const COMMANDS: [(&str, &str); 25] = [
     ("/help", "bantuan"),
     ("/model", "pilih model dari menu, atau /model <nama>"),
     ("/api", "pilih, jadikan bawaan, atau hapus profil API provider"),
@@ -36,6 +36,7 @@ const COMMANDS: [(&str, &str); 24] = [
     ("/searxng", "pasang pencarian web SearXNG sekarang (gratis, tanpa kunci, tanpa admin)"),
     ("/tectonic", "pasang Tectonic (LaTeX ringan) sekarang, tanpa admin"),
     ("/pdf", "pasang pembaca PDF (PDFium, ±8 MB) sekarang, tanpa admin"),
+    ("/m0x", "pasang/perbarui m0x (mouse, keyboard, layar, jiggle) sekarang, tanpa admin"),
     ("/skill", "pasang skill dari ll.my.id/skill ke proyek ini: menu, /skill <nama>, /skill hapus <nama>"),
     ("/think", "aktif/nonaktifkan thinking"),
     ("/effort", "tingkat usaha model: low…max, atau auto (naik saat kesulitan)"),
@@ -1468,6 +1469,7 @@ impl Ui {
             "/update" => self.start(Cmd::Update(None)),
             "/tectonic" => self.start(Cmd::Tectonic),
             "/pdf" => self.start(Cmd::Pdfium),
+            "/m0x" => self.start(Cmd::M0x),
             "/skill" | "/skills" => self.start(Cmd::Skill(arg.trim().into())),
             "/think" => self.start(Cmd::Think),
             "/remember" if arg.trim().is_empty() => self.lines(DIM, "  ", "Pakai: /remember <fakta> (proyek ini) atau /remember all <fakta> (semua proyek)"),

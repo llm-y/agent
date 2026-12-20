@@ -110,6 +110,8 @@ pub enum Cmd {
     Tectonic,
     /// `/pdf`: pasang PDFium (pembaca PDF) sekarang.
     Pdfium,
+    /// `/m0x`: pasang atau perbarui m0x (kontrol desktop) sekarang.
+    M0x,
     /// `/skill [nama...|hapus nama]`: kosong = menu katalog.
     Skill(String),
 }
@@ -595,6 +597,16 @@ impl Agent {
                 Cmd::Update(t) => self.update(t),
                 Cmd::Exit => self.exit_memory(),
                 Cmd::Tectonic => self.install_tectonic(),
+                Cmd::M0x => {
+                    self.send(Ev::Info("Mengunduh m0x terbaru (tanpa admin)…".into()));
+                    match crate::desktop::install(&self.cancel) {
+                        Ok((p, tag)) => {
+                            self.send(Ev::Info(format!("m0x {tag} terpasang: {}. Tool desktop aktif mulai pesan berikutnya.", p.display())));
+                            self.refresh_tools();
+                        }
+                        Err(e) => self.send(Ev::Error(format!("m0x gagal dipasang: {e}"))),
+                    }
+                }
                 Cmd::Skill(a) => self.skill_command(&a),
                 Cmd::Pdfium => match crate::pdf::lib() {
                     Some(p) => self.send(Ev::Info(format!("PDFium sudah terpasang: {}", p.display()))),
@@ -2747,6 +2759,9 @@ impl Agent {
         }
         if crate::web::search_tool().is_none() && (web.is_match(user) || crate::dasar::current(user)) {
             self.offer(Need::Searxng, "permintaan butuh pencarian web");
+        }
+        if crate::desktop::supported() && !crate::desktop::installed() && crate::desktop::wanted(user) {
+            self.offer(Need::M0x, "mouse/keyboard/layar, m0x belum dipasang");
         }
         // Skill katalog yang cocok dan belum terpasang (cache katalog saja, tanpa menunggu jaringan): sekali per proses.
         if crate::katalog::offer_on()

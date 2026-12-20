@@ -49,6 +49,28 @@ pub fn installed() -> bool {
     bin().is_some()
 }
 
+/// Permintaan yang butuh kontrol desktop (mouse, layar, jiggle, m0x): dasar tawaran pasang m0x (`Need::M0x`) saat tool `desktop`
+/// belum ada. Tanpa ini model tidak tahu m0x ada (skema `desktop` hanya bila terpasang) dan menolak atau menebak lewat `bash`.
+pub fn wanted(text: &str) -> bool {
+    static RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex_lite::Regex::new(concat!(
+            r"(?i)\bm[o0]x\b|\bjiggl|screen ?saver|\bmouse\b|\btetikus\b|\bkursor\b",
+            r"|\btangkap(an)? layar\b|\bscreenshot\b.{0,20}\b(layar|desktop|screen)\b",
+            r"|\b(kendali|kendalikan|kontrol|control)\b.{0,20}\b(komputer|desktop|layar|pc|laptop|screen)\b",
+            r"|\b(klik|ketik|geser)\w*\b.{0,30}\b(di|pada|ke) (layar|desktop)\b",
+            r"|\blayar\b.{0,20}\b(mati|menyala|nyala|hidup|tidur|sleep|terkunci|redup)\b",
+        ))
+        .unwrap()
+    })
+    .is_match(text)
+}
+
+/// m0x punya binary untuk komputer ini.
+pub fn supported() -> bool {
+    target().is_some()
+}
+
 /// (target, ekstensi) aset rilis untuk komputer ini.
 fn target() -> Option<(&'static str, &'static str)> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -488,6 +510,20 @@ pub fn show(a: &Act) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn permintaan_desktop_dikenali() {
+        use super::wanted;
+        for t in ["install m0x dong", "pakai mox untuk klik", "jalankan jiggle 10 menit", "komputer ini kena screensaver terus",
+            "gerakkan mouse ke kanan", "kendalikan komputer saya", "ambil tangkapan layar", "klik tombol OK di layar",
+            "biar layar tidak mati", "take a screenshot of my desktop"] {
+            assert!(wanted(t), "{t}");
+        }
+        for t in ["perbaiki bug di main.rs", "buat landing page dengan tombol klik", "screenshot halaman web ini", "ringkas PDF",
+            "pakai editor Cursor", "tambahkan event mousemove di JS", "matikan komputer"] {
+            assert!(!wanted(t), "{t}");
+        }
+    }
+
     use super::*;
 
     #[test]
