@@ -270,13 +270,38 @@ pub fn pretty_bib(entry: &str, key: &str) -> Option<String> {
         .skip(1)
         .filter_map(|p| {
             let (k, v) = p.split_once('=')?;
-            Some(format!("  {} = {}", k.trim().to_lowercase(), v.split_whitespace().collect::<Vec<_>>().join(" ")))
+            let k = k.trim().to_lowercase();
+            let v = latex_value(&v.split_whitespace().collect::<Vec<_>>().join(" "), !matches!(k.as_str(), "url" | "doi"));
+            Some(format!("  {k} = {v}"))
         })
         .collect();
     if fields.is_empty() {
         return None;
     }
     Some(format!("@{kind}{{{key},\n{}\n}}", fields.join(",\n")))
+}
+
+/// Nilai field entri resmi registry yang bisa dikompilasi LaTeX: entitas HTML dari Crossref (`&amp;`, `&lt;`, ...) didekode, dan `&` biasa
+/// jadi `\&` (kecuali `url`/`doi`, `escape` false). Uji asap 2026-12-19: entri "Clinical Epidemiology &amp; Public Health" membuat model
+/// berputar 78 kali di bash memperbaiki kompilasi (timeout); E20/E21: 20 jalan timeout dengan `&amp;`.
+fn latex_value(v: &str, escape: bool) -> String {
+    let mut s = v.to_string();
+    for (from, to) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"), ("&#x27;", "'"), ("&amp;", "&")] {
+        s = s.replace(from, to);
+    }
+    if !escape {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev = ' ';
+    for c in s.chars() {
+        if c == '&' && prev != '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+        prev = c;
+    }
+    out
 }
 
 /// Kata bermakna minimal di blok rujukan sebelum DOI bersumber dinilai judulnya.
@@ -1128,6 +1153,18 @@ mod tests {
         assert_eq!(strip_cites(tex, &keys), "A~\\cite{Lewis2020} and B . C.");
         // Tanpa DOI buruk: teks tidak berubah sama sekali.
         assert_eq!(strip_refs(j, &[]), j);
+    }
+
+    #[test]
+    fn entri_resmi_bisa_dikompilasi_latex() {
+        let raw = "@article{Ref2024, volume = {2}, url = {http://dx.doi.org/10.25163/health.2110280?a=1&amp;b=2}, \
+                   doi = {10.25163/health.2110280}, journal = {Clinical Epidemiology &amp; Public Health}, \
+                   title = {Q&amp;A on AMR &lt;2024&gt; and R\\&D}, year = {2024} }";
+        let e = pretty_bib(raw, "Ref2024").unwrap();
+        assert!(e.contains("journal = {Clinical Epidemiology \\& Public Health}"), "{e}");
+        assert!(e.contains("title = {Q\\&A on AMR <2024> and R\\&D}"), "{e}");
+        assert!(e.contains("url = {http://dx.doi.org/10.25163/health.2110280?a=1&b=2}"), "{e}");
+        assert!(!e.contains("&amp;"), "{e}");
     }
 
     #[test]

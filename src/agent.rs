@@ -3444,6 +3444,8 @@ impl Agent {
         let found = crate::sumber::doc_dois(&docs);
         let bib = strict && docs.iter().any(|d| d.file.as_deref().is_some_and(|f| f.to_lowercase().ends_with(".bib")));
         if found.is_empty() && !bib {
+            // Metrik "akhir": jawaban yang sudah tanpa DOI tidak membawa angka pemeriksaan sebelumnya (uji asap 2026-12-19).
+            (self.stat.dois, self.stat.dois_bad) = (0, 0);
             return None;
         }
         // Registry hanya dihubungi bila tool internet boleh dipakai tanpa bertanya.
@@ -3451,6 +3453,7 @@ impl Agent {
         self.send(Ev::Tool { title: "periksa sumber".into(), detail: found.iter().take(12).map(|d| ('·', 0, d.clone())).collect() });
         let f = crate::sumber::check_docs(&docs, &self.turn_dois, online, strict, &self.cancel);
         if f.is_empty() {
+            (self.stat.dois, self.stat.dois_bad) = (0, 0);
             self.send(Ev::ToolDone { ok: true, summary: "tidak ada DOI".into() });
             return None;
         }
