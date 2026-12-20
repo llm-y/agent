@@ -646,6 +646,7 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(1));
         crate::job::stop_all();
+        crate::desktop::stop_jiggle();
         std::process::exit(0);
     });
     ui.erase();

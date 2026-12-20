@@ -181,25 +181,59 @@ pub fn close_inherited() {
 #[cfg(not(unix))]
 pub fn close_inherited() {}
 
+/// Ujung tulis pipe sinyal (self-pipe) untuk `on_signal`.
+#[cfg(unix)]
+static SIG_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+extern "C" fn sig_handler(sig: libc::c_int) {
+    let fd = SIG_FD.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        let b = sig as u8;
+        // SAFETY: write(2) aman dipanggil dari handler sinyal; pointer ke byte lokal.
+        unsafe { libc::write(fd, (&b as *const u8).cast(), 1) };
+    }
+}
+
+/// SIGINT/SIGTERM/SIGHUP -> `f`, lalu keluar 128+sinyal. Handler + self-pipe, bukan sigwait dengan mask terblokir: mask yang diblokir diwarisi
+/// proses anak lewat exec (terbukti 2026-12-20: anak `bash` llmy ber-SigBlk 0x4003, jadi server/skrip/jiggle yang dijalankan llmy kebal
+/// SIGTERM, Ctrl+C, dan `timeout`). Handler sinyal yang ditangkap kembali ke bawaan di proses anak saat exec.
 #[cfg(unix)]
 pub fn on_signal(f: impl FnOnce() + Send + 'static) {
-    // Diblokir sebelum thread lain dibuat; std mengosongkan mask untuk proses anak.
-    // SAFETY: `set` diinisialisasi sigemptyset sebelum dipakai.
-    let set = unsafe {
-        let mut set = std::mem::zeroed::<libc::sigset_t>();
-        libc::sigemptyset(&mut set);
-        for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            libc::sigaddset(&mut set, s);
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` dua elemen; fcntl/sigaction dengan argumen yang diinisialisasi.
+    unsafe {
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return;
         }
-        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-        set
-    };
+        for fd in fds {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        SIG_FD.store(fds[1], std::sync::atomic::Ordering::Relaxed);
+        let mut sa = std::mem::zeroed::<libc::sigaction>();
+        sa.sa_sigaction = sig_handler as *const () as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::sigaction(s, &sa, std::ptr::null_mut());
+        }
+    }
+    let rd = fds[0];
     std::thread::spawn(move || {
-        let mut sig = 0;
-        // SAFETY: kedua pointer valid selama pemanggilan.
-        unsafe { libc::sigwait(&set, &mut sig) };
+        let mut b = 0u8;
+        loop {
+            // SAFETY: membaca satu byte ke variabel lokal.
+            let n = unsafe { libc::read(rd, (&mut b as *mut u8).cast(), 1) };
+            if n == 1 {
+                break;
+            }
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return;
+        }
         f();
-        std::process::exit(128 + sig);
+        std::process::exit(128 + i32::from(b));
     });
 }
 

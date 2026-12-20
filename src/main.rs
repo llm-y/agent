@@ -78,7 +78,7 @@ Pakai:
                            urutan dua kolom, halaman, bagian menurut judul, find, daftar pustaka + DOI). Di dalam llmy: /pdf
   llmy tectonic [install|status|remove]  mesin LaTeX llmy (Tectonic, binary resmi, tanpa admin). LaTeX diperiksa dengan
                            Tectonic; LLMY_LATEX=pdflatex memakai TeX sistem. Di dalam llmy: /tectonic
-  llmy m0x [install|status|remove]     m0x (https://github.com/n0z0/m0x): tool desktop untuk mouse, keyboard, dan tangkapan layar;
+  llmy m0x [install|status|remove]     m0x terbaru (https://github.com/n0z0/m0x): tool desktop untuk mouse, keyboard, layar, jiggle;
                                        izin sendiri --allow desktop (tidak ikut --auto)
   llmy chrome [install|status|remove]  ekstensi Chrome llmy (https://github.com/llm-y/extensions): tool browser untuk
                            membuka, membaca, mengisi, dan mengeklik halaman di Chrome Anda (hanya tab di grup llmy). install
@@ -465,6 +465,7 @@ fn main() {
     sys::on_signal(move || {
         c.cancel();
         job::stop_all();
+        crate::desktop::stop_jiggle();
         if interactive {
             // Terminal yang tidak lagi dibaca (mis. server `s` mati sementara llmy memegang master pty-nya) membuat
             // tulisan pemulihan tertahan selamanya: dibatasi 0,5 dtk, lalu keluar apa pun yang terjadi.
@@ -511,6 +512,7 @@ fn main() {
             let r = ui::run(cwd, cancel, tx, rx, ctx, auto);
             askpass::stop();
             job::stop_all();
+        crate::desktop::stop_jiggle();
             if let Err(e) = r {
                 die(&e.to_string());
             }
@@ -527,6 +529,7 @@ fn main() {
             let code = print_mode(rx, o.resume.is_some(), o.json);
             job::wait_all(&cancel);
             job::stop_all();
+        crate::desktop::stop_jiggle();
             std::process::exit(code);
         }
     }
