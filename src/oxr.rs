@@ -84,19 +84,45 @@ mod tests {
     use std::net::TcpListener;
 
     /// Server OXR tiruan satu-permintaan: balas `reply` (string JSON) untuk POST apa pun. Kembalikan base `http://127.0.0.1:port`.
+    /// Membaca seluruh permintaan (header + body sesuai Content-Length) sebelum membalas: di macOS/BSD, menutup soket yang masih
+    /// punya byte permintaan belum terbaca memicu RST ("Connection reset by peer"), sehingga klien kehilangan balasan.
     fn mock(reply: &'static str) -> String {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
         std::thread::spawn(move || {
             if let Ok((mut s, _)) = l.accept() {
-                let mut buf = [0u8; 65536];
-                let _ = s.read(&mut buf);
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (mut head_end, mut clen) = (None::<usize>, 0usize);
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            data.extend_from_slice(&buf[..n]);
+                            if head_end.is_none()
+                                && let Some(p) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                head_end = Some(p + 4);
+                                let head = String::from_utf8_lossy(&data[..p]).to_lowercase();
+                                clen = head
+                                    .lines()
+                                    .find_map(|line| line.strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+                                    .unwrap_or(0);
+                            }
+                            if head_end.is_some_and(|he| data.len() >= he + clen) {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
                 let body = reply.as_bytes();
                 let _ = s.write_all(
                     format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
                         .as_bytes(),
                 );
                 let _ = s.write_all(body);
+                let _ = s.flush();
             }
         });
         base
