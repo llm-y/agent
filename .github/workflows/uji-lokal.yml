@@ -44,6 +44,23 @@ jobs:
           qwen-lokal status | grep -q "tidak jalan"
       - name: Pasang lagi tanpa unduh ulang
         run: curl -fsSL "${{ inputs.sh }}" | LLMY_LOKAL_START=no sh | tee ulang.txt && grep -q "sudah ada" ulang.txt
+      - name: llama.cpp di bawah b8146 ditolak (celah parser GGUF)
+        run: |
+          if curl -fsSL "${{ inputs.sh }}" | LLMY_LOKAL_TAG=b8000 LLMY_LOKAL_START=no sh > lama.txt 2>&1; then cat lama.txt; exit 1; fi
+          cat lama.txt; grep -q "terlalu lama" lama.txt
+      - name: Template chat yang ditinjau dipakai server (--chat-template-file)
+        run: |
+          export PATH=$HOME/.local/bin:$PATH
+          printf '%s' '{#- ditinjau-ci -#}{%- for m in messages %}<|im_start|>{{ m.role }}
+          {{ m.content }}<|im_end|>
+          {% endfor %}{%- if add_generation_prompt %}<|im_start|>assistant
+          {% endif %}' > ditinjau.jinja
+          curl -fsSL "${{ inputs.sh }}" | LLMY_LOKAL_TEMPLATE=$PWD/ditinjau.jinja sh | tee tmpl.txt
+          grep -q "Template chat: dari" tmpl.txt
+          curl -fsS http://127.0.0.1:18932/props | grep -q "ditinjau-ci"
+          curl -fsS http://127.0.0.1:18932/v1/chat/completions -H 'Content-Type: application/json' \
+            -d '{"messages":[{"role":"user","content":"halo"}],"max_tokens":16}' | grep -q '"content"'
+          qwen-lokal stop
       - if: failure()
         run: tail -n 60 ~/.local/share/llmy-lokal/server.log || true
   windows:
@@ -75,6 +92,31 @@ jobs:
           $s = qwen-lokal status | Out-String; Write-Host $s; if ($s -notmatch '^jalan') { throw 'tidak jalan' }
           qwen-lokal stop
           $s = qwen-lokal status | Out-String; Write-Host $s; if ($s -notmatch 'tidak jalan') { throw 'masih jalan' }
+      - name: llama.cpp di bawah b8146 ditolak (celah parser GGUF)
+        shell: powershell
+        run: |
+          $env:LLMY_LOKAL_TAG = 'b8000'; $env:LLMY_LOKAL_START = 'no'
+          # Write-Host = information stream (6): ditangkap lewat 6>&1; galat lewat catch.
+          $o = ''
+          try { $o = Invoke-Expression (irm "${{ inputs.ps1 }}") 6>&1 2>&1 | Out-String } catch { $o += ($_ | Out-String) }
+          Write-Host $o
+          if ($o -notmatch 'terlalu lama') { throw 'build lama tidak ditolak' }
+      - name: Template chat yang ditinjau dipakai server (--chat-template-file, folder berspasi)
+        shell: powershell
+        run: |
+          $env:Path += ";$env:LOCALAPPDATA\Programs\llmy"
+          $t = "{#- ditinjau-ci -#}{%- for m in messages %}<|im_start|>{{ m.role }}`n{{ m.content }}<|im_end|>`n{% endfor %}{%- if add_generation_prompt %}<|im_start|>assistant`n{% endif %}"
+          Set-Content -Encoding ASCII ditinjau.jinja $t
+          $env:LLMY_LOKAL_TEMPLATE = (Resolve-Path ditinjau.jinja).Path
+          $o = Invoke-Expression (irm "${{ inputs.ps1 }}") 6>&1 | Out-String
+          Write-Host $o
+          if ($o -notmatch 'Template chat: dari') { throw 'template tidak dipasang' }
+          $p = Invoke-RestMethod http://127.0.0.1:18932/props
+          if ($p.chat_template -notmatch 'ditinjau-ci') { throw 'server tidak memakai template yang ditinjau' }
+          $b = @{ messages = @(@{ role = 'user'; content = 'halo' }); max_tokens = 16 } | ConvertTo-Json -Depth 4
+          $r = Invoke-RestMethod -Method Post -ContentType 'application/json' -Body $b http://127.0.0.1:18932/v1/chat/completions
+          if ($null -eq $r.choices[0].message) { throw 'chat gagal' }
+          qwen-lokal stop
       - if: failure()
         shell: powershell
         run: Get-Content -Tail 60 "$env:LLMY_LOKAL_DIR\server.log" -ErrorAction SilentlyContinue
