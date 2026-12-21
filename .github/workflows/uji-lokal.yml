@@ -1,0 +1,80 @@
+# Uji panduan model lokal (ll.my.id/lokal.sh dan lokal.ps1): llama.cpp build CPU (runner tanpa GPU), model kecil Qwen3 0.6B,
+# llmy dipasang dari ll.my.id, profil "lokal" jadi bawaan, peluncur qwen-lokal start/status/stop, dan llmy -p memanggil tool.
+# Manual; tidak memicu rilis. Uji sebelum tayang: push ke branch, lalu
+#   gh workflow run uji-lokal.yml -f sh=https://raw.githubusercontent.com/llm-y/llm-y.github.io/<commit>/lokal.sh -f ps1=.../lokal.ps1
+name: uji-lokal
+on:
+  workflow_dispatch:
+    inputs:
+      sh:
+        description: alamat lokal.sh
+        default: https://ll.my.id/lokal.sh
+      ps1:
+        description: alamat lokal.ps1
+        default: https://ll.my.id/lokal.ps1
+env:
+  LLMY_LOKAL_BUILD: cpu
+  LLMY_LOKAL_GGUF: https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
+  LLMY_LOKAL_SHA256: 9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031
+  LLMY_LOKAL_CTX: '8192'
+  LLMY_LOKAL_PORT: '18932'
+  LLMY_LOKAL_LLMY: 'yes'
+  LLMY_LOKAL_START: 'yes'
+  LLMY_GIT: 'no'
+  LLMY_SEARXNG: 'no'
+  LLMY_UPDATE: 'off'
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Pasang
+        run: curl -fsSL "${{ inputs.sh }}" | sh
+      - name: llmy memakai model lokal
+        run: |
+          export PATH=$HOME/.local/bin:$PATH
+          mkdir -p uji/.git && echo "kata rahasia: semangka" > uji/a.txt && cd uji
+          llmy --auto --no-session -p "Apa kata rahasia di a.txt? Baca filenya, lalu jawab satu kata." < /dev/null | tee ../jawab.txt
+          grep -qi semangka ../jawab.txt
+      - name: Peluncur status dan stop
+        run: |
+          export PATH=$HOME/.local/bin:$PATH
+          qwen-lokal status | grep -q jalan
+          qwen-lokal stop
+          qwen-lokal status | grep -q "tidak jalan"
+      - name: Pasang lagi tanpa unduh ulang
+        run: curl -fsSL "${{ inputs.sh }}" | LLMY_LOKAL_START=no sh | tee ulang.txt && grep -q "sudah ada" ulang.txt
+      - if: failure()
+        run: tail -n 60 ~/.local/share/llmy-lokal/server.log || true
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      # Folder berspasi: path model di argumen Start-Process harus dikutip.
+      LLMY_LOKAL_DIR: C:\uji lokal\llmy-lokal
+    steps:
+      - name: Pasang (PowerShell 5.1, irm | iex)
+        shell: powershell
+        run: |
+          irm "${{ inputs.ps1 }}" | iex
+          if (-not (Test-Path "$env:LOCALAPPDATA\Programs\llmy\qwen-lokal.cmd")) { throw 'peluncur tidak ada' }
+      - name: llmy memakai model lokal
+        shell: powershell
+        run: |
+          $env:Path += ";$env:LOCALAPPDATA\Programs\llmy"
+          New-Item -ItemType Directory -Force uji\.git | Out-Null
+          Set-Content uji\a.txt 'kata rahasia: semangka'
+          Set-Location uji
+          $o = llmy --auto --no-session -p 'Apa kata rahasia di a.txt? Baca filenya, lalu jawab satu kata.' | Out-String
+          Write-Host $o
+          if ($o -notmatch 'semangka') { throw 'jawaban tanpa semangka' }
+      - name: Peluncur status dan stop
+        shell: powershell
+        run: |
+          $env:Path += ";$env:LOCALAPPDATA\Programs\llmy"
+          $s = qwen-lokal status | Out-String; Write-Host $s; if ($s -notmatch '^jalan') { throw 'tidak jalan' }
+          qwen-lokal stop
+          $s = qwen-lokal status | Out-String; Write-Host $s; if ($s -notmatch 'tidak jalan') { throw 'masih jalan' }
+      - if: failure()
+        shell: powershell
+        run: Get-Content -Tail 60 "$env:LLMY_LOKAL_DIR\server.log" -ErrorAction SilentlyContinue
