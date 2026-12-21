@@ -216,6 +216,33 @@ pub fn read(path: &Path, password: Option<&str>) -> Result<Parsed, String> {
     Ok(parse_doc(&load(path, password)?))
 }
 
+/// Identitas dari Markdown OXR: judul = judul pertama (`#`), DOI dari teks.
+fn meta_from_md(md: &str) -> Meta {
+    let title = md
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix('#').map(|s| s.trim_start_matches('#').trim().to_string()))
+        .filter(|t| t.chars().count() >= 4);
+    let doi = crate::sumber::dois(md).into_iter().next();
+    Meta { title, authors: None, doi }
+}
+
+/// Isi dokumen lewat OXR (Markdown utuh sebagai satu "halaman"), dari cache bila ada. Hanya saat `LLMY_OXR_URL` diatur.
+pub fn read_oxr(path: &Path, cancel: &Cancel) -> Result<Parsed, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "dokumen.pdf".into());
+    let build = |md: String| Parsed { meta: meta_from_md(&md), images: vec![false], pages: vec![md] };
+    if let Some(dir) = cache_dir() {
+        let f = dir.join(format!("{:016x}-{}-oxr{CACHE_V}.json", crate::sys::fnv(&bytes), bytes.len()));
+        if let Some(p) = cache_get(&f) {
+            return Ok(p);
+        }
+        let p = build(crate::oxr::parse(&name, &bytes, cancel)?);
+        cache_put(&dir, &f, &p);
+        return Ok(p);
+    }
+    Ok(build(crate::oxr::parse(&name, &bytes, cancel)?))
+}
+
 fn meta(doc: &PdfDocument, first: &str) -> Meta {
     let get = |t| {
         doc.metadata().get(t).map(|m| m.value().trim().to_string()).filter(|v| {
@@ -451,6 +478,94 @@ pub fn section<'a>(text: &'a str, want: &str) -> Result<(String, &'a str), Vec<S
 const TABLE_NOTE: &str = "[llmy: text extracted from the PDF; table rows are kept one per line without column markers. Check numbers \
     that matter against the page.]";
 
+/// Judul Markdown (baris diawali `#`..`######` lalu spasi), dengan level dan offset byte awal barisnya.
+fn md_headings(md: &str) -> Vec<(usize, usize, String)> {
+    let mut v = Vec::new();
+    let mut off = 0usize;
+    for l in md.lines() {
+        let t = l.trim_start();
+        let level = t.chars().take_while(|&c| c == '#').count();
+        if (1..=6).contains(&level) && t.as_bytes().get(level) == Some(&b' ') {
+            let title = t[level..].trim();
+            if !title.is_empty() {
+                v.push((off, level, title.to_string()));
+            }
+        }
+        off += l.len() + 1;
+    }
+    v
+}
+
+/// Bagian Markdown menurut judul yang memuat `want`: dari judul itu sampai judul berlevel sama/lebih tinggi berikutnya.
+/// Err berisi daftar judul yang ada.
+fn md_section<'a>(md: &'a str, want: &str) -> Result<(String, &'a str), Vec<String>> {
+    let w = want.trim().to_lowercase();
+    let heads = md_headings(md);
+    let Some(i) = heads.iter().position(|(_, _, h)| h.to_lowercase().contains(&w)) else {
+        return Err(heads.into_iter().map(|(_, _, h)| h).collect());
+    };
+    let (start, level, title) = (heads[i].0, heads[i].1, heads[i].2.clone());
+    let end = heads[i + 1..].iter().find(|(_, l, _)| *l <= level).map_or(md.len(), |(o, _, _)| *o);
+    Ok((title, md[start..end.min(md.len())].trim()))
+}
+
+/// Jalur tool `pdf` saat OXR aktif (`LLMY_OXR_URL`): dokumen menjadi Markdown utuh (tabel jadi HTML, rumus jadi LaTeX), lalu
+/// find/part/section/references bekerja di atasnya. Scan dan gambar sudah dikenali OXR, jadi tidak ada jalur vision di sini.
+fn oxr_run(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
+    let parsed = match read_oxr(path, cancel) {
+        Ok(p) => p,
+        Err(e) => return Output::err(e),
+    };
+    let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let md = parsed.pages.first().map(String::as_str).unwrap_or("");
+    let info = &parsed.meta;
+    let img = match &a["image"] {
+        Value::String(s) => s.clone(),
+        Value::Number(x) => x.to_string(),
+        _ => String::new(),
+    };
+    if !img.trim().is_empty() {
+        return Output::err("OXR sudah mengubah seluruh dokumen (termasuk gambar dan hasil scan) menjadi teks; baca dengan find/section, tanpa image");
+    }
+    if a["references"].as_bool() == Some(true)
+        && let Some(refs) = references(md)
+    {
+        let dois = crate::sumber::dois(refs);
+        let mut t = format!("{name} (OXR): reference list ({} DOIs found)\n\n{}", dois.len(), crate::web::cut(refs, max * 3 / 4).0);
+        if !dois.is_empty() {
+            t += &format!(
+                "\n\nDOIs: {}\nTo put these works into a .bib file, call bibtex with the DOIs; works without a DOI can be found \
+                 with openalex by title and added by OpenAlex id.",
+                dois.join(", ")
+            );
+        }
+        return Output { summary: format!("daftar pustaka, {} DOI", dois.len()), text: t, ok: true };
+    }
+    if let Some(want) = a["section"].as_str().filter(|w| !w.trim().is_empty()) {
+        return match md_section(md, want) {
+            Ok((title, part)) => {
+                let mut o = crate::web::focus(part, a, format!("bagian {title}"), max);
+                if o.ok {
+                    o.text = format!("{name} (OXR): section \"{title}\"\n\n{}\n\n{TABLE_NOTE}", o.text);
+                }
+                o
+            }
+            Err(all) => Output::err(format!(
+                "section \"{want}\" not found in {name}. Sections: {}",
+                if all.is_empty() { "(none detected; use find)".into() } else { all.join(" | ") }
+            )),
+        };
+    }
+    let outline: Vec<String> = md_headings(md).into_iter().map(|(_, _, h)| h).take(40).collect();
+    let no_refs = if a["references"].as_bool() == Some(true) { "[no References section found; the document text follows]\n" } else { "" };
+    let mut o = crate::web::focus(md, a, "dokumen (OXR)".into(), max);
+    if o.ok {
+        let sections = if outline.is_empty() { String::new() } else { format!("Sections (read one with section): {}\n", outline.join(" | ")) };
+        o.text = format!("{name} (OXR, Markdown):\n{}{sections}\n{no_refs}{}\n\n{TABLE_NOTE}", info.header(), o.text);
+    }
+    o
+}
+
 pub fn run(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
     LAST.with(|l| *l.borrow_mut() = Some((path.to_path_buf(), a.clone(), max)));
     let mut o = run_inner(path, a, max, cancel);
@@ -468,6 +583,10 @@ fn run_inner(path: &Path, a: &Value, max: usize, cancel: &Cancel) -> Output {
     let vision = a["_vision"].as_bool() == Some(true);
     let eyes = a["_eyes"].as_bool() == Some(true);
     let pw = a["password"].as_str().filter(|p| !p.is_empty());
+    // OXR (LLMY_OXR_URL): pengurai dokumen lokal yang mengembalikan Markdown (tabel/rumus/urutan baca). Menggantikan jalur PDFium.
+    if pw.is_none() && crate::oxr::enabled() {
+        return oxr_run(path, a, max, cancel);
+    }
     let parsed = match read(path, pw) {
         Ok(p) => p,
         Err(e) => return Output::err(e),
@@ -649,6 +768,16 @@ pub fn cli(args: &[String]) -> i32 {
             None => Err("pakai: llmy pdf info <file.pdf>".into()),
         },
         "teks" | "text" => match args.get(1) {
+            // OXR aktif: Markdown utuh (tabel/rumus) alih-alih teks PDFium.
+            Some(f) if crate::oxr::enabled() => read_oxr(Path::new(f), &cancel).and_then(|p| {
+                let md = p.pages.into_iter().next().unwrap_or_default();
+                match args.get(2) {
+                    None => Ok(md),
+                    Some(w) => md_section(&md, w)
+                        .map(|(_, part)| part.to_string())
+                        .map_err(|hs| format!("bagian \"{w}\" tidak ada. Bagian: {}", hs.join(" | "))),
+                }
+            }),
             Some(f) => pages(Path::new(f)).and_then(|p| {
                 let all = p.iter().enumerate().map(|(i, t)| format!("## Page {}\n\n{}", i + 1, paragraphs(t))).collect::<Vec<_>>().join("\n\n");
                 match args.get(2) {

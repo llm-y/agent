@@ -25,6 +25,7 @@ mod memory;
 mod metrics;
 mod ollama;
 mod openai;
+mod oxr;
 mod pantau;
 mod perm;
 mod provider;

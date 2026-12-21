@@ -44,6 +44,10 @@ Model lokal tanpa API (data tidak keluar komputer): `curl -fsSL https://ll.my.id
 memasang llama.cpp (build CUDA/Vulkan menurut driver, checksum diperiksa), Qwen abliterated 9B atau 27B (commit Hugging Face dipatok,
 sha256), perintah `qwen-lokal start|stop|status|log`, dan profil `lokal` di llmy; llmy membaca ukuran context dari server llama.cpp.
 
+Dokumen rumit (tabel, rumus, dua kolom, hasil scan): atur `LLMY_OXR_URL=http://host:8192` ke layanan [OXR](https://github.com/SoMarkAI/OXR)
+lokal, dan tool `pdf` memakainya (PDF/gambar jadi Markdown), tetap di jaringan sendiri. Tanpa variabel itu, `pdf` memakai PDFium bawaan.
+`LLMY_OXR_KEY` opsional.
+
 Proxy: `--proxy`/`LLMY_PROXY` atau `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY` (Windows: juga proxy sistem). `http://`, `https://`,
 `socks5://`, `socks5h://` (DNS lewat proxy), login `user:password@`; berlaku untuk model API, tool internet, pembaruan, Telegram, dan
 perintah yang dijalankan model. Proxy yang gagal tidak pernah diganti koneksi langsung; alamat komputer ini selalu langsung. CA tambahan:
