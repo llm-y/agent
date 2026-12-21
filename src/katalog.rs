@@ -450,21 +450,26 @@ pub fn cli(args: &[String]) -> i32 {
         "daftar" | "list" | "ls" => {
             crate::skills::init(&cwd);
             let inst = crate::skills::list();
-            let Some(cat) = need_cat() else { return 1 };
-            println!("Katalog {} ({} skill); ✓ = terpasang:", base(), cat.len());
-            for e in &cat {
-                let mark = if inst.iter().any(|s| s.name == e.name) { "✓" } else { " " };
-                println!("{mark} {:<22} {}", e.name, short(e, 90));
+            // Katalog tak terjangkau (jaringan tertutup, hanya skill privat; pengguna 2026-12-22): yang terpasang tetap tampil.
+            let cat = need_cat().unwrap_or_default();
+            if !cat.is_empty() {
+                println!("Katalog {} ({} skill); ✓ = terpasang:", base(), cat.len());
+                for e in &cat {
+                    let mark = if inst.iter().any(|s| s.name == e.name) { "✓" } else { " " };
+                    println!("{mark} {:<22} {}", e.name, short(e, 90));
+                }
             }
             let other: Vec<_> = inst.iter().filter(|s| !cat.iter().any(|e| e.name == s.name)).collect();
             if !other.is_empty() {
-                println!("\nTerpasang, di luar katalog:");
+                println!("{}", if cat.is_empty() { "Skill terpasang:" } else { "\nTerpasang, di luar katalog:" });
                 for s in other {
                     println!("  {:<22} {}", s.name, s.dir.display());
                 }
+            } else if cat.is_empty() {
+                println!("Belum ada skill terpasang.");
             }
-            println!("\nPasang: llmy skill pasang <nama>   (di chat: /skill)");
-            0
+            println!("\nPasang: llmy skill pasang <nama>|<folder>|<arsip.zip>   (di chat: /skill)");
+            if cat.is_empty() && inst.is_empty() { 1 } else { 0 }
         }
         "cari" | "search" => {
             let Some(cat) = need_cat() else { return 1 };
