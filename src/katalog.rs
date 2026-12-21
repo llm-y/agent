@@ -163,6 +163,110 @@ fn safe_path(p: &str) -> bool {
         && path.components().all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
+/// Argumen `pasang` yang menunjuk berkas/folder lokal, bukan nama skill di katalog (nama katalog hanya a-z0-9-).
+pub fn looks_local(s: &str) -> bool {
+    s.contains('/') || s.contains('\\') || s.ends_with(".zip") || s.ends_with(".tar.gz") || s.ends_with(".tgz") || Path::new(s).exists()
+}
+
+/// Ekstrak arsip ke `tmp` dengan alat sistem (tar untuk .tar.gz, unzip/tar untuk .zip). Impor hanya arsip tepercaya milik sendiri.
+fn extract_to(archive: &Path, tmp: &Path) -> Result<(), String> {
+    use std::process::Command;
+    let low = archive.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let a = archive.to_string_lossy().to_string();
+    let t = tmp.to_string_lossy().to_string();
+    let run = |cmd: &str, args: &[&str]| Command::new(cmd).args(args).status().map(|s| s.success()).unwrap_or(false);
+    if low.ends_with(".tar.gz") || low.ends_with(".tgz") {
+        return run("tar", &["-xzf", &a, "-C", &t]).then_some(()).ok_or_else(|| format!("gagal mengekstrak {a} dengan tar"));
+    }
+    if low.ends_with(".zip") {
+        if run("unzip", &["-q", "-o", &a, "-d", &t]) || run("tar", &["-xf", &a, "-C", &t]) {
+            return Ok(());
+        }
+        return Err("gagal mengekstrak zip: pasang 'unzip', atau ekstrak sendiri lalu pasang foldernya".into());
+    }
+    Err(format!("format arsip tidak didukung: {low} (pakai folder, .zip, atau .tar.gz)"))
+}
+
+/// Folder yang memuat SKILL.md: `dir` sendiri, atau satu subfolder di dalamnya.
+fn find_skill_root(dir: &Path) -> Option<PathBuf> {
+    if dir.join("SKILL.md").is_file() {
+        return Some(dir.to_path_buf());
+    }
+    let mut cands: Vec<PathBuf> =
+        fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.join("SKILL.md").is_file()).collect();
+    cands.sort();
+    cands.into_iter().next()
+}
+
+/// Salin pohon `src` ke `dst` (berkas dan folder biasa; symlink dilewati, tanpa `..`). Skrip di `scripts/` dibuat dapat dijalankan.
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    for e in fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+        let e = e.map_err(|x| x.to_string())?;
+        let ft = e.file_type().map_err(|x| x.to_string())?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let (from, to) = (e.path(), dst.join(e.file_name()));
+        if ft.is_dir() {
+            copy_tree(&from, &to)?;
+        } else if ft.is_file() {
+            fs::copy(&from, &to).map_err(|x| format!("{}: {x}", to.display()))?;
+            #[cfg(unix)]
+            if from.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "scripts") {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&to, fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Impor skill dari folder lokal atau arsip (.zip/.tar.gz/.tgz) ke `.agents/skills`, tanpa katalog (untuk skill privat).
+/// Nama folder tujuan diambil dari frontmatter `name`. Kembalikan baris hasil.
+pub fn import_local(src: &Path, cwd: &Path, global: bool) -> Result<String, String> {
+    let dir = dest(cwd, global)?;
+    let tmp = std::env::temp_dir().join(format!("llmy-skill-imp-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let (root, cleanup) = if src.is_dir() {
+        (src.to_path_buf(), false)
+    } else if src.is_file() {
+        fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        extract_to(src, &tmp)?;
+        (find_skill_root(&tmp).ok_or("arsip tidak berisi folder dengan SKILL.md")?, true)
+    } else {
+        return Err(format!("{} bukan folder atau berkas", src.display()));
+    };
+    let r = (|| {
+        let text = fs::read_to_string(root.join("SKILL.md")).map_err(|_| format!("{} tidak memuat SKILL.md", root.display()))?;
+        let (name, desc) = crate::skills::meta(&text).ok_or("SKILL.md tanpa frontmatter name/description yang sah")?;
+        if !crate::skills::valid_name(&name) {
+            return Err(format!("nama skill \"{name}\" tidak sah (hanya huruf kecil, angka, dan -)"));
+        }
+        if desc.trim().is_empty() {
+            return Err("frontmatter description kosong".into());
+        }
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let part = dir.join(format!(".{name}.part-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&part);
+        if let Err(e) = copy_tree(&root, &part) {
+            let _ = fs::remove_dir_all(&part);
+            return Err(e);
+        }
+        let to = dir.join(&name);
+        let _ = fs::remove_dir_all(&to);
+        fs::rename(&part, &to).map_err(|e| {
+            let _ = fs::remove_dir_all(&part);
+            format!("{}: {e}", to.display())
+        })?;
+        Ok(format!("Terpasang: {name} ({})", to.display()))
+    })();
+    if cleanup {
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    r
+}
+
 /// Unduh semua berkas satu skill ke `dir/<nama>`, dicek sha256; yang lama diganti utuh hanya bila semua berhasil.
 fn fetch_skill(e: &Entry, dir: &Path) -> Result<PathBuf, String> {
     if e.files.is_empty() || !e.files.iter().any(|(p, _)| p == "SKILL.md") {
@@ -316,10 +420,11 @@ pub fn short(e: &Entry, n: usize) -> String {
     s
 }
 
-const HELP: &str = "Pakai: llmy skill [daftar|cari <kata>|pasang <nama>... [-g] [--tanpa-agents]|hapus <nama> [-g]]
+const HELP: &str = "Pakai: llmy skill [daftar|cari <kata>|pasang <nama>|<folder>|<arsip>... [-g] [--tanpa-agents]|hapus <nama> [-g]]
   daftar    katalog https://ll.my.id/skill dan skill yang terpasang
   cari      skill yang nama/deskripsinya memuat semua kata
-  pasang    ke .agents/skills di akar proyek (-g: ~/.agents/skills, semua proyek); skill dari llm-y/instruction
+  pasang    nama dari katalog, ATAU skill privat dari folder lokal / arsip .zip / .tar.gz (impor tanpa katalog).
+            Ke .agents/skills di akar proyek (-g: ~/.agents/skills, semua proyek). Skill dari llm-y/instruction
             juga memasang instruksi intinya: ke AGENTS.md bila proyek belum punya AGENTS.md/CLAUDE.md, selain itu sebagai skill
   hapus     buang folder skill (AGENTS.md tidak disentuh)";
 
@@ -378,16 +483,35 @@ pub fn cli(args: &[String]) -> i32 {
                 eprintln!("{HELP}");
                 return 2;
             }
-            let Some(cat) = need_cat() else { return 1 };
-            match install(&cat, &names, &cwd, global, agents) {
-                Ok(d) => {
-                    for l in d.lines {
-                        println!("{l}");
+            // Path lokal (.zip/.tar.gz/folder) diimpor langsung; nama biasa diambil dari katalog.
+            let (locals, cat_names): (Vec<String>, Vec<String>) = names.iter().cloned().partition(|n| looks_local(n));
+            let mut lines: Vec<String> = vec![];
+            let mut err: Option<String> = None;
+            for l in &locals {
+                match import_local(Path::new(l), &cwd, global) {
+                    Ok(line) => lines.push(line),
+                    Err(e) => {
+                        err = Some(e);
+                        break;
                     }
+                }
+            }
+            if err.is_none() && !cat_names.is_empty() {
+                let Some(cat) = need_cat() else { return 1 };
+                match install(&cat, &cat_names, &cwd, global, agents) {
+                    Ok(d) => lines.extend(d.lines),
+                    Err(e) => err = Some(e),
+                }
+            }
+            for l in &lines {
+                println!("{l}");
+            }
+            match err {
+                None => {
                     println!("Berlaku di llmy berikutnya, atau di pesan berikutnya bila llmy sedang terbuka.");
                     0
                 }
-                Err(e) => {
+                Some(e) => {
                     eprintln!("llmy skill: {e}");
                     1
                 }
@@ -563,6 +687,72 @@ mod tests {
         // Hapus.
         remove("lapis", &r, false).unwrap();
         assert!(!r.join(".agents/skills/lapis").exists() && remove("lapis", &r, false).is_err() && remove("../x", &r, false).is_err());
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn impor_skill_lokal() {
+        let t = std::env::temp_dir().join(format!("llmy-imp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let p = t.join("proj");
+        fs::create_dir_all(p.join(".git")).unwrap();
+        // Folder skill privat; nama folder sengaja beda dari frontmatter -> dipasang menurut frontmatter.
+        let src = t.join("sumber");
+        fs::create_dir_all(src.join("references")).unwrap();
+        fs::create_dir_all(src.join("scripts")).unwrap();
+        fs::write(src.join("SKILL.md"), "---\nname: rahasia-kami\ndescription: skill privat perusahaan\n---\n\n# Rahasia\n\nisi.\n").unwrap();
+        fs::write(src.join("references/x.md"), "detail").unwrap();
+        fs::write(src.join("scripts/a.sh"), "#!/bin/sh\necho hi\n").unwrap();
+
+        // Impor folder.
+        let line = import_local(&src, &p, false).unwrap();
+        assert!(line.contains("rahasia-kami"), "{line}");
+        assert!(p.join(".agents/skills/rahasia-kami/SKILL.md").is_file());
+        assert_eq!(fs::read_to_string(p.join(".agents/skills/rahasia-kami/references/x.md")).unwrap(), "detail");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(p.join(".agents/skills/rahasia-kami/scripts/a.sh")).unwrap().permissions().mode() & 0o111, 0o111);
+        }
+
+        // Arsip .tar.gz (dibuat dengan tar sistem).
+        let tgz = t.join("s.tar.gz");
+        if std::process::Command::new("tar")
+            .args(["-czf", &tgz.to_string_lossy(), "-C", &t.to_string_lossy(), "sumber"])
+            .status().map(|s| s.success()).unwrap_or(false)
+        {
+            let p2 = t.join("proj2");
+            fs::create_dir_all(p2.join(".git")).unwrap();
+            import_local(&tgz, &p2, false).unwrap();
+            assert!(p2.join(".agents/skills/rahasia-kami/SKILL.md").is_file());
+        }
+
+        // Arsip .zip bila 'zip' ada.
+        let zipf = t.join("s.zip");
+        if std::process::Command::new("zip").args(["-qr", &zipf.to_string_lossy(), "sumber"]).current_dir(&t)
+            .status().map(|s| s.success()).unwrap_or(false)
+        {
+            let p3 = t.join("proj3");
+            fs::create_dir_all(p3.join(".git")).unwrap();
+            import_local(&zipf, &p3, false).unwrap();
+            assert!(p3.join(".agents/skills/rahasia-kami/SKILL.md").is_file());
+        }
+
+        // Folder tanpa SKILL.md -> galat.
+        let bad = t.join("kosong");
+        fs::create_dir_all(&bad).unwrap();
+        assert!(import_local(&bad, &p, false).is_err());
+
+        // Nama frontmatter tidak sah -> galat, tanpa memasang.
+        let badn = t.join("badn");
+        fs::create_dir_all(&badn).unwrap();
+        fs::write(badn.join("SKILL.md"), "---\nname: Rahasia_KU\ndescription: x\n---\n").unwrap();
+        assert!(import_local(&badn, &p, false).unwrap_err().contains("tidak sah"));
+
+        // Deteksi path lokal vs nama katalog.
+        assert!(looks_local("./a.zip") && looks_local("x/y") && looks_local("s.tar.gz"));
+        assert!(!looks_local("web-pentest"));
+
         let _ = fs::remove_dir_all(&t);
     }
 }

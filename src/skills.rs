@@ -88,7 +88,7 @@ pub fn valid_name(n: &str) -> bool {
 }
 
 /// `name` dan `description` dari frontmatter YAML (nilai satu baris, berkutip, atau blok `>`/`|` yang menjorok).
-fn meta(text: &str) -> Option<(String, String)> {
+pub(crate) fn meta(text: &str) -> Option<(String, String)> {
     let rest = text.strip_prefix("---")?.trim_start_matches(['\r', ' ']).strip_prefix('\n')?;
     let end = rest.find("\n---")?;
     let (mut name, mut desc) = (None, None);
