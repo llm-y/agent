@@ -172,6 +172,8 @@ pub struct Agent {
     pub(crate) sub: bool,
     /// Model sub-agent (`--sub`); None = model utama.
     pub subagent: Option<Provider>,
+    /// Sub-agent ini di panel aktivitas UI (`aktif`): tiap tool yang dikirim menambah langkahnya.
+    live_id: Option<u64>,
     /// Peninjau (`review.rs`), dicoba berurutan; `review_spec` seperti yang diminta pengguna ("auto", "groq/x,...").
     /// Giliran pengguna yang dikerjakan di proses ini (bukan dari `-c`): syarat pembaruan memori saat keluar.
     worked: u32,
@@ -395,7 +397,7 @@ impl Agent {
             used: 0, counted: 0, ratio: 3.0, session: None,
             checks: vec![], verify_ok: false, vmem: verify::Memory::default(),
             flow: Flow::Loop, planner: None, fallback: vec![], snap: None, sub: false,
-            subagent: None, worked: 0, reviewers: vec![], review_spec: String::new(), eyes: vec![], eyes_spec: String::new(), eyes_warned: false, eyes_ready: false, turn_log: BTreeMap::new(), turn_git: Default::default(), turn_snap: None, lost_told: Default::default(), skill_place_told: Default::default(), undo: vec![], note: None, tree: None, gates: vec![], gate_ok: None,
+            subagent: None, live_id: None, worked: 0, reviewers: vec![], review_spec: String::new(), eyes: vec![], eyes_spec: String::new(), eyes_warned: false, eyes_ready: false, turn_log: BTreeMap::new(), turn_git: Default::default(), turn_snap: None, lost_told: Default::default(), skill_place_told: Default::default(), undo: vec![], note: None, tree: None, gates: vec![], gate_ok: None,
             touched: Default::default(), stat: Default::default(), readonly: false, gate_cmd: None, on_reject_continue: false, rejects: 0, switches: vec![], turn_model: String::new(),
             gate_mode: match crate::provider::env("LLMY_GATE").as_deref() {
                 Some("off") => GateMode::Off,
@@ -499,6 +501,13 @@ impl Agent {
     }
 
     pub(crate) fn send(&self, e: Ev) {
+        if let (Some(id), Ev::Tool { title, detail }) = (self.live_id, &e) {
+            // Panel aktivitas: bash/script ditulis bersama perintahnya, bukan hanya "bash".
+            match detail.iter().find(|d| d.0 == '$') {
+                Some(c) => crate::aktif::step(id, &format!("{title} {}", c.2)),
+                None => crate::aktif::step(id, title),
+            }
+        }
         let _ = self.tx.send(e);
     }
 
@@ -2113,6 +2122,8 @@ impl Agent {
         let first: String = task.trim().lines().next().unwrap_or("").chars().take(100).collect();
         self.stat.subagents += 1;
         self.send(Ev::Info(format!("▶ sub-agent: {first}")));
+        let live = crate::aktif::begin(&format!("sub-agent: {first}"));
+        let outer = self.live_id.replace(live.id());
         let mut u = format!("Task from the main agent:\n{}\n", task.trim());
         if !files.is_empty() {
             u += &format!("\nStart from: {}\n", files.join(", "));
@@ -2129,6 +2140,8 @@ impl Agent {
         let own = self.subagent.clone();
         let keep = own.map(|p| std::mem::replace(&mut self.provider, p));
         let end = self.run(u);
+        self.live_id = outer;
+        drop(live);
         let steps = self.msgs.iter().filter(|m| m["role"] == "tool").count();
         let report = self.msgs.iter().rev().find(|m| m["role"] == "assistant" && m["content"].as_str().is_some_and(|s| !s.trim().is_empty()))
             .and_then(|m| m["content"].as_str()).unwrap_or("").trim().to_string();
@@ -2167,12 +2180,16 @@ impl Agent {
             self.send(Ev::Info(format!("▶ sub-agent {}/{n} (baca saja{}): {first}", k + 1, if n > 1 { ", paralel" } else { "" })));
         }
         self.stat.subagents += n as u32;
+        let live: Vec<crate::aktif::Guard> = jobs.iter().enumerate().map(|(k, (t, _))| {
+            let first: String = t.trim().lines().next().unwrap_or("").chars().take(90).collect();
+            crate::aktif::begin(&if n > 1 { format!("sub-agent {}/{n} (baca): {first}", k + 1) } else { format!("sub-agent (baca): {first}") })
+        }).collect();
         let (cwd, cancel, tx) = (self.cwd.clone(), self.cancel.clone(), self.tx.clone());
         let results: Vec<(End, String, usize)> = std::thread::scope(|s| {
             let handles: Vec<_> = jobs.iter().enumerate().map(|(k, (task, files))| {
                 let (ctx, crx) = channel();
                 let mut a = Agent::new(provider.clone(), Perm::default(), false, cwd.clone(), cancel.clone(), ctx);
-                (a.sub, a.readonly, a.map) = (true, true, false);
+                (a.sub, a.readonly, a.map, a.live_id) = (true, true, false, Some(live[k].id()));
                 a.tools = tools::readonly_schema();
                 a.schema_bytes = a.tools.to_string().len() * 11 / 10;
                 a.msgs = vec![json!({"role":"system","content":sys.clone()})];
@@ -2200,6 +2217,7 @@ impl Agent {
             }).collect();
             handles.into_iter().map(|h| h.join().unwrap_or((End::Error("thread sub-agent gagal".into()), String::new(), 0))).collect()
         });
+        drop(live);
         results.into_iter().enumerate().map(|(k, (end, report, steps))| {
             let ok = end == End::Done;
             let how = match &end {

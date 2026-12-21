@@ -504,6 +504,9 @@ fn clock(secs: u64) -> String {
     }
 }
 
+/// Baris panel aktivitas (sub-agent + job) paling banyak; sisanya "+N lagi".
+const PANEL_MAX: usize = 6;
+
 /// Ikon judul terminal saat bekerja, berganti tiap 250 ms (sama dengan spinner).
 const FRAMES: [&str; 8] = ["✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳"];
 
@@ -862,6 +865,12 @@ impl Ui {
         }
         if self.busy && self.ask.is_none() {
             top.push(Row::default());
+            // Panel aktivitas (pengguna 2026-12-22): sub-agent yang bekerja dan job shell latar, satu baris masing-masing.
+            let (subs, jobs) = (crate::aktif::subs(), crate::job::overview());
+            for r in crate::aktif::rows(&subs, &jobs, PANEL_MAX) {
+                top.push(Row::new(CYAN, &sanitize(&r), w));
+            }
+            let many = crate::aktif::counts(subs.len(), jobs.len());
             let t = self.started.elapsed();
             let spin = SPIN[t.as_secs() as usize % SPIN.len()];
             // Perintah yang berjalan lama: lama berjalan di samping namanya dan baris keluaran terakhirnya (progres render,
@@ -884,9 +893,9 @@ impl Ui {
                 None => "Bekerja".into(),
             };
             let line = if live.is_some() {
-                format!("{spin} {what} · total {} · Esc untuk berhenti", clock(t.as_secs()))
+                format!("{spin} {what} · total {}{many} · Esc untuk berhenti", clock(t.as_secs()))
             } else {
-                format!("{spin} {what}… {} · Esc untuk berhenti", clock(t.as_secs()))
+                format!("{spin} {what}… {}{many} · Esc untuk berhenti", clock(t.as_secs()))
             };
             top.push(Row::new(YELLOW, &line, w));
         }
@@ -981,7 +990,10 @@ impl Ui {
             (false, "") => String::new(),
             (false, e) => format!(" · effort {e}"),
         };
-        let lp = match crate::pantau::left() {
+        // Job shell yang masih jalan di latar sesudah giliran selesai tetap terlihat.
+        let jobs = if self.busy { 0 } else { crate::job::running().len() };
+        let lp = if jobs > 0 { format!(" · {jobs} job latar") } else { String::new() };
+        let lp = lp + &match crate::pantau::left() {
             Some(_) if self.busy && self.looping => " · ⟳ memeriksa".to_string(),
             Some(l) => format!(" · ⟳ {}", crate::pantau::eta(l)),
             None => String::new(),

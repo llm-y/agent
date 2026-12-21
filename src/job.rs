@@ -108,9 +108,23 @@ impl Drop for Live {
 pub fn live() -> Option<(u64, String)> {
     let g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let (start, buf) = g.as_ref()?;
+    Some((start.elapsed().as_secs(), last_line(buf)))
+}
+
+/// Baris keluaran terakhir yang tidak kosong (progres `\r` hanya bagian terakhirnya), maks. 100 karakter.
+fn last_line(buf: &Arc<Mutex<Capped>>) -> String {
     let raw = buf.lock().unwrap_or_else(|e| e.into_inner()).peek(600);
     let last = raw.lines().rev().map(|l| l.rsplit('\r').find(|x| !x.trim().is_empty()).unwrap_or("").trim()).find(|l| !l.is_empty()).unwrap_or("");
-    Some((start.elapsed().as_secs(), last.chars().take(100).collect()))
+    last.chars().take(100).collect()
+}
+
+/// Job latar yang masih jalan, untuk panel UI (`aktif`): (nomor, perintah, detik berjalan, baris keluaran terakhir).
+pub fn overview() -> Vec<(u32, String, u64, String)> {
+    let mut g = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    g.iter_mut().filter_map(|j| {
+        poll(j);
+        j.end.is_none().then(|| (j.id, j.cmd.clone(), j.start.elapsed().as_secs(), last_line(&j.buf)))
+    }).collect()
 }
 
 /// Jalankan tool `job`. `id` 0 = job terakhir.
