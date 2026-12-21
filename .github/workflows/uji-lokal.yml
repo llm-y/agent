@@ -115,7 +115,8 @@ jobs:
           $o = Invoke-Expression (irm "${{ inputs.ps1 }}") 6>&1 | Out-String
           Write-Host $o
           if ($o -notmatch 'Template chat: dari') { throw 'template tidak dipasang' }
-          qwen-lokal start | Out-Host
+          # Tanpa pipa: server mewarisi handle keluaran, pipa (Out-Host/Out-String) membuat langkah menunggu selamanya.
+          qwen-lokal start
           $p = Invoke-RestMethod http://127.0.0.1:18932/props
           if ($p.chat_template -notmatch 'ditinjau-ci') { throw 'server tidak memakai template yang ditinjau' }
           $b = @{ messages = @(@{ role = 'user'; content = 'halo' }); max_tokens = 16 } | ConvertTo-Json -Depth 4
