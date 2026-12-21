@@ -661,6 +661,21 @@ impl Provider {
                     }
                 }
             }
+            // Server lokal (llama.cpp `llama-server`, 2026-12-21): context sesungguhnya ada di `/models` `data[].meta.n_ctx`;
+            // tanpa ini llmy menganggap 128K dan baru tahu dari galat 400 saat context penuh. Hanya komputer ini/jaringan lokal.
+            Kind::OpenAi if self.ctx_user.is_none() && (http::is_local(&self.base) || http::is_lan(&self.base)) => {
+                self.probed = true;
+                if let Ok(v) = self.get_json("/models", cancel)
+                    && let Some(n) = v["data"].as_array().and_then(|a| {
+                        a.iter()
+                            .find(|m| m["id"] == self.model.as_str() || m["aliases"].as_array().is_some_and(|x| x.iter().any(|y| y == self.model.as_str())))
+                            .and_then(|m| m["meta"]["n_ctx"].as_u64())
+                    })
+                    && n >= 2048
+                {
+                    self.ctx = n;
+                }
+            }
             Kind::Ollama | Kind::OpenAi => {}
         }
     }

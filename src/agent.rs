@@ -4115,7 +4115,8 @@ const ELIDED: &str = "[hasil lama dihapus untuk menghemat context; panggil ulang
 /// kode `context_length_exceeded` tanpa angka.
 fn ctx_overflow(e: &str) -> Option<Option<u64>> {
     let low = e.to_lowercase();
-    if !["context length", "context_length", "context window", "prompt is too long", "maximum context"].iter().any(|k| low.contains(k)) {
+    // llama.cpp: "request (N tokens) exceeds the available context size (M tokens)", type exceed_context_size_error.
+    if !["context length", "context_length", "context window", "prompt is too long", "maximum context", "context size"].iter().any(|k| low.contains(k)) {
         return None;
     }
     let num = |s: &str| s.replace([',', '.', '_'], "").parse::<u64>().ok().filter(|n| *n >= 1024);
@@ -4215,6 +4216,8 @@ mod tests {
         assert_eq!(ctx_overflow("prompt is too long: 210000 tokens > 200000 maximum"), Some(Some(200_000)));
         assert_eq!(ctx_overflow("Prompt contains 40000 tokens and 0 draft tokens, too large for model with 32768 maximum context length"), Some(Some(32_768)));
         assert_eq!(ctx_overflow(r#"{"error":{"code":"context_length_exceeded","message":"Please reduce the length of the messages."}}"#), Some(None));
+        let cpp = r#"HTTP 400: {"error":{"code":400,"message":"request (3010 tokens) exceeds the available context size (2048 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":3010,"n_ctx":2048}}"#;
+        assert_eq!(ctx_overflow(cpp), Some(Some(2048)));
         assert_eq!(ctx_overflow("HTTP 429: rate limit exceeded, limit 8000"), None);
         assert_eq!(ctx_overflow("Request too large ... tokens per minute (TPM): Limit 8000"), None);
     }
