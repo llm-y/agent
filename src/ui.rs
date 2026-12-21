@@ -37,7 +37,7 @@ const COMMANDS: [(&str, &str); 25] = [
     ("/tectonic", "pasang Tectonic (LaTeX ringan) sekarang, tanpa admin"),
     ("/pdf", "pasang pembaca PDF (PDFium, ±8 MB) sekarang, tanpa admin"),
     ("/m0x", "pasang/perbarui m0x (mouse, keyboard, layar, jiggle) sekarang, tanpa admin"),
-    ("/skill", "pasang skill dari ll.my.id/skill ke proyek ini: menu, /skill <nama>, /skill hapus <nama>"),
+    ("/skill", "pasang skill: menu, /skill <nama> (katalog), /skill <folder|zip> (privat lokal), -g untuk semua proyek, /skill hapus <nama>"),
     ("/think", "aktif/nonaktifkan thinking"),
     ("/effort", "tingkat usaha model: low…max, atau auto (naik saat kesulitan)"),
     ("/auto", "mode auto: setujui semua tanpa tanya (juga Shift+Tab)"),

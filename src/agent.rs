@@ -2689,13 +2689,16 @@ impl Agent {
         }
     }
 
-    /// `/skill`: menu katalog (✓ = terpasang), `/skill <nama>...` pasang di proyek ini, `/skill hapus <nama>`. Berlaku mulai
-    /// pesan ini juga: skill dan AGENTS.md dibaca ulang lewat `refresh_tools`.
+    /// `/skill`: menu katalog (✓ = terpasang), `/skill <nama>...` dari katalog, `/skill <folder|zip>` impor privat lokal,
+    /// `-g` ke `~/.agents/skills` (semua proyek), `/skill hapus <nama>`. Berlaku mulai pesan ini juga (`refresh_tools`).
     fn skill_command(&mut self, arg: &str) {
-        let words: Vec<String> = arg.split_whitespace().map(str::to_string).collect();
+        let mut words: Vec<String> = arg.split_whitespace().map(str::to_string).collect();
+        // -g / --global: pasang/hapus di ~/.agents/skills (semua proyek), bukan proyek ini.
+        let global = words.iter().any(|w| w == "-g" || w == "--global");
+        words.retain(|w| w != "-g" && w != "--global");
         if let Some(("hapus" | "remove", names)) = words.split_first().map(|(a, b)| (a.as_str(), b)) {
             for n in names {
-                match crate::katalog::remove(n, &self.cwd, false) {
+                match crate::katalog::remove(n, &self.cwd, global) {
                     Ok(p) => self.send(Ev::Info(format!("Skill dihapus: {}", p.display()))),
                     Err(e) => self.send(Ev::Error(format!("Skill {n}: {e}"))),
                 }
@@ -2703,38 +2706,72 @@ impl Agent {
             self.refresh_tools();
             return;
         }
-        self.send(Ev::Info(format!("Membaca katalog {}…", crate::katalog::base())));
-        let cat = match crate::katalog::fetch() {
-            Ok(c) => c,
-            Err(e) => return self.send(Ev::Error(format!("Katalog skill tidak terbaca: {e}"))),
-        };
-        let names = if words.is_empty() {
-            crate::skills::init(&self.cwd);
-            let inst: Vec<String> = crate::skills::list().into_iter().map(|s| s.name).collect();
-            let items = cat
-                .iter()
-                .map(|e| {
-                    let mark = if inst.contains(&e.name) { "✓ terpasang · " } else { "" };
-                    (e.name.clone(), format!("{mark}{}", crate::katalog::short(e, 50)))
-                })
-                .collect();
-            match self.choose("Pasang skill di proyek ini (✓ = sudah terpasang, dipasang ulang)", items, 0) {
-                Pick::Item(i) => vec![cat[i].name.clone()],
-                Pick::Cancel => return,
-                Pick::NoMenu => {
-                    let l: Vec<String> = cat.iter().map(|e| format!("{}{}", if inst.contains(&e.name) { "✓ " } else { "  " }, e.name)).collect();
-                    return self.send(Ev::Info(format!("Skill di katalog:\n{}\nPasang: /skill <nama>", l.join("\n"))));
+        // Path lokal (folder/.zip/.tar.gz) diimpor langsung, tanpa katalog dan tanpa jaringan.
+        let (locals, cat_names): (Vec<String>, Vec<String>) = words.into_iter().partition(|w| crate::katalog::looks_local(w));
+        let mut changed = false;
+        for l in &locals {
+            match crate::katalog::import_local(std::path::Path::new(l), &self.cwd, global) {
+                Ok(line) => {
+                    self.send(Ev::Info(line));
+                    changed = true;
                 }
+                Err(e) => self.send(Ev::Error(format!("Skill: {e}"))),
             }
-        } else {
-            words
-        };
-        match crate::katalog::install(&cat, &names, &self.cwd, false, true) {
-            Ok(d) => {
-                self.send(Ev::Info(d.lines.join("\n")));
-                self.refresh_tools();
+        }
+        // Nama katalog, atau menu bila tak ada nama maupun path lokal.
+        if !cat_names.is_empty() || locals.is_empty() {
+            self.send(Ev::Info(format!("Membaca katalog {}…", crate::katalog::base())));
+            let cat = match crate::katalog::fetch() {
+                Ok(c) => c,
+                Err(e) => {
+                    self.send(Ev::Error(format!("Katalog skill tidak terbaca: {e}")));
+                    if changed {
+                        self.refresh_tools();
+                    }
+                    return;
+                }
+            };
+            let names = if cat_names.is_empty() {
+                crate::skills::init(&self.cwd);
+                let inst: Vec<String> = crate::skills::list().into_iter().map(|s| s.name).collect();
+                let items = cat
+                    .iter()
+                    .map(|e| {
+                        let mark = if inst.contains(&e.name) { "✓ terpasang · " } else { "" };
+                        (e.name.clone(), format!("{mark}{}", crate::katalog::short(e, 50)))
+                    })
+                    .collect();
+                let title = if global { "Pasang skill untuk semua proyek (✓ = terpasang)" } else { "Pasang skill di proyek ini (✓ = terpasang, dipasang ulang)" };
+                match self.choose(title, items, 0) {
+                    Pick::Item(i) => vec![cat[i].name.clone()],
+                    Pick::Cancel => {
+                        if changed {
+                            self.refresh_tools();
+                        }
+                        return;
+                    }
+                    Pick::NoMenu => {
+                        let l: Vec<String> = cat.iter().map(|e| format!("{}{}", if inst.contains(&e.name) { "✓ " } else { "  " }, e.name)).collect();
+                        self.send(Ev::Info(format!("Skill di katalog:\n{}\nPasang: /skill <nama> | /skill <folder|zip> | -g", l.join("\n"))));
+                        if changed {
+                            self.refresh_tools();
+                        }
+                        return;
+                    }
+                }
+            } else {
+                cat_names
+            };
+            match crate::katalog::install(&cat, &names, &self.cwd, global, true) {
+                Ok(d) => {
+                    self.send(Ev::Info(d.lines.join("\n")));
+                    changed = true;
+                }
+                Err(e) => self.send(Ev::Error(format!("Skill: {e}"))),
             }
-            Err(e) => self.send(Ev::Error(format!("Skill: {e}"))),
+        }
+        if changed {
+            self.refresh_tools();
         }
     }
 
