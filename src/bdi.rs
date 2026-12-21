@@ -825,9 +825,9 @@ mod tests {
         let names: Vec<&str> = d.iter().map(|x| x.2.as_str()).collect();
         assert_eq!(names, vec!["R", "argmax", "Pendahuluan", "sec:intro", "Latar Belakang", "fig:arsitektur", "bukti"]);
         assert_eq!((d[2].0, d[3].0), (5, 5));
-        let bib = "@article{awangga2024,\n  title={X},\n}\n@Book{ knuth84 ,\n";
+        let bib = "@article{doe2024,\n  title={X},\n}\n@Book{ knuth84 ,\n";
         let names: Vec<String> = defs_in("ref.bib", bib).into_iter().map(|d| d.2).collect();
-        assert_eq!(names, vec!["awangga2024", "knuth84"]);
+        assert_eq!(names, vec!["doe2024", "knuth84"]);
     }
 
     #[test]

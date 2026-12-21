@@ -63,7 +63,7 @@ pub fn post_parse(base: &str, api_key: &str, name: &str, data: &[u8], cancel: &C
         if f.status > 0 {
             format!("OXR di {base}: HTTP {} {}", f.status, f.msg)
         } else {
-            format!("OXR di {base}: {} (jalankan nyalakan.sh di server OXR, atau hapus LLMY_OXR_URL)", f.msg)
+            format!("OXR di {base}: {} (layanan OXR belum menyala atau tak terjangkau; nyalakan, atau hapus LLMY_OXR_URL)", f.msg)
         }
     })?;
     let v: Value = serde_json::from_str(&raw).map_err(|e| format!("balasan OXR bukan JSON: {e}"))?;
