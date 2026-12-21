@@ -40,6 +40,19 @@ git wajib (folder di-`git init` bila belum; snapshot di `refs/llmy/<sesi>` tanpa
 file llmy kembali ke versi dengan uji lulus terbanyak);
 argumen tool yang cacat diperbaiki; sub-agent baca-saja berjalan paralel; `llmy stats` meringkas metrik lokal.
 
+Model lokal tanpa API (data tidak keluar komputer): `curl -fsSL https://ll.my.id/lokal.sh | sh` (Windows: `irm https://ll.my.id/lokal.ps1 | iex`)
+memasang llama.cpp (build CUDA/Vulkan menurut driver, checksum diperiksa), Qwen abliterated 9B atau 27B (commit Hugging Face dipatok,
+sha256), perintah `qwen-lokal start|stop|status|log`, dan profil `lokal` di llmy; llmy membaca ukuran context dari server llama.cpp.
+
+Proxy: `--proxy`/`LLMY_PROXY` atau `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY` (Windows: juga proxy sistem). `http://`, `https://`,
+`socks5://`, `socks5h://` (DNS lewat proxy), login `user:password@`; berlaku untuk model API, tool internet, pembaruan, Telegram, dan
+perintah yang dijalankan model. Proxy yang gagal tidak pernah diganti koneksi langsung; alamat komputer ini selalu langsung. CA tambahan:
+`LLMY_CA_CERT`.
+
+Desktop: tool `desktop` lewat [m0x](https://github.com/n0z0/m0x) (mouse, keyboard, tangkapan layar, `jiggle` penjaga layar), dipasang
+dengan `llmy m0x install` atau `/m0x`, izin sendiri (`--allow desktop`). GitHub: buat, isi, ubah, fork, clone, hapus repo lewat `gh` yang
+login dengan token Anda (panduan izin token per operasi di situs).
+
 Instalasi dan manual: <https://ll.my.id>
 
 ```sh

@@ -1008,6 +1008,11 @@ impl Ui {
         if let Some(h) = search_hint() {
             self.lines(YELLOW, "  ", &h);
         }
+        match crate::proxy::summary() {
+            Some(Ok(p)) => self.lines(DIM, "  ", &sanitize(&p)),
+            Some(Err(e)) => self.lines(YELLOW, "  ", &sanitize(&e)),
+            None => {}
+        }
         if self.tele.is_some() {
             self.lines(DIM, "  ", "Telegram aktif: laporan giliran dan izin dikirim ke bot; pesan dan file dari bot diterima di sini.");
         }

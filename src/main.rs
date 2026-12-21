@@ -28,6 +28,7 @@ mod openai;
 mod pantau;
 mod perm;
 mod provider;
+mod proxy;
 mod pyenv;
 mod rules;
 mod searx;
@@ -112,6 +113,11 @@ Opsi:
       --url <url>      alamat untuk model yang dipilih
       --api-key <key>  kunci API hanya untuk sesi ini (tidak disimpan)
       --ctx <n>        ukuran context (env LLMY_CTX; bawaan 32768, cloud sampai 200000)
+      --proxy <url>    proxy untuk semua koneksi llmy dan perintah yang dijalankannya:
+                       http://, https://, socks5://, socks5h:// (DNS lewat proxy), boleh
+                       user:pass@; off = tanpa proxy (env LLMY_PROXY; bila tidak diisi:
+                       HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, NO_PROXY, proxy sistem Windows).
+                       CA tambahan: LLMY_CA_CERT atau SSL_CERT_FILE (PEM)
       --tools <cara>   auto (bawaan), native, atau text: tool lewat teks, untuk server
                        tanpa tool calling. auto mencoba native dulu (env LLMY_TOOLS)
       --think          tampilkan/aktifkan thinking
@@ -286,6 +292,10 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
             "--url" => url = Some(val()?),
             "--api-key" => api_key = Some(val()?),
             "--ctx" => ctx = Some(val()?),
+            // Sudah diterapkan di awal main (proxy::apply).
+            "--proxy" => {
+                val()?;
+            }
             "-c" | "--continue" => o.resume = Some(None),
             "-r" | "--resume" => o.resume = Some(Some(val()?)),
             "--sessions" => o.list = true,
@@ -366,6 +376,12 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
 fn main() {
     sys::close_inherited();
     let raw_args: Vec<String> = std::env::args().collect();
+    // Proxy (proxy.rs) sebelum thread atau subperintah apa pun: --proxy/LLMY_PROXY ditulis ke variabel standar untuk proses anak.
+    let early_proxy = raw_args.iter().position(|a| a == "--proxy").and_then(|i| raw_args.get(i + 1).cloned());
+    if let Err(e) = proxy::apply(early_proxy.as_deref()) {
+        eprintln!("llmy: {e}");
+        std::process::exit(2);
+    }
     let sub = |i: usize| raw_args.get(i).map(String::as_str);
     if matches!(sub(1), Some("pdf" | "lihat" | "bib" | "stats" | "lapor" | "tectonic" | "skill" | "--help" | "-h" | "--version" | "-V" | "--sessions")) {
         sys::quiet_sigpipe();

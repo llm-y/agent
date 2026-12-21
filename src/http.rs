@@ -145,29 +145,37 @@ trait Duplex: Read + Write {}
 impl<T: Read + Write> Duplex for T {}
 
 #[cfg(feature = "tls")]
-fn wrap_tls(sock: TcpStream, t: &Target) -> Result<Box<dyn Duplex>, String> {
+fn wrap_tls(sock: Box<dyn Duplex>, host: &str) -> Result<Box<dyn Duplex>, String> {
     use std::sync::{Arc, OnceLock};
-    static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    static CFG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
     let cfg = CFG.get_or_init(|| {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // CA tambahan (proxy kantor yang membuka TLS, server internal): LLMY_CA_CERT / SSL_CERT_FILE.
+        crate::proxy::extra_roots(&mut roots)?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let c = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("versi TLS bawaan")
             .with_root_certificates(roots)
             .with_no_client_auth();
-        Arc::new(c)
+        Ok(Arc::new(c))
     });
-    let name = t.addr.rsplit_once(':').map_or(t.addr.as_str(), |x| x.0).to_string();
+    let cfg = cfg.as_ref().map_err(Clone::clone)?;
+    let name = host.trim_start_matches('[').trim_end_matches(']').to_string();
     let name = rustls::pki_types::ServerName::try_from(name).map_err(|e| format!("nama host: {e}"))?;
     let conn = rustls::ClientConnection::new(cfg.clone(), name).map_err(|e| format!("TLS: {e}"))?;
     Ok(Box::new(rustls::StreamOwned::new(conn, sock)))
 }
 
 #[cfg(not(feature = "tls"))]
-fn wrap_tls(_: TcpStream, _: &Target) -> Result<Box<dyn Duplex>, String> {
+fn wrap_tls(_: Box<dyn Duplex>, _: &str) -> Result<Box<dyn Duplex>, String> {
     Err("dibangun tanpa TLS; https tidak tersedia".into())
+}
+
+/// Host tanpa port (IPv6 tetap berkurung).
+fn host_of(addr: &str) -> &str {
+    if addr.starts_with('[') { addr.split_once(']').map_or(addr, |x| &addr[..x.0.len() + 1]) } else { addr.rsplit_once(':').map_or(addr, |x| x.0) }
 }
 
 /// Pembaca body: chunked, content-length, atau sampai koneksi ditutup.
@@ -244,41 +252,89 @@ enum Sink<'a> {
 
 fn send(req: &Req, body: &[u8], cancel: &Cancel, sink: &mut Sink) -> Result<u64, Fail> {
     let t = parse_base(req.base)?;
-    let addrs = t.addr.to_socket_addrs().map_err(|e| format!("alamat {}: {e}", t.addr))?;
-    let mut last = format!("alamat {} tidak ditemukan", t.addr);
+    // Proxy (proxy.rs): tidak ada jalan pintas langsung bila proxy diatur tetapi gagal (anonimitas, aturan kantor).
+    let px = crate::proxy::for_target(host_of(&t.addr), t.tls)?;
+    let dial = px.as_ref().map_or_else(|| t.addr.clone(), |(p, _)| p.addr());
+    let addrs = dial.to_socket_addrs().map_err(|e| match &px {
+        Some((p, from)) => format!("alamat proxy {} ({from}): {e}", p.shown()),
+        None => format!("alamat {}: {e}", t.addr),
+    })?;
+    let mut last = format!("alamat {dial} tidak ditemukan");
     let mut sock = None;
     for a in addrs {
-        match TcpStream::connect_timeout(&a, Duration::from_secs(5)) {
+        match TcpStream::connect_timeout(&a, Duration::from_secs(if px.is_some() { 10 } else { 5 })) {
             Ok(s) => {
                 sock = Some(s);
                 break;
             }
-            Err(e) => last = format!("tidak bisa terhubung ke {}: {e}", req.base),
+            Err(e) => {
+                last = match &px {
+                    Some((p, from)) => format!("tidak bisa terhubung ke proxy {} ({from}): {e}", p.shown()),
+                    None => format!("tidak bisa terhubung ke {}: {e}", req.base),
+                }
+            }
         }
     }
     let sock = sock.ok_or(last)?;
     let _ = sock.set_nodelay(true);
     cancel.set_sock(sock.try_clone().ok());
-    let r = exchange(sock, &t, req, body, sink);
+    let r = exchange(sock, &t, px.as_ref().map(|(p, _)| p), req, body, sink);
     cancel.set_sock(None);
     if cancel.is_set() { Err("dibatalkan".to_string().into()) } else { r }
 }
 
-fn exchange(sock: TcpStream, t: &Target, req: &Req, body: &[u8], sink: &mut Sink) -> Result<u64, Fail> {
+fn exchange(sock: TcpStream, t: &Target, px: Option<&crate::proxy::Proxy>, req: &Req, body: &[u8], sink: &mut Sink) -> Result<u64, Fail> {
+    use crate::proxy::Kind;
     let io = |e: std::io::Error| Fail::from(format!("koneksi: {e}"));
+    let raw = sock.try_clone().ok();
     let mut ctl = None;
-    let mut s: Box<dyn Duplex> = if t.tls {
+    if t.tls {
         let _ = sock.set_read_timeout(Some(IDLE));
         let _ = sock.set_write_timeout(Some(IDLE));
         ctl = sock.try_clone().ok();
-        wrap_tls(sock, t)?
-    } else {
-        Box::new(sock)
+    } else if px.is_some() {
+        // Jabat tangan proxy tidak boleh menggantung tanpa batas; sesudahnya http biasa kembali tanpa batas.
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(30)));
+    }
+    let mut s: Box<dyn Duplex> = Box::new(sock);
+    let mut absolute = None;
+    if let Some(p) = px {
+        if p.kind == Kind::Https {
+            s = wrap_tls(s, &p.host)?;
+        }
+        match p.kind {
+            Kind::Socks5 { remote_dns } => {
+                let port = t.addr.rsplit_once(':').and_then(|x| x.1.parse::<u16>().ok()).unwrap_or(if t.tls { 443 } else { 80 });
+                crate::proxy::socks5(&mut *s, p, host_of(&t.addr), port, remote_dns)?
+            }
+            // 407/403: setelan atau aturan proxy, bukan gangguan sesaat: tidak diulang.
+            Kind::Http | Kind::Https if t.tls => crate::proxy::connect(&mut *s, p, &t.addr).map_err(|e| {
+                let no_retry = e.contains(" 407 ") || e.contains(" 403 ");
+                Fail { no_retry, ..Fail::from(e) }
+            })?,
+            // http lewat proxy HTTP: bentuk absolut, proxy yang menyambung.
+            Kind::Http | Kind::Https => absolute = Some(crate::proxy::auth_header(p)),
+        }
+        if !t.tls
+            && let Some(r) = &raw
+        {
+            let _ = r.set_read_timeout(None);
+        }
+    }
+    if t.tls {
+        s = wrap_tls(s, host_of(&t.addr))?;
+    }
+    let target = match &absolute {
+        Some(_) => format!("http://{}{}{}", t.host, t.prefix, req.path),
+        None => format!("{}{}", t.prefix, req.path),
     };
     let mut head = format!(
-        "{} {}{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: llmy\r\nContent-Length: {}\r\nConnection: close\r\n",
-        req.method, t.prefix, req.path, t.host, body.len()
+        "{} {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: llmy\r\nContent-Length: {}\r\nConnection: close\r\n",
+        req.method, t.host, body.len()
     );
+    if let Some(Some(a)) = &absolute {
+        head += &format!("Proxy-Authorization: {a}\r\n");
+    }
     if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
         head += "Content-Type: application/json\r\n";
     }

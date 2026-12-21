@@ -287,6 +287,8 @@ pub enum GateMode {
     Blind,
 }
 
+/// Jawaban akhir tanpa teks untuk pengguna (hanya reasoning): diminta sekali lagi.
+const EMPTY_NUDGE: &str = "[llmy: your last reply had no text for the user (only reasoning or nothing). Write your final answer to the user now, in the user's language.]";
 const NUDGE: &str = "[llmy: before you finish, re-check that your changes fully satisfy the request and that nothing is broken. If everything is correct, reply that you are done.]";
 const BLIND: &str = "[llmy ran the project's tests after your changes and they FAIL. Fix the code, not the tests (unless the user asked to change tests), then finish.]";
 
@@ -1486,6 +1488,7 @@ impl Agent {
         let loop_turn = !self.sub && text.contains(crate::pantau::MARK);
         let mut loop_left = 1;
         let mut stale_left = 1;
+        let mut empty_left = 1;
         let mut review_left = crate::review::max_rounds();
         if !self.sub {
             self.turn_dois.clear();
@@ -1596,6 +1599,14 @@ impl Agent {
                 self.send(Ev::Info(format!("  {}", t.replace('\n', "\n  "))));
             }
             if r.calls.is_empty() {
+                // Jawaban akhir kosong (model thinking lewat llama.cpp: semuanya di reasoning_content; uji GPU 2026-12-21, Qwen3.5 9B
+                // sesudah `read`): diminta sekali menulis jawaban, bukan langsung "Model tidak memberi jawaban".
+                if r.content.trim().is_empty() && empty_left > 0 && !self.cancel.is_set() {
+                    empty_left -= 1;
+                    self.send(Ev::Info("llmy: jawaban kosong, model diminta menulis jawaban akhir".into()));
+                    self.push(json!({"role":"user","content":EMPTY_NUDGE}));
+                    continue;
+                }
                 // Model menyatakan selesai: uji proyek dulu.
                 if !self.sub && !self.cancel.is_set() && self.gate_mode == GateMode::Nudge && gate_left == 2 && !self.turn_log.is_empty() {
                     // Plasebo: giliran tambahan tanpa informasi uji, sekali per giliran.
