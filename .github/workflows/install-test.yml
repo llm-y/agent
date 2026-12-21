@@ -36,7 +36,9 @@ jobs:
       # Versi yang dipasang pengguna harus bisa membaca PDF (2026-12-05).
       - run: |
           ~/.local/bin/llmy pdf install
-          ~/.local/bin/llmy pdf teks tests/fixtures/dua-kolom.pdf | grep -q "Qwen 0.5B 0.42 31.5"
+          # Ke berkas dulu: grep -q keluar lebih awal -> SIGPIPE (exit 141) dengan pipefail (rilis v0.65.0 macOS gagal sekali).
+          ~/.local/bin/llmy pdf teks tests/fixtures/dua-kolom.pdf > teks.txt
+          grep -q "Qwen 0.5B 0.42 31.5" teks.txt
 
   windows:
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'

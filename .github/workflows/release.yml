@@ -161,7 +161,9 @@ jobs:
             grep -q "binary musl statis" err.txt
           else
             "$b" pdf install
-            "$b" pdf teks tests/fixtures/dua-kolom.pdf | grep -q "Qwen 0.5B 0.42 31.5"
+            # Ke berkas dulu: grep -q keluar lebih awal -> SIGPIPE (exit 141) dengan pipefail (rilis v0.65.0 macOS gagal sekali).
+            "$b" pdf teks tests/fixtures/dua-kolom.pdf > teks.txt
+            grep -q "Qwen 0.5B 0.42 31.5" teks.txt
           fi
       - uses: actions/upload-artifact@v7
         with:
