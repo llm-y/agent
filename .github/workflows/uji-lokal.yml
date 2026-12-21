@@ -49,6 +49,7 @@ jobs:
           if curl -fsSL "${{ inputs.sh }}" | LLMY_LOKAL_TAG=b8000 LLMY_LOKAL_START=no sh > lama.txt 2>&1; then cat lama.txt; exit 1; fi
           cat lama.txt; grep -q "terlalu lama" lama.txt
       - name: Template chat yang ditinjau dipakai server (--chat-template-file)
+        timeout-minutes: 10
         run: |
           export PATH=$HOME/.local/bin:$PATH
           printf '%s' '{#- ditinjau-ci -#}{%- for m in messages %}<|im_start|>{{ m.role }}
@@ -103,14 +104,18 @@ jobs:
           if ($o -notmatch 'terlalu lama') { throw 'build lama tidak ditolak' }
       - name: Template chat yang ditinjau dipakai server (--chat-template-file, folder berspasi)
         shell: powershell
+        timeout-minutes: 10
         run: |
           $env:Path += ";$env:LOCALAPPDATA\Programs\llmy"
           $t = "{#- ditinjau-ci -#}{%- for m in messages %}<|im_start|>{{ m.role }}`n{{ m.content }}<|im_end|>`n{% endfor %}{%- if add_generation_prompt %}<|im_start|>assistant`n{% endif %}"
           Set-Content -Encoding ASCII ditinjau.jinja $t
           $env:LLMY_LOKAL_TEMPLATE = (Resolve-Path ditinjau.jinja).Path
+          # Pasang tanpa menyalakan server: server yang dinyalakan mewarisi handle pipa, Out-String lalu menunggu selamanya.
+          $env:LLMY_LOKAL_START = 'no'
           $o = Invoke-Expression (irm "${{ inputs.ps1 }}") 6>&1 | Out-String
           Write-Host $o
           if ($o -notmatch 'Template chat: dari') { throw 'template tidak dipasang' }
+          qwen-lokal start | Out-Host
           $p = Invoke-RestMethod http://127.0.0.1:18932/props
           if ($p.chat_template -notmatch 'ditinjau-ci') { throw 'server tidak memakai template yang ditinjau' }
           $b = @{ messages = @(@{ role = 'user'; content = 'halo' }); max_tokens = 16 } | ConvertTo-Json -Depth 4
