@@ -190,6 +190,8 @@ pub struct Agent {
     turn_snap: Option<String>,
     /// File yang sudah dilaporkan "isi lama tidak tersimpan" (sekali per sesi: generator yang dijalankan ulang tidak mengulang pesan).
     lost_told: std::collections::HashSet<PathBuf>,
+    /// Skill baru di `.claude/skills` yang sudah ditandai ⚠ (sekali per folder per proses).
+    skill_place_told: std::collections::HashSet<PathBuf>,
     undo: Vec<Undo>,
     /// Catatan untuk model, ikut pesan pengguna berikutnya (mis. setelah `/undo`).
     note: Option<String>,
@@ -393,7 +395,7 @@ impl Agent {
             used: 0, counted: 0, ratio: 3.0, session: None,
             checks: vec![], verify_ok: false, vmem: verify::Memory::default(),
             flow: Flow::Loop, planner: None, fallback: vec![], snap: None, sub: false,
-            subagent: None, worked: 0, reviewers: vec![], review_spec: String::new(), eyes: vec![], eyes_spec: String::new(), eyes_warned: false, eyes_ready: false, turn_log: BTreeMap::new(), turn_git: Default::default(), turn_snap: None, lost_told: Default::default(), undo: vec![], note: None, tree: None, gates: vec![], gate_ok: None,
+            subagent: None, worked: 0, reviewers: vec![], review_spec: String::new(), eyes: vec![], eyes_spec: String::new(), eyes_warned: false, eyes_ready: false, turn_log: BTreeMap::new(), turn_git: Default::default(), turn_snap: None, lost_told: Default::default(), skill_place_told: Default::default(), undo: vec![], note: None, tree: None, gates: vec![], gate_ok: None,
             touched: Default::default(), stat: Default::default(), readonly: false, gate_cmd: None, on_reject_continue: false, rejects: 0, switches: vec![], turn_model: String::new(),
             gate_mode: match crate::provider::env("LLMY_GATE").as_deref() {
                 Some("off") => GateMode::Off,
@@ -1484,6 +1486,7 @@ impl Agent {
         let mut ground_left = 1;
         let mut job_left = 1;
         let mut cite_left = 1;
+        let mut skill_left = 1;
         // Pemeriksaan `/loop`: jawaban "selesai" tanpa `wakeup stop` diingatkan sekali.
         let loop_turn = !self.sub && text.contains(crate::pantau::MARK);
         let mut loop_left = 1;
@@ -1650,6 +1653,13 @@ impl Agent {
                     && let Some(fb) = self.cite_gate(cite_left > 0)
                 {
                     cite_left -= 1;
+                    self.push(json!({"role":"user","content":fb}));
+                    continue;
+                }
+                if !self.sub && !self.cancel.is_set() && crate::skills::on()
+                    && let Some(fb) = self.skill_place_gate(skill_left > 0)
+                {
+                    skill_left -= 1;
                     self.push(json!({"role":"user","content":fb}));
                     continue;
                 }
@@ -2906,6 +2916,43 @@ impl Agent {
     /// Kunci `\\cite` di naskah .tex yang ditulis giliran ini harus ada di .bib-nya (E18: 44 kunci tanpa entri, kebanyakan nama
     /// lain untuk entri yang ada). Yang penulis pertama dan tahunnya cocok dengan tepat satu entri: kunci entri disamakan oleh
     /// llmy. Sisanya dikembalikan ke model sekali (`feedback`), lalu ditandai.
+    /// Skill baru yang ditulis giliran ini ke `.claude/skills` (pengguna 2026-12-22: konvensi llmy `.agents/skills`, jangan membuat
+    /// `.claude/skills`): model diminta memindahkannya sekali (hanya bila folder tujuan belum ada), lalu sisanya ⚠ ke pengguna.
+    /// Skill `.claude/skills` yang sudah ada sebelumnya tidak diusik.
+    fn skill_place_gate(&mut self, feedback: bool) -> Option<String> {
+        let written: Vec<PathBuf> = self.turn_log.iter().filter(|(p, b)| b.is_none() && p.is_file()).map(|(p, _)| p.clone()).collect();
+        let home = crate::sys::home();
+        let bad: Vec<(PathBuf, PathBuf)> = crate::skills::misplaced(&written, crate::rules::top(&self.cwd), home.as_deref())
+            .into_iter().filter(|(d, _)| !self.skill_place_told.contains(d)).collect();
+        if bad.is_empty() {
+            return None;
+        }
+        let show = |p: &std::path::Path| match (p.strip_prefix(&self.cwd), home.as_deref().and_then(|h| p.strip_prefix(h).ok())) {
+            (Ok(r), _) => r.display().to_string(),
+            (_, Some(r)) => format!("~/{}", r.display()),
+            _ => p.display().to_string(),
+        };
+        let (fix, warn): (Vec<_>, Vec<_>) = bad.into_iter().partition(|(_, t)| feedback && !t.exists());
+        if !fix.is_empty() {
+            let pairs: Vec<String> = fix.iter().map(|(d, t)| format!("{} -> {}", show(d), show(t))).collect();
+            self.send(Ev::Info(format!("llmy: skill baru ditulis ke .claude/skills; model diminta memindahkannya ke .agents/skills ({})", pairs.join(", "))));
+            let cmds: Vec<String> = fix.iter().map(|(d, t)| {
+                let parent = t.parent().map(&show).unwrap_or_default();
+                format!("mkdir -p {parent} && mv {} {}", show(d), show(t))
+            }).collect();
+            return Some(format!(
+                "[llmy: you created a new skill under .claude/skills. llmy's convention for new skills is .agents/skills/<name>/ (this project) or \
+                 ~/.agents/skills/<name>/ (all projects); .claude/skills is only read for Claude Code compatibility. Move it now:\n{}\n\
+                 Then remove the .claude/skills folder if it is left empty. Do not create .claude/skills for new skills.]", cmds.join("\n")));
+        }
+        let names: Vec<String> = warn.iter().map(|(d, t)| format!("{} (sebaiknya {})", show(d), show(t))).collect();
+        for (d, _) in warn {
+            self.skill_place_told.insert(d);
+        }
+        self.send(Ev::Info(format!("⚠ Skill baru di .claude/skills, bukan .agents/skills (konvensi llmy): {}", names.join(", "))));
+        None
+    }
+
     fn cite_gate(&mut self, feedback: bool) -> Option<String> {
         let texs: Vec<PathBuf> = self.turn_log.keys()
             .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")) && p.is_file()).cloned().collect();

@@ -56,6 +56,31 @@ fn roots(cwd: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// Skill baru yang ditulis ke `.claude/skills/<nama>/SKILL.md` (pengguna 2026-12-22: konvensi llmy `.agents/skills`; `.claude/skills`
+/// hanya dibaca demi Claude Code): `(folder skill, folder tujuan di .agents/skills)`. `written`: file baru giliran ini. Tujuan di home
+/// bila skill ditulis di `~/.claude/skills`, selain itu di akar proyek `top`.
+pub fn misplaced(written: &[PathBuf], top: &Path, home: Option<&Path>) -> Vec<(PathBuf, PathBuf)> {
+    let mut out: Vec<(PathBuf, PathBuf)> = vec![];
+    for p in written {
+        if p.file_name().is_none_or(|f| f != "SKILL.md") {
+            continue;
+        }
+        let Some(dir) = p.parent() else { continue };
+        let Some(root) = dir.parent() else { continue };
+        let Some(base) = root.parent() else { continue };
+        if root.file_name().is_none_or(|f| f != "skills") || base.file_name().is_none_or(|f| f != ".claude") {
+            continue;
+        }
+        let Some(name) = dir.file_name() else { continue };
+        let owner = base.parent().filter(|b| home == Some(*b)).unwrap_or(top);
+        let item = (dir.to_path_buf(), owner.join(".agents/skills").join(name));
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
 /// `top`: akar proyek. Skill proyek yang berupa symlink ke luar proyek diabaikan (isinya dibaca tanpa izin), seperti AGENTS.md.
 fn scan(roots: &[PathBuf], top: &Path) -> Vec<Skill> {
     let mut out: Vec<Skill> = vec![];
@@ -292,5 +317,27 @@ mod tests {
         assert_eq!(prompt_for(&[]), "");
         assert!(schema_for(&[]).is_none());
         let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn skill_baru_di_claude_skills_diarahkan_ke_agents() {
+        let (top, home) = (PathBuf::from("p"), PathBuf::from("h"));
+        let w = |s: &str| s.split('/').fold(PathBuf::new(), |a, x| a.join(x));
+        let written = [
+            w("p/.claude/skills/rilis/SKILL.md"),
+            w("p/.claude/skills/rilis/references/a.md"),
+            w("p/.agents/skills/rapi/SKILL.md"),
+            w("h/.claude/skills/global/SKILL.md"),
+            w("p/sub/.claude/skills/dalam/SKILL.md"),
+            w("p/.claude/skills/SKILL.md"),
+            w("p/skills/x/SKILL.md"),
+        ];
+        let m = misplaced(&written, &top, Some(&home));
+        assert_eq!(m, [
+            (w("p/.claude/skills/rilis"), w("p/.agents/skills/rilis")),
+            (w("h/.claude/skills/global"), w("h/.agents/skills/global")),
+            (w("p/sub/.claude/skills/dalam"), w("p/.agents/skills/dalam")),
+        ]);
+        assert!(misplaced(&[w("p/.agents/skills/rapi/SKILL.md")], &top, Some(&home)).is_empty());
     }
 }
