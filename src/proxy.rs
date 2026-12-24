@@ -2,7 +2,8 @@
 //! proxy lalu CONNECT), SOCKS5 (`socks5://` DNS di komputer ini, `socks5h://` DNS di proxy), login `user:pass@`.
 //! Sumber: `--proxy`/`LLMY_PROXY` (ditulis ke variabel standar sehingga curl/git/uv yang dijalankan llmy ikut), lalu `HTTPS_PROXY`,
 //! `HTTP_PROXY`, `ALL_PROXY` (huruf besar/kecil) dengan `NO_PROXY`, lalu (Windows) proxy sistem di registry. Alamat komputer ini
-//! (Ollama, llama.cpp lokal) tidak pernah lewat proxy.
+//! (Ollama, llama.cpp lokal) tidak pernah lewat proxy. `ur`/`ur:<negara>` = proxy URnetwork milik akun pengguna (`ur.rs`); `/proxy`
+//! mengganti proxy di tengah sesi (`set_live`), juga untuk `bash` (`child_env`).
 
 use std::io::{Read, Write};
 use std::sync::OnceLock;
@@ -29,7 +30,7 @@ impl Proxy {
         if self.host.contains(':') { format!("[{}]:{}", self.host, self.port) } else { format!("{}:{}", self.host, self.port) }
     }
 
-    /// Alamat untuk pesan dan layar: tanpa user/password.
+    /// Alamat untuk pesan dan layar: tanpa user/password, dan label host yang berupa kredensial disamarkan (`mask_host`).
     pub fn shown(&self) -> String {
         let s = match self.kind {
             Kind::Http => "http",
@@ -37,7 +38,8 @@ impl Proxy {
             Kind::Socks5 { remote_dns: false } => "socks5",
             Kind::Socks5 { remote_dns: true } => "socks5h",
         };
-        format!("{s}://{}", self.addr())
+        let p = Proxy { host: mask_host(&self.host), ..self.clone() };
+        format!("{s}://{}", p.addr())
     }
 
     fn basic(&self) -> Option<String> {
@@ -111,15 +113,32 @@ pub fn parse(url: &str) -> Result<Proxy, String> {
     Ok(Proxy { kind, host: host.to_ascii_lowercase(), port, auth })
 }
 
-/// Alamat proxy dengan password disamarkan, untuk pesan galat.
+/// Label host yang berupa kredensial: URnetwork menaruh token proxy HTTPS sebagai subdomain (58 huruf/angka acak di depan
+/// `by-<region>-...bringyour.com`). Label >= 24 karakter, hanya huruf/angka, berisi huruf dan angka; nama host biasa jarang begitu.
+fn secret_label(l: &str) -> bool {
+    l.len() >= 24 && l.bytes().all(|b| b.is_ascii_alphanumeric()) && l.bytes().any(|b| b.is_ascii_digit()) && l.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// Nama host (boleh dengan `:port`) dengan label kredensial diganti `***`.
+pub fn mask_host(h: &str) -> String {
+    h.split('.').map(|l| if secret_label(l.split(':').next().unwrap_or(l)) { "***" } else { l }).collect::<Vec<_>>().join(".")
+}
+
+/// Alamat proxy dengan password (dan label host kredensial) disamarkan, untuk pesan galat dan layar.
 pub fn redact(url: &str) -> String {
-    match (url.find("://"), url.rfind('@')) {
-        (Some(s), Some(a)) if a > s => {
-            let user = url[s + 3..a].split(':').next().unwrap_or("");
-            format!("{}{user}:***{}", &url[..s + 3], &url[a..])
+    let (scheme, rest) = match url.find("://") {
+        Some(s) => (&url[..s + 3], &url[s + 3..]),
+        None => ("", url),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (auth, tail) = rest.split_at(end);
+    match auth.rfind('@') {
+        Some(a) if !scheme.is_empty() => {
+            let user = auth[..a].split(':').next().unwrap_or("");
+            format!("{scheme}{user}:***@{}{tail}", mask_host(&auth[a + 1..]))
         }
-        (None, Some(a)) => format!("***{}", &url[a..]),
-        _ => url.to_string(),
+        Some(a) => format!("***@{}{tail}", mask_host(&auth[a + 1..])),
+        None => format!("{scheme}{}{tail}", mask_host(auth)),
     }
 }
 
@@ -128,14 +147,26 @@ fn env(names: &[&str]) -> Option<(String, String)> {
 }
 
 static OFF: OnceLock<bool> = OnceLock::new();
+/// Alamat dari `--proxy`/`LLMY_PROXY` dan asalnya untuk layar ("--proxy", "URnetwork Indonesia (LLMY_PROXY)"), bukan nama
+/// variabel standar tempat alamat itu ditulis.
+static ORIGIN: OnceLock<(String, String)> = OnceLock::new();
+/// `/proxy` di tengah sesi: None = belum diubah; Some(None) = tanpa proxy; Some(Some((alamat, asal))).
+type Live = Option<Option<(String, String)>>;
+static LIVE: std::sync::RwLock<Live> = std::sync::RwLock::new(None);
 
 const VARS: [&str; 6] = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
 
 /// `--proxy`/`LLMY_PROXY` saat mulai, sebelum thread lain ada: `off` membuang variabel proxy (juga dari proses anak) dan mengabaikan
-/// proxy sistem; alamat lain ditulis ke variabel standar sehingga curl, git, uv yang dijalankan llmy memakai proxy yang sama.
+/// proxy sistem; `ur`/`ur:<negara>` diambil dari akun URnetwork (`UR_API_KEY`); alamat lain ditulis ke variabel standar sehingga
+/// curl, git, uv yang dijalankan llmy memakai proxy yang sama. Gagal = llmy berhenti (tidak pernah diam-diam langsung).
 pub fn apply(cli: Option<&str>) -> Result<(), String> {
-    let v = cli.map(str::to_string).or_else(|| std::env::var("LLMY_PROXY").ok().filter(|v| !v.trim().is_empty()));
-    let Some(v) = v else { return Ok(()) };
+    let (v, from) = match cli {
+        Some(c) => (c.to_string(), "--proxy"),
+        None => match std::env::var("LLMY_PROXY").ok().filter(|v| !v.trim().is_empty()) {
+            Some(v) => (v, "LLMY_PROXY"),
+            None => return Ok(()),
+        },
+    };
     if matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "none" | "no") {
         let _ = OFF.set(true);
         for k in VARS {
@@ -144,12 +175,56 @@ pub fn apply(cli: Option<&str>) -> Result<(), String> {
         }
         return Ok(());
     }
-    parse(&v)?;
+    let (url, label) = match crate::ur::spec(&v) {
+        Some(country) => {
+            let c = crate::ur::connect(country.as_deref(), false, &crate::cancel::Cancel::default()).map_err(|e| format!("proxy {}: {e}", v.trim()))?;
+            // Proses llmy anak (di bash) memakai alamat yang sama tanpa bertanya ke URnetwork lagi.
+            // SAFETY: dipanggil di awal main, sebelum thread lain dibuat.
+            unsafe { std::env::set_var("LLMY_PROXY", &c.url) };
+            (c.url, format!("URnetwork {}, {from}", c.place))
+        }
+        None => (v.trim().to_string(), from.to_string()),
+    };
+    parse(&url)?;
     for k in VARS {
         // SAFETY: dipanggil di awal main, sebelum thread lain dibuat.
-        unsafe { std::env::set_var(k, v.trim()) };
+        unsafe { std::env::set_var(k, &url) };
     }
+    let _ = ORIGIN.set((url, label));
     Ok(())
+}
+
+/// Ganti proxy di tengah sesi (`/proxy`): None = tanpa proxy; Some((alamat, asal untuk layar)). Berlaku untuk koneksi berikutnya
+/// (`http.rs` tidak menyimpan koneksi) dan perintah `bash` berikutnya (`child_env`).
+pub fn set_live(v: Option<(String, String)>) -> Result<(), String> {
+    if let Some((u, _)) = &v {
+        parse(u)?;
+    }
+    *LIVE.write().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    Ok(())
+}
+
+fn live() -> Live {
+    LIVE.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Proxy pilihan `/proxy` untuk proses anak: variabel standar diganti atau dibuang. Tanpa `/proxy`: env proses ini apa adanya.
+pub fn child_env(c: &mut std::process::Command) {
+    match live() {
+        Some(Some((u, _))) => {
+            for k in VARS {
+                c.env(k, &u);
+            }
+            c.env("LLMY_PROXY", &u);
+        }
+        Some(None) => {
+            for k in VARS {
+                c.env_remove(k);
+            }
+            c.env("LLMY_PROXY", "off");
+        }
+        None => {}
+    }
 }
 
 fn is_loopback(host: &str) -> bool {
@@ -184,15 +259,29 @@ fn no_proxy(host: &str, list: &str) -> bool {
 
 /// Proxy untuk satu tujuan. Err bila alamat proxy di variabel tidak valid (lebih baik gagal jelas daripada diam-diam langsung).
 pub fn for_target(host: &str, tls: bool) -> Result<Option<(Proxy, String)>, String> {
-    if is_loopback(host) || OFF.get().copied().unwrap_or(false) {
+    if is_loopback(host) {
+        return Ok(None);
+    }
+    let no_env = || env(&["NO_PROXY", "no_proxy"]).is_some_and(|(_, l)| no_proxy(host, &l));
+    match live() {
+        Some(None) => return Ok(None),
+        Some(Some((url, from))) => {
+            return if no_env() { Ok(None) } else { parse(&url).map(|p| Some((p, from.clone()))).map_err(|e| format!("{e} (dari {from})")) };
+        }
+        None => {}
+    }
+    if OFF.get().copied().unwrap_or(false) {
         return Ok(None);
     }
     let (from, url) = match env(if tls { &["HTTPS_PROXY", "https_proxy"] } else { &["HTTP_PROXY", "http_proxy"] }).or_else(|| env(&["ALL_PROXY", "all_proxy"])) {
-        Some(x) => {
-            if env(&["NO_PROXY", "no_proxy"]).is_some_and(|(_, l)| no_proxy(host, &l)) {
+        Some((name, url)) => {
+            if no_env() {
                 return Ok(None);
             }
-            x
+            match ORIGIN.get() {
+                Some((u, label)) if *u == url.trim() => (label.clone(), url),
+                _ => (name, url),
+            }
         }
         None => match system(tls) {
             Some((url, bypass)) => {
@@ -450,6 +539,23 @@ mod tests {
         assert_eq!(redact("http://budi:rahasia@p:8080"), "http://budi:***@p:8080");
         assert!(!format!("{:?}", parse("http://budi:rahasia@p:x").unwrap_err()).contains("rahasia"));
         assert_eq!(parse("http://budi:rahasia@p:8080").unwrap().basic().unwrap(), "Basic YnVkaTpyYWhhc2lh");
+    }
+
+    #[test]
+    fn host_kredensial_disamarkan() {
+        // Bentuk alamat proxy HTTPS URnetwork: token 58 huruf/angka sebagai subdomain (contoh buatan, bukan token asli).
+        let tok = "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e";
+        let url = format!("https://{tok}.by-us-fmt-5-edge-0.bringyour.com:7143");
+        let p = parse(&url).unwrap();
+        assert_eq!(p.host, format!("{tok}.by-us-fmt-5-edge-0.bringyour.com"));
+        assert_eq!(p.shown(), "https://***.by-us-fmt-5-edge-0.bringyour.com:7143");
+        assert_eq!(redact(&url), "https://***.by-us-fmt-5-edge-0.bringyour.com:7143");
+        assert!(!parse(&format!("{url}:x")).unwrap_err().contains(tok));
+        assert_eq!(redact(&format!("http://u:p@{tok}.x.com/a")), "http://u:***@***.x.com/a");
+        // Nama host biasa tidak diubah.
+        for h in ["proxy.kantor.example.co.id", "by-us-fmt-5-edge-0.bringyour.com", "verylongbutonlylettershostname.example", "10.0.0.1"] {
+            assert_eq!(mask_host(h), h);
+        }
     }
 
     #[test]

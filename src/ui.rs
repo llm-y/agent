@@ -28,7 +28,7 @@ const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'
 /// berjalan tidak ikut menyetujui.
 const ASK_GUARD: Duration = Duration::from_millis(500);
 
-const COMMANDS: [(&str, &str); 25] = [
+const COMMANDS: [(&str, &str); 26] = [
     ("/help", "bantuan"),
     ("/model", "pilih model dari menu, atau /model <nama>"),
     ("/api", "pilih, jadikan bawaan, atau hapus profil API provider"),
@@ -44,6 +44,7 @@ const COMMANDS: [(&str, &str); 25] = [
     ("/mode", "alur kerja: loop (satu model) atau bdi (perencana + pekerja)"),
     ("/review", "peninjau: model lain memeriksa jawaban akhir"),
     ("/vision", "model vision pembantu untuk model teks"),
+    ("/proxy", "proxy koneksi llmy: URnetwork per negara, alamat sendiri, off"),
     ("/loop", "periksa berkala: /loop [30m] <permintaan>; tanpa interval model memilih jedanya; /loop stop"),
     ("/undo", "kembalikan file yang diubah giliran terakhir"),
     ("/compact", "ringkas percakapan untuk menghemat context"),
@@ -1502,6 +1503,7 @@ impl Ui {
                 let a = arg.trim();
                 self.start(Cmd::Review((!a.is_empty()).then(|| a.to_string())));
             }
+            "/proxy" => self.start(Cmd::Proxy(arg.trim().into())),
             "/vision" => {
                 let a = arg.trim();
                 self.start(Cmd::Vision((!a.is_empty()).then(|| a.to_string())));

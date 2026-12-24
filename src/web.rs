@@ -648,7 +648,7 @@ fn image_url(url: &str) -> bool {
 
 /// Pengalihan diikuti (repo GitHub yang berganti nama dialihkan 301 ke `/repositories/<id>`; W02: 8 kali gagal
 /// berturut-turut lalu berhenti). `fetch` tidak membawa header ke host lain atau turun ke http.
-fn get_json(url: &str, headers: &[(&str, String)], cancel: &Cancel) -> Result<Value, String> {
+pub(crate) fn get_json(url: &str, headers: &[(&str, String)], cancel: &Cancel) -> Result<Value, String> {
     let r = fetch("GET", url, headers, "", true, cancel)?;
     serde_json::from_str(&r.body).map_err(|e| format!("balasan bukan JSON: {e}"))
 }
@@ -657,7 +657,7 @@ fn get_text(url: &str, headers: &[(&str, String)], cancel: &Cancel) -> Result<St
     fetch("GET", url, headers, "", true, cancel).map(|r| r.body)
 }
 
-fn post_json(url: &str, headers: &[(&str, String)], body: &Value, cancel: &Cancel) -> Result<Value, String> {
+pub(crate) fn post_json(url: &str, headers: &[(&str, String)], body: &Value, cancel: &Cancel) -> Result<Value, String> {
     let r = fetch("POST", url, headers, &body.to_string(), false, cancel)?;
     serde_json::from_str(&r.body).map_err(|e| format!("balasan bukan JSON: {e}"))
 }

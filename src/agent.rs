@@ -114,6 +114,8 @@ pub enum Cmd {
     M0x,
     /// `/skill [nama...|hapus nama]`: kosong = menu katalog.
     Skill(String),
+    /// `/proxy [off|ur [negara]|<alamat>]`: kosong = menu.
+    Proxy(String),
 }
 
 /// Hasil menu pilihan.
@@ -606,6 +608,7 @@ impl Agent {
                 Cmd::Searxng => self.install_searxng(),
                 Cmd::Review(r) => self.set_review(r),
                 Cmd::Vision(r) => self.set_vision(r),
+                Cmd::Proxy(a) => self.set_proxy(&a),
                 Cmd::Effort(r) => self.set_effort(r),
                 Cmd::Update(t) => self.update(t),
                 Cmd::Exit => self.exit_memory(),
@@ -963,6 +966,124 @@ impl Agent {
                 }
             }
             p => p,
+        }
+    }
+
+    /// `/proxy` tanpa argumen: tanpa proxy, URnetwork (yang ada/terbaik, Indonesia dan negara dengan penyedia terbanyak, negara lain).
+    fn proxy_menu(&mut self) -> Pick<String> {
+        let now = match crate::proxy::for_target("example.com", true) {
+            Ok(Some((_, from))) => from,
+            Ok(None) => "tanpa proxy".into(),
+            Err(_) => "galat".into(),
+        };
+        let title: String = format!("Proxy koneksi llmy (sekarang: {now}) · alamat sendiri: /proxy <url>").chars().take(78).collect();
+        let mut ops: Vec<(String, String, String)> = vec![("off".into(), "Tanpa proxy".into(), "koneksi langsung dari komputer ini".into())];
+        let mut all = vec![];
+        if !crate::ur::has_key() {
+            ops.push(("key".into(), "URnetwork (ur.io)".into(), "isi kunci UR_API_KEY dulu · ±100 negara, gratis 30 GiB/hari".into()));
+        } else {
+            match crate::ur::countries(&self.cancel) {
+                Ok(c) => all = c,
+                Err(e) => self.send(Ev::Info(format!("Daftar negara URnetwork tidak terbaca: {e}"))),
+            }
+            ops.push(("ur".into(), "URnetwork: proxy yang ada / terbaik".into(), "tanpa memilih negara".into()));
+            let mut top: Vec<&crate::ur::Country> = all.iter().filter(|c| c.cc == "id").collect();
+            top.extend(all.iter().filter(|c| c.cc != "id").take(7));
+            for c in top {
+                ops.push((format!("ur {}", c.cc), format!("URnetwork: {}", c.name), format!("{} penyedia", c.providers)));
+            }
+            if all.len() > 8 {
+                ops.push(("more".into(), "URnetwork: negara lain…".into(), format!("{} negara", all.len())));
+            }
+        }
+        let items = ops.iter().map(|(_, l, n)| (l.clone(), n.clone())).collect();
+        match self.choose(&title, items, 0) {
+            Pick::Item(i) => match ops[i].0.as_str() {
+                "key" => {
+                    self.offer(crate::setup::Need::Key(crate::ur::KEY), "URnetwork butuh kunci API");
+                    if crate::ur::has_key() { self.proxy_menu() } else { Pick::Cancel }
+                }
+                "more" => {
+                    let items = all.iter().map(|c| (c.name.clone(), format!("{} · {} penyedia", c.cc, c.providers))).collect();
+                    match self.choose("Negara keluar URnetwork", items, 0) {
+                        Pick::Item(j) => Pick::Item(format!("ur {}", all[j].cc)),
+                        _ => Pick::Cancel,
+                    }
+                }
+                k => Pick::Item(k.to_string()),
+            },
+            Pick::Cancel => Pick::Cancel,
+            Pick::NoMenu => Pick::NoMenu,
+        }
+    }
+
+    /// `/proxy`: menu, `off`, `ur [negara] [ganti]`, atau alamat proxy. Berlaku mulai koneksi berikutnya (model, tool internet, bash).
+    fn set_proxy(&mut self, arg: &str) {
+        let now = || match crate::proxy::summary() {
+            Some(Ok(s)) => s,
+            Some(Err(e)) => format!("Proxy bermasalah: {e}"),
+            None => "Tanpa proxy: koneksi langsung dari komputer ini. /proxy ur <negara> = URnetwork, /proxy <alamat> = proxy sendiri.".into(),
+        };
+        let pick = match arg.trim() {
+            "" => match self.proxy_menu() {
+                Pick::Item(s) => s,
+                Pick::Cancel => return,
+                Pick::NoMenu => return self.send(Ev::Info(now())),
+            },
+            a => a.to_string(),
+        };
+        let words: Vec<&str> = pick.split_whitespace().collect();
+        let low = pick.trim().to_ascii_lowercase();
+        if low == "status" {
+            return self.send(Ev::Info(now()));
+        }
+        if matches!(low.as_str(), "off" | "none" | "no" | "langsung") {
+            let _ = crate::proxy::set_live(None);
+            return self.send(Ev::Info("Tanpa proxy: koneksi berikutnya langsung dari komputer ini (model, tool internet, bash).".into()));
+        }
+        let ur = words.first().and_then(|w| crate::ur::spec(w));
+        let Some(first) = ur else {
+            return match crate::proxy::set_live(Some((pick.trim().to_string(), "/proxy".into()))) {
+                Ok(()) => self.send(Ev::Info(format!("Proxy: {}. Berlaku mulai koneksi berikutnya: model, tool internet, bash; alamat lokal tetap langsung.", crate::proxy::redact(pick.trim())))),
+                Err(e) => self.send(Ev::Error(format!("Proxy tidak diubah: {e}"))),
+            };
+        };
+        let replace = words.iter().any(|w| matches!(*w, "ganti" | "--ganti"));
+        let rest: Vec<&str> = words[1..].iter().copied().filter(|w| !matches!(*w, "ganti" | "--ganti")).collect();
+        let country = first.or_else(|| (!rest.is_empty()).then(|| rest.join(" ")));
+        if !crate::ur::has_key() {
+            self.offer(crate::setup::Need::Key(crate::ur::KEY), "URnetwork butuh kunci API");
+            if !crate::ur::has_key() {
+                return self.send(Ev::Error(format!("URnetwork butuh {}: buat kunci di https://ur.io/app/account/settings, lalu /setup -> Kunci tool internet -> URnetwork.", crate::ur::KEY)));
+            }
+        }
+        self.send(Ev::Info("Menghubungi URnetwork…".into()));
+        let mut r = crate::ur::connect(country.as_deref(), replace, &self.cancel);
+        if let Err(e) = &r
+            && e.starts_with(crate::ur::FULL)
+        {
+            let place = country.as_deref().unwrap_or("baru");
+            let items = vec![
+                ("Ganti".to_string(), format!("hapus proxy lama di akun URnetwork, buat proxy {place}")),
+                ("Pakai proxy yang ada".to_string(), "negara keluar menurut proxy itu".to_string()),
+                ("Batal".to_string(), "proxy tidak diubah".to_string()),
+            ];
+            r = match self.choose("Paket URnetwork penuh (gratis: 1 proxy aktif)", items, 1) {
+                Pick::Item(0) => crate::ur::connect(country.as_deref(), true, &self.cancel),
+                Pick::Item(1) => crate::ur::connect(None, false, &self.cancel),
+                Pick::NoMenu => r,
+                _ => return self.send(Ev::Info("Proxy tidak diubah.".into())),
+            };
+        }
+        match r {
+            Ok(c) => match crate::proxy::set_live(Some((c.url.clone(), format!("URnetwork {}, /proxy", c.place)))) {
+                Ok(()) => self.send(Ev::Info(format!(
+                    "{}. Berlaku mulai koneksi berikutnya: model, tool internet, bash; alamat lokal tetap langsung. Server URnetwork melihat tujuan koneksi.",
+                    crate::ur::describe(&c)
+                ))),
+                Err(e) => self.send(Ev::Error(format!("Proxy tidak diubah: {e}"))),
+            },
+            Err(e) => self.send(Ev::Error(format!("URnetwork: {e}"))),
         }
     }
 
@@ -2835,6 +2956,10 @@ impl Agent {
         }
         if crate::web::search_tool().is_none() && (web.is_match(user) || crate::dasar::current(user)) {
             self.offer(Need::Searxng, "permintaan butuh pencarian web");
+        }
+        // URnetwork disebut: menu /proxy sekali per proses (proxy diatur kode, bukan model).
+        if crate::ur::wanted(user) && !crate::ur::OFFERED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            self.set_proxy("");
         }
         if crate::desktop::supported() && !crate::desktop::installed() && crate::desktop::wanted(user) {
             self.offer(Need::M0x, "mouse/keyboard/layar, m0x belum dipasang");
