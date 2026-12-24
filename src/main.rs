@@ -48,6 +48,7 @@ mod text;
 mod tools;
 mod track;
 mod ui;
+mod tor;
 mod update;
 mod ur;
 mod verify;
@@ -84,6 +85,7 @@ Pakai:
                            Tectonic; LLMY_LATEX=pdflatex memakai TeX sistem. Di dalam llmy: /tectonic
   llmy proxy [ur [negara]|ur daftar|ur hapus]  proxy yang dipakai; proxy HTTPS URnetwork (https://ur.io) dari akun Anda
                            (UR_API_KEY): exit di ±100 negara, paket gratis 30 GiB/hari. Di dalam llmy: /proxy
+  llmy tor [install|start|stop|status|remove]  Tor tanpa admin (Tor Expert Bundle resmi, ±35 MB): --proxy tor, /proxy tor
   llmy m0x [install|status|remove]     m0x terbaru (https://github.com/n0z0/m0x): tool desktop untuk mouse, keyboard, layar, jiggle;
                                        izin sendiri --allow desktop (tidak ikut --auto)
   llmy chrome [install|status|remove]  ekstensi Chrome llmy (https://github.com/llm-y/extensions): tool browser untuk
@@ -121,7 +123,8 @@ Opsi:
       --proxy <url>    proxy untuk semua koneksi llmy dan perintah yang dijalankannya:
                        http://, https://, socks5://, socks5h:// (DNS lewat proxy), boleh
                        user:pass@; ur atau ur:<negara> = proxy URnetwork akun Anda (UR_API_KEY,
-                       llmy proxy ur); off = tanpa proxy (env LLMY_PROXY; bila tidak diisi:
+                       llmy proxy ur); tor = Tor milik llmy (llmy tor install); warp[:port] =
+                       klien Cloudflare WARP resmi dalam mode proxy; off = tanpa proxy (env LLMY_PROXY; bila tidak diisi:
                        HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, NO_PROXY, proxy sistem Windows).
                        CA tambahan: LLMY_CA_CERT atau SSL_CERT_FILE (PEM)
       --tools <cara>   auto (bawaan), native, atau text: tool lewat teks, untuk server
@@ -389,7 +392,7 @@ fn main() {
         std::process::exit(2);
     }
     let sub = |i: usize| raw_args.get(i).map(String::as_str);
-    if matches!(sub(1), Some("pdf" | "lihat" | "bib" | "stats" | "proxy" | "lapor" | "tectonic" | "skill" | "--help" | "-h" | "--version" | "-V" | "--sessions")) {
+    if matches!(sub(1), Some("pdf" | "lihat" | "bib" | "stats" | "proxy" | "tor" | "lapor" | "tectonic" | "skill" | "--help" | "-h" | "--version" | "-V" | "--sessions")) {
         sys::quiet_sigpipe();
     }
     // Dipanggil sudo lewat SUDO_ASKPASS (askpass.rs): secepat mungkin, tanpa keluaran lain.
@@ -420,6 +423,9 @@ fn main() {
     }
     if sub(1) == Some("tectonic") {
         std::process::exit(tectonic::cli(&raw_args[2..]));
+    }
+    if sub(1) == Some("tor") {
+        std::process::exit(tor::cli(&raw_args[2..]));
     }
     if sub(1) == Some("proxy") {
         std::process::exit(ur::cli(&raw_args[2..]));

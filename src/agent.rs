@@ -977,7 +977,11 @@ impl Agent {
             Err(_) => "galat".into(),
         };
         let title: String = format!("Proxy koneksi llmy (sekarang: {now}) · alamat sendiri: /proxy <url>").chars().take(78).collect();
-        let mut ops: Vec<(String, String, String)> = vec![("off".into(), "Tanpa proxy".into(), "koneksi langsung dari komputer ini".into())];
+        let mut ops: Vec<(String, String, String)> = vec![
+            ("off".into(), "Tanpa proxy".into(), "koneksi langsung dari komputer ini".into()),
+            ("tor".into(), "Tor".into(), if crate::tor::installed() { "anonim, lebih lambat · terpasang".into() } else { "anonim, lebih lambat · dipasang llmy (±35 MB, tanpa admin)".into() }),
+            ("warp".into(), "Cloudflare WARP".into(), "klien WARP resmi dalam mode proxy (127.0.0.1:40000)".into()),
+        ];
         let mut all = vec![];
         if !crate::ur::has_key() {
             ops.push(("key".into(), "URnetwork (ur.io)".into(), "isi kunci UR_API_KEY dulu · ±100 negara, gratis 30 GiB/hari".into()));
@@ -1017,6 +1021,29 @@ impl Agent {
         }
     }
 
+    /// `/proxy tor`: pasang (ditanya dulu) dan nyalakan Tor milik llmy, lalu pakai sebagai proxy.
+    fn use_tor(&mut self) {
+        if !crate::tor::installed() {
+            let items = vec![
+                ("Pasang Tor".to_string(), "Tor Expert Bundle resmi ±35 MB dari dist.torproject.org, tanpa admin".to_string()),
+                ("Batal".to_string(), "proxy tidak diubah".to_string()),
+            ];
+            match self.choose("Tor belum terpasang", items, 0) {
+                Pick::Item(0) => {}
+                Pick::NoMenu => return self.send(Ev::Error("Tor belum terpasang: jalankan llmy tor install di terminal.".into())),
+                _ => return self.send(Ev::Info("Proxy tidak diubah.".into())),
+            }
+        }
+        let mut say = |m: &str| self.send(Ev::Info(m.to_string()));
+        let r = crate::tor::ensure(true, &mut say, &self.cancel);
+        match r.and_then(|u| crate::proxy::set_live(Some((u.clone(), "Tor, /proxy".into()))).map(|_| u)) {
+            Ok(u) => self.send(Ev::Info(format!(
+                "Proxy: Tor ({u}). Berlaku mulai koneksi berikutnya: model, tool internet, bash. Tor tetap menyala di latar untuk llmy berikutnya (llmy tor stop). Banyak situs memblokir alamat Tor; model cloud tetap menerima isi permintaan."
+            ))),
+            Err(e) => self.send(Ev::Error(format!("Tor: {e}"))),
+        }
+    }
+
     /// `/proxy`: menu, `off`, `ur [negara] [ganti]`, atau alamat proxy. Berlaku mulai koneksi berikutnya (model, tool internet, bash).
     fn set_proxy(&mut self, arg: &str) {
         let now = || match crate::proxy::summary() {
@@ -1040,6 +1067,15 @@ impl Agent {
         if matches!(low.as_str(), "off" | "none" | "no" | "langsung") {
             let _ = crate::proxy::set_live(None);
             return self.send(Ev::Info("Tanpa proxy: koneksi berikutnya langsung dari komputer ini (model, tool internet, bash).".into()));
+        }
+        if low == "tor" {
+            return self.use_tor();
+        }
+        if let Some(r) = crate::tor::warp(&low) {
+            return match r.and_then(|u| crate::proxy::set_live(Some((u.clone(), "Cloudflare WARP, /proxy".into()))).map(|_| u)) {
+                Ok(u) => self.send(Ev::Info(format!("Proxy: Cloudflare WARP ({u}). Berlaku mulai koneksi berikutnya: model, tool internet, bash. Cloudflare melihat alamat Anda dan tujuan koneksi."))),
+                Err(e) => self.send(Ev::Error(format!("Proxy tidak diubah: {e}"))),
+            };
         }
         let ur = words.first().and_then(|w| crate::ur::spec(w));
         let Some(first) = ur else {

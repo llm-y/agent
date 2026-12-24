@@ -175,7 +175,19 @@ pub fn apply(cli: Option<&str>) -> Result<(), String> {
         }
         return Ok(());
     }
+    let low = v.trim().to_ascii_lowercase();
     let (url, label) = match crate::ur::spec(&v) {
+        _ if low == "tor" => {
+            let mut say = |m: &str| eprintln!("llmy: {m}");
+            let u = crate::tor::start(&mut say, &crate::cancel::Cancel::default()).map_err(|e| format!("proxy tor: {e}"))?;
+            // SAFETY: dipanggil di awal main, sebelum thread lain dibuat.
+            unsafe { std::env::set_var("LLMY_PROXY", format!("socks5h://127.0.0.1:{u}")) };
+            (format!("socks5h://127.0.0.1:{u}"), format!("Tor, {from}"))
+        }
+        _ if crate::tor::warp(&v).is_some() => {
+            let u = crate::tor::warp(&v).unwrap_or_else(|| Err(String::new())).map_err(|e| format!("proxy {}: {e}", v.trim()))?;
+            (u, format!("Cloudflare WARP, {from}"))
+        }
         Some(country) => {
             let c = crate::ur::connect(country.as_deref(), false, &crate::cancel::Cancel::default()).map_err(|e| format!("proxy {}: {e}", v.trim()))?;
             // Proses llmy anak (di bash) memakai alamat yang sama tanpa bertanya ke URnetwork lagi.
