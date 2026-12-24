@@ -11,9 +11,6 @@ use serde_json::{Value, json};
 pub const KEY: &str = "UR_API_KEY";
 /// Awal pesan galat bila paket penuh oleh proxy yang bukan buatan llmy (UI menawarkan penggantian).
 pub const FULL: &str = "paket URnetwork penuh";
-/// Menu `/proxy` sudah ditawarkan karena permintaan menyebut URnetwork (sekali per proses).
-pub static OFFERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 fn base() -> String {
     std::env::var("LLMY_UR_URL").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "https://api.bringyour.com".into()).trim_end_matches('/').to_string()
 }
@@ -210,12 +207,6 @@ pub fn describe(c: &Conn) -> String {
     format!("URnetwork {}: proxy \"{}\" {how}{gone}, {}", c.place, c.name, crate::proxy::redact(&c.url))
 }
 
-/// Permintaan pengguna menyebut URnetwork (menu `/proxy` ditawarkan sekali per proses).
-pub fn wanted(text: &str) -> bool {
-    static RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex_lite::Regex::new(r"(?i)\bur\.io\b|\burnetwork\b|\bur network\b|\b(proxy|vpn)\s+ur\b").unwrap()).is_match(text)
-}
-
 const HELP: &str = "llmy proxy                     proxy yang dipakai sekarang
 llmy proxy ur [negara] [--ganti] [--url]
                                proxy HTTPS URnetwork (ur.io) dari akun Anda (UR_API_KEY): negara = kode dua huruf atau nama
@@ -325,6 +316,5 @@ mod tests {
         assert!(find("zz", &all).unwrap_err().contains("llmy proxy ur daftar"));
         assert!(is_cap("Your plan's limit is 1 active proxy. Remove a proxy at https://ur.io/app/proxies to create another"));
         assert!(!is_cap("Your plan allows 5 new proxies a minute. Try again in a minute"));
-        assert!(wanted("tolong konek ke URnetwork Indonesia") && wanted("pakai proxy ur dong") && !wanted("your turn"));
     }
 }

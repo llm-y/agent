@@ -970,7 +970,7 @@ impl Agent {
     }
 
     /// `/proxy` tanpa argumen: tanpa proxy, URnetwork (yang ada/terbaik, Indonesia dan negara dengan penyedia terbanyak, negara lain).
-    fn proxy_menu(&mut self) -> Pick<String> {
+    fn proxy_menu(&mut self, hint: &str) -> Pick<String> {
         let now = match crate::proxy::for_target("example.com", true) {
             Ok(Some((_, from))) => from,
             Ok(None) => "tanpa proxy".into(),
@@ -1001,11 +1001,13 @@ impl Agent {
             }
         }
         let items = ops.iter().map(|(_, l, n)| (l.clone(), n.clone())).collect();
-        match self.choose(&title, items, 0) {
+        let want = if hint == "ur" && !crate::ur::has_key() { "key" } else { hint };
+        let at = ops.iter().position(|(k, _, _)| !want.is_empty() && k == want).unwrap_or(0);
+        match self.choose(&title, items, at) {
             Pick::Item(i) => match ops[i].0.as_str() {
                 "key" => {
                     self.offer(crate::setup::Need::Key(crate::ur::KEY), "URnetwork butuh kunci API");
-                    if crate::ur::has_key() { self.proxy_menu() } else { Pick::Cancel }
+                    if crate::ur::has_key() { self.proxy_menu("ur") } else { Pick::Cancel }
                 }
                 "more" => {
                     let items = all.iter().map(|c| (c.name.clone(), format!("{} · {} penyedia", c.cc, c.providers))).collect();
@@ -1046,13 +1048,32 @@ impl Agent {
 
     /// `/proxy`: menu, `off`, `ur [negara] [ganti]`, atau alamat proxy. Berlaku mulai koneksi berikutnya (model, tool internet, bash).
     fn set_proxy(&mut self, arg: &str) {
+        self.proxy_cmd(arg, "")
+    }
+
+    /// Proxy diubah lewat tawaran di awal giliran: pesan pengguna yang belum terkirim diberi catatan agar model tidak mencoba
+    /// memasang Tor/VPN sendiri atau menyalakan `torsocks`.
+    fn proxy_note(&mut self) {
+        let now = match crate::proxy::for_target("example.com", true) {
+            Ok(Some((_, from))) => format!("now go through a proxy ({from})"),
+            _ => "now go directly, without a proxy".into(),
+        };
+        let note = format!("[llmy: on the user's request llmy changed its network proxy; your web tools, curl and bash commands {now}. Do not install or configure Tor, VPN or proxy software yourself.]");
+        let Some(last) = self.msgs.last_mut().filter(|m| m["role"] == "user") else { return };
+        let Some(t) = last["content"].as_str() else { return };
+        let t = if t.starts_with("[llmy") || t.starts_with("[Project map") { format!("{note}\n{t}") } else { format!("{note}{USER_MARK}{t}") };
+        last["content"] = json!(t);
+        self.save(|s, m| s.set(m));
+    }
+
+    fn proxy_cmd(&mut self, arg: &str, hint: &str) {
         let now = || match crate::proxy::summary() {
             Some(Ok(s)) => s,
             Some(Err(e)) => format!("Proxy bermasalah: {e}"),
             None => "Tanpa proxy: koneksi langsung dari komputer ini. /proxy ur <negara> = URnetwork, /proxy <alamat> = proxy sendiri.".into(),
         };
         let pick = match arg.trim() {
-            "" => match self.proxy_menu() {
+            "" => match self.proxy_menu(hint) {
                 Pick::Item(s) => s,
                 Pick::Cancel => return,
                 Pick::NoMenu => return self.send(Ev::Info(now())),
@@ -2993,9 +3014,17 @@ impl Agent {
         if crate::web::search_tool().is_none() && (web.is_match(user) || crate::dasar::current(user)) {
             self.offer(Need::Searxng, "permintaan butuh pencarian web");
         }
-        // URnetwork disebut: menu /proxy sekali per proses (proxy diatur kode, bukan model).
-        if crate::ur::wanted(user) && !crate::ur::OFFERED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            self.set_proxy("");
+        // Proxy/VPN diminta lewat kalimat ("lewat Tor", "pakai VPN gratis", URnetwork): menu /proxy dengan pilihan itu disorot,
+        // sekali per pilihan per proses. Proxy diatur kode, bukan model; model diberi tahu bila berubah.
+        if let Some(k) = crate::proxy::wanted(user)
+            && !crate::proxy::active(k)
+            && crate::proxy::offer_once(k)
+        {
+            let before = crate::proxy::live();
+            self.proxy_cmd("", k);
+            if crate::proxy::live() != before {
+                self.proxy_note();
+            }
         }
         if crate::desktop::supported() && !crate::desktop::installed() && crate::desktop::wanted(user) {
             self.offer(Need::M0x, "mouse/keyboard/layar, m0x belum dipasang");

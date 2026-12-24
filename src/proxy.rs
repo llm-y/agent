@@ -216,8 +216,46 @@ pub fn set_live(v: Option<(String, String)>) -> Result<(), String> {
     Ok(())
 }
 
-fn live() -> Live {
+pub(crate) fn live() -> Live {
     LIVE.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Permintaan pengguna meminta proxy/VPN lewat kalimat (menu `/proxy` ditawarkan kode, bukan model): pilihan yang disorot di menu,
+/// "tor", "warp", "ur", "off", atau "" (umum). Sengaja sempit: "pakai proxy nginx" atau "warp-level" bukan permintaan proxy llmy.
+pub fn wanted(text: &str) -> Option<&'static str> {
+    static RE: OnceLock<[(&str, regex_lite::Regex); 5]> = OnceLock::new();
+    const VERB: &str = r"lewat|pakai|via|gunakan|memakai|menggunakan|sambung(kan)?|tersambung|konek(kan)?|aktifkan|nyalakan|hidupkan|use|using|through|over|connect(ed)?|enable";
+    let re = RE.get_or_init(|| {
+        let r = |s: String| regex_lite::Regex::new(&format!("(?i){s}")).unwrap();
+        [
+            ("off", r(r"\b(matikan|nonaktifkan|lepas(kan)?|disable|turn\s+off|stop\s+using)\s+(dulu\s+|the\s+)?(proxy|vpn|tor|warp|urnetwork)\b".into())),
+            ("ur", r(r"\bur\.io\b|\burnetwork\b|\bur network\b|\b(proxy|vpn)\s+ur\b".into())),
+            ("tor", r(format!(r"\b({VERB})\s+(ke\s+|to\s+|the\s+)?(jaringan\s+)?tor\b|\b(proxy|jaringan)\s+tor\b|\btor\s+(proxy|network)\b"))),
+            ("warp", r(r"\bcloudflare\s+warp\b|\b(proxy|vpn)\s+warp\b|\bwarp\s+(proxy|vpn)\b".into())),
+            ("", r(format!(
+                r"\b({VERB})\s+(ke\s+|to\s+)?(sebuah\s+|a\s+)?vpn\b|\bvpn\s+gratis(an)?\b|\bfree\s+vpn\b|\b(ganti|ubah|atur|change)\s+(alamat\s+)?(proxy|vpn)\b|\b(sembunyikan|samarkan|hide|mask)\s+(alamat\s+)?ip\b|\bproxy\s+llmy\b|\bip\s+(luar\s+negeri|negara\s+lain)\b"
+            ))),
+        ]
+    });
+    re.iter().find(|(_, r)| r.is_match(text)).map(|(k, _)| *k)
+}
+
+/// Pilihan yang diminta sudah berlaku (tidak perlu ditawarkan lagi).
+pub fn active(kind: &str) -> bool {
+    match (kind, for_target("example.com", true)) {
+        ("off", Ok(None)) => true,
+        ("tor", Ok(Some((_, l)))) => l.starts_with("Tor"),
+        ("warp", Ok(Some((_, l)))) => l.starts_with("Cloudflare WARP"),
+        ("ur", Ok(Some((_, l)))) => l.starts_with("URnetwork"),
+        _ => false,
+    }
+}
+
+/// Sekali per proses untuk tiap pilihan.
+pub fn offer_once(kind: &str) -> bool {
+    static SEEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let bit = 1u8 << ["off", "ur", "tor", "warp", ""].iter().position(|k| *k == kind).unwrap_or(4);
+    SEEN.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0
 }
 
 /// Proxy pilihan `/proxy` untuk proses anak: variabel standar diganti atau dibuang. Tanpa `/proxy`: env proses ini apa adanya.
@@ -551,6 +589,32 @@ mod tests {
         assert_eq!(redact("http://budi:rahasia@p:8080"), "http://budi:***@p:8080");
         assert!(!format!("{:?}", parse("http://budi:rahasia@p:x").unwrap_err()).contains("rahasia"));
         assert_eq!(parse("http://budi:rahasia@p:8080").unwrap().basic().unwrap(), "Basic YnVkaTpyYWhhc2lh");
+    }
+
+    #[test]
+    fn permintaan_proxy_lewat_kalimat() {
+        for (t, k) in [
+            ("buka situs ini lewat Tor", Some("tor")),
+            ("tolong sambungkan ke jaringan tor dulu", Some("tor")),
+            ("fetch the page over Tor", Some("tor")),
+            ("pakai proxy tor", Some("tor")),
+            ("nyalakan Cloudflare WARP", Some("warp")),
+            ("tolong konek ke URnetwork Indonesia", Some("ur")),
+            ("pakai proxy ur dong", Some("ur")),
+            ("pakai vpn gratisan", Some("")),
+            ("sembunyikan IP saya", Some("")),
+            ("ganti proxy ke negara lain", Some("")),
+            ("matikan tor sekarang", Some("off")),
+            ("turn off the proxy", Some("off")),
+            ("your turn", None),
+            ("pakai proxy nginx di depan server", None),
+            ("use warp-level shuffle di kernel CUDA", None),
+            ("motor dan kantor tutorial", None),
+            ("makasih tor, threadnya bagus", None),
+        ] {
+            assert_eq!(wanted(t), k, "{t}");
+        }
+        assert!(offer_once("tor") && !offer_once("tor") && offer_once("warp"));
     }
 
     #[test]
