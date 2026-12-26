@@ -3430,7 +3430,7 @@ impl Agent {
             let pairs: Vec<String> = fix.iter().map(|(d, t)| format!("{} -> {}", show(d), show(t))).collect();
             self.send(Ev::Info(format!("llmy: skill baru ditulis ke .claude/skills; model diminta memindahkannya ke .agents/skills ({})", pairs.join(", "))));
             let cmds: Vec<String> = fix.iter().map(|(d, t)| {
-                let parent = t.parent().map(&show).unwrap_or_default();
+                let parent = t.parent().map(show).unwrap_or_default();
                 format!("mkdir -p {parent} && mv {} {}", show(d), show(t))
             }).collect();
             return Some(format!(

@@ -33,22 +33,6 @@ fn beyond_ceiling(cwd: &Path, workdir: &Path, ceilings: &[PathBuf]) -> bool {
     ceilings.iter().any(|d| cwd.starts_with(d) && cwd != d && d.starts_with(workdir))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn batas_seperti_git() {
-        let p = |s: &str| PathBuf::from(s);
-        let c = [p("/w")];
-        assert!(beyond_ceiling(&p("/w/rumah"), &p("/w"), &c), "repo di folder batas");
-        assert!(beyond_ceiling(&p("/w/rumah"), &p("/"), &c), "repo di atas folder batas");
-        assert!(!beyond_ceiling(&p("/w/rumah/x"), &p("/w/rumah"), &c), "repo di bawah folder batas");
-        assert!(!beyond_ceiling(&p("/w"), &p("/w"), &c), "cwd = folder batas");
-        assert!(!beyond_ceiling(&p("/lain/a"), &p("/lain"), &c), "batas tidak berlaku di luar");
-    }
-}
-
 /// `.git` milik `cwd` sendiri ada tetapi kosong/rusak: git naik ke repo induk.
 pub fn own_git_broken(cwd: &Path) -> bool {
     cwd.join(".git").is_dir() && gix::open(cwd).is_err()
@@ -427,4 +411,20 @@ pub fn session_refs(root: &Path) -> Vec<(String, u64)> {
 pub fn delete_ref(root: &Path, name: &str) -> R<()> {
     let repo = open(root)?;
     repo.find_reference(name).map_err(e)?.delete().map_err(e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batas_seperti_git() {
+        let p = |s: &str| PathBuf::from(s);
+        let c = [p("/w")];
+        assert!(beyond_ceiling(&p("/w/rumah"), &p("/w"), &c), "repo di folder batas");
+        assert!(beyond_ceiling(&p("/w/rumah"), &p("/"), &c), "repo di atas folder batas");
+        assert!(!beyond_ceiling(&p("/w/rumah/x"), &p("/w/rumah"), &c), "repo di bawah folder batas");
+        assert!(!beyond_ceiling(&p("/w"), &p("/w"), &c), "cwd = folder batas");
+        assert!(!beyond_ceiling(&p("/lain/a"), &p("/lain"), &c), "batas tidak berlaku di luar");
+    }
 }
