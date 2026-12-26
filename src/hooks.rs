@@ -210,7 +210,7 @@ impl Hooks {
 
     fn vars(&self) -> Vec<(String, String)> {
         let mut v = self.env.clone();
-        v.push(("CLAUDE_PROJECT_DIR".into(), self.root.to_string_lossy().to_string()));
+        v.push(("CLAUDE_PROJECT_DIR".into(), plain(&self.root)));
         v.push(("CLAUDE_CODE_SESSION_ID".into(), self.session.clone()));
         v.push(("CLAUDECODE".into(), "1".into()));
         v
@@ -230,7 +230,7 @@ impl Hooks {
         }
         payload["hook_event_name"] = json!(event);
         payload["session_id"] = json!(self.session);
-        payload["cwd"] = json!(self.root.to_string_lossy());
+        payload["cwd"] = json!(plain(&self.root));
         payload["permission_mode"] = json!("default");
         let (text, vars) = (payload.to_string(), self.vars());
         let res: Vec<(i32, String, String)> = std::thread::scope(|s| {
@@ -413,6 +413,16 @@ pub fn back(tool: &str, input: &Value, orig: &Value) -> Value {
     Value::Object(a)
 }
 
+/// Path seperti yang dikirim Claude Code: tanpa awalan `\\?\` hasil canonicalize di Windows (uji rilis v0.74.0: hook menerima
+/// `\\?\D:\...`, tidak cocok dengan path yang dihitungnya sendiri).
+fn plain(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\UNC\") {
+        Some(r) => format!(r"\\{r}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_string(),
+    }
+}
+
 /// Nama dan masukan tool ini seperti yang dilihat hook Claude Code.
 pub fn claude(tool: &str, args: &Value, cwd: &Path) -> (String, Value) {
     let name = match tool {
@@ -435,7 +445,7 @@ pub fn claude(tool: &str, args: &Value, cwd: &Path) -> (String, Value) {
     for (k, v) in args.as_object().into_iter().flatten() {
         let k2 = PAIRS.iter().find(|(t, l, _)| *t == tool && l == k).map_or(k.as_str(), |p| p.2);
         let abs = (k == "path").then(|| v.as_str().and_then(|p| crate::tools::resolve(cwd, p).ok())).flatten();
-        a.insert(k2.to_string(), abs.map_or_else(|| v.clone(), |p| json!(p.to_string_lossy())));
+        a.insert(k2.to_string(), abs.map_or_else(|| v.clone(), |p| json!(plain(&p))));
     }
     if tool == "edit" && let Some(e) = args["edits"].as_array() {
         let e: Vec<Value> = e.iter().map(|x| json!({"old_string": x["old"], "new_string": x["new"], "replace_all": x["replace_all"] == true})).collect();
@@ -564,6 +574,13 @@ mod tests {
         let t = Instant::now();
         assert!(h.fire("SessionEnd", "", json!({}), &c).notes[0].contains("melewati 1 dtk") && t.elapsed().as_secs() < 5);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn path_windows_tanpa_awalan() {
+        assert_eq!(plain(Path::new(r"\\?\D:\a\b.rs")), r"D:\a\b.rs");
+        assert_eq!(plain(Path::new(r"\\?\UNC\srv\x")), r"\\srv\x");
+        assert_eq!(plain(Path::new("/a/b")), "/a/b");
     }
 
     #[test]
