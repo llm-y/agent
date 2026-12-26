@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 pub(crate) const SEP: char = '│';
 const READ_MAX: usize = 16_000;
 const BASH_MAX: usize = 8_000;
+/// Dengan hook proyek aktif: satu directive mesin AI-DLC sampai 28 KiB JSON, terpotong di tengah = tidak terbaca (x3 di context besar).
+const ENGINE_MAX: usize = 12_000;
 const GREP_MAX: usize = 8_000;
 const WEB_MAX: usize = 12_000;
 
@@ -106,6 +108,11 @@ pub fn schema() -> Value {
           json!({"fact": s("One sentence"), "scope": {"type":"string","enum":["project","all"],"description":"project (default); all only if it holds for every project of this user"}, "replaces": s("Existing fact to replace")}), &["fact"]),
     ]);
     let a = v.as_array_mut().expect("array");
+    // Persona sub-agent proyek (`.claude/agents`), hanya bila ada.
+    let names = crate::hooks::agent_names();
+    if !names.is_empty() && let Some(t) = a.iter_mut().find(|t| t["function"]["name"] == "task") {
+        t["function"]["parameters"]["properties"]["agent"] = json!({"type":"string","enum":names,"description":"Run the sub-agent with this project role (.claude/agents)"});
+    }
     a.push(web::essence_schema());
     a.extend(web::schema());
     a.extend(crate::tele::tool_schema());
@@ -118,7 +125,7 @@ pub fn schema() -> Value {
 
 /// Pilihan tool `ask`, toleran terhadap bentuk dari model kecil: objek {label, description} (atau title/option, desc/detail),
 /// teks biasa, atau array yang dikirim sebagai string JSON. Paling banyak 6; label kosong dibuang.
-fn ask_options(v: &Value) -> Vec<(String, String)> {
+pub(crate) fn ask_options(v: &Value) -> Vec<(String, String)> {
     let parsed;
     let v = match v {
         Value::String(t) => match serde_json::from_str::<Value>(t) {
@@ -180,7 +187,7 @@ pub enum Action {
     Desktop { acts: Vec<crate::desktop::Act>, lines: Vec<String> },
     /// Sub-agent dengan context baru (dijalankan oleh `Agent`, bukan `run`). `readonly`: hanya
     /// tool baca; beberapa sekaligus dijalankan paralel.
-    Task { task: String, files: Vec<String>, readonly: bool },
+    Task { task: String, files: Vec<String>, readonly: bool, agent: Option<String> },
     /// Pertanyaan klarifikasi ke pengguna (tool `ask`): pertanyaan, pilihan (label, keterangan). Dijalankan oleh `Agent`.
     Ask { question: String, options: Vec<(String, String)> },
 }
@@ -347,6 +354,7 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
                     action: Action::Look { path, args: json!({"question": a["question"]}) },
                 });
             }
+            let default = if instructions(&path) { 2000 } else { 400 };
             Ok(Prepared {
                 title: format!("read {}", show(cwd, &path)),
                 guarded: is_secret_path(cwd, &path),
@@ -354,7 +362,7 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
                 action: Action::Read {
                     path,
                     offset: int_arg(a, "offset").unwrap_or(1).max(1) as usize,
-                    limit: int_arg(a, "limit").unwrap_or(400).clamp(1, 2000) as usize,
+                    limit: int_arg(a, "limit").unwrap_or(default).clamp(1, 2000) as usize,
                 },
             })
         }
@@ -560,7 +568,11 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
                 _ => vec![],
             };
             let readonly = a["readonly"].as_bool().unwrap_or(false) || a["readonly"] == "true";
-            Ok(Prepared { title: format!("task: {first}"), guarded: false, memory: false, action: Action::Task { task, files, readonly } })
+            let agent = a["agent"].as_str().map(str::trim).filter(|s| !s.is_empty() && *s != "general-purpose").map(str::to_string);
+            if let Some(n) = &agent && crate::hooks::agent(n).is_none() {
+                return Err(format!("agent '{n}' tidak ada; yang ada: {}", crate::hooks::agent_names().join(", ")));
+            }
+            Ok(Prepared { title: format!("task: {first}"), guarded: false, memory: false, action: Action::Task { task, files, readonly, agent } })
         }
         "ask" => {
             let question = str_arg(a, "question")?.trim().to_string();
@@ -568,7 +580,7 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
                 return Err("question kosong".into());
             }
             let options = ask_options(&a["options"]);
-            Ok(Prepared { title: "ask".into(), guarded: false, memory: false, action: Action::Ask { question: question.chars().take(600).collect(), options } })
+            Ok(Prepared { title: "ask".into(), guarded: false, memory: false, action: Action::Ask { question: question.chars().take(4000).collect(), options } })
         }
         "remember" => {
             let opt = |k: &str| if a[k].is_null() { Ok(String::new()) } else { str_arg(a, k) };
@@ -1053,7 +1065,7 @@ pub fn run(p: Prepared, cwd: &Path, ctx: u64, cancel: &Cancel) -> Output {
             if let Some((id, _)) = crate::job::running().into_iter().find(|(_, c)| *c == short) {
                 return Output::err(format!("this command is still running as job {id}; do not start it again. Use job with action wait (seconds 0 = until it finishes), tail, or stop"));
             }
-            let mut o = bash_jobs(&cmd, timeout, cwd, cap(BASH_MAX, ctx), cancel, crate::job::on()).unwrap_or_else(Output::err);
+            let mut o = bash_jobs(&cmd, timeout, cwd, cap(if crate::hooks::shell_env().is_empty() { BASH_MAX } else { ENGINE_MAX }, ctx), cancel, crate::job::on()).unwrap_or_else(Output::err);
             if cmd.starts_with("{ [ -d .venv ] ||") {
                 o.text = format!("{}\n[{}]", o.text, crate::pyenv::PIP_NOTE);
             }
@@ -1149,6 +1161,11 @@ fn list(path: &Path, depth: usize) -> Output {
     Output { text, summary: format!("{total} entri"), ok: true }
 }
 
+/// Berkas instruksi di `.claude/`/`.agents/`. Run AI-DLC 2026-12-26: model membaca 400 dari 1.166 baris stage-protocol.md lalu lanjut.
+fn instructions(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e == "md") && p.components().any(|c| matches!(c.as_os_str().to_str(), Some(".claude" | ".agents")))
+}
+
 fn read(path: &Path, offset: usize, limit: usize, max: usize) -> Result<Output, String> {
     if path.is_dir() {
         let mut v: Vec<String> = fs::read_dir(path).map_err(|e| e.to_string())?.flatten()
@@ -1185,6 +1202,9 @@ fn read(path: &Path, offset: usize, limit: usize, max: usize) -> Result<Output, 
     let end = offset - 1 + n;
     if end < total {
         text += &format!("... {} baris lagi; lanjut dengan offset={}\n", total - end, end + 1);
+        if instructions(path) {
+            text += "[llmy: these are instructions you must follow and this is only part of them; read the rest before you act on them]\n";
+        }
     }
     let summary = if n == total { format!("{n} baris") } else { format!("baris {offset}-{end} dari {total}") };
     Ok(Output { text, summary, ok: true })
@@ -1308,14 +1328,8 @@ fn bash(cmd: &str, timeout: u64, cwd: &Path, max: usize, cancel: &Cancel) -> Res
 }
 
 /// `timeout` 0 = tanpa batas. `jobs`: lewat batas -> dipindah ke latar (`job.rs`); tanpanya dibunuh (`LLMY_JOBS=off`).
-fn bash_jobs(cmd: &str, timeout: u64, cwd: &Path, max: usize, cancel: &Cancel, jobs: bool) -> Result<Output, String> {
-    let io = |e: std::io::Error| format!("bash: {e}");
-    let (mut rd, wr) = std::io::pipe().map_err(io)?;
-    let mut c = sys::shell();
-    c.arg("-c").arg(cmd).current_dir(cwd).stdin(Stdio::null())
-        .stdout(wr.try_clone().map_err(io)?).stderr(wr)
-        .env("PAGER", "cat").env("GIT_PAGER", "cat").env("GIT_TERMINAL_PROMPT", "0").env("TERM", "dumb");
-    // Kunci API milik llmy tidak perlu terlihat oleh perintah yang ditulis model.
+/// Kunci API milik llmy tidak perlu terlihat oleh perintah yang ditulis model atau hook proyek; proxy sesi ikut.
+pub(crate) fn clean_env(c: &mut std::process::Command) {
     for k in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OLLAMA_API_KEY", "OPENALEX_API_KEY", crate::ur::KEY] {
         c.env_remove(k);
     }
@@ -1323,8 +1337,19 @@ fn bash_jobs(cmd: &str, timeout: u64, cwd: &Path, max: usize, cancel: &Cancel, j
         c.env_remove(k);
     }
     c.env_remove(crate::tele::TOKEN);
-    // Proxy yang dipilih lewat /proxy di tengah sesi.
-    crate::proxy::child_env(&mut c);
+    crate::proxy::child_env(c);
+}
+
+fn bash_jobs(cmd: &str, timeout: u64, cwd: &Path, max: usize, cancel: &Cancel, jobs: bool) -> Result<Output, String> {
+    let io = |e: std::io::Error| format!("bash: {e}");
+    let (mut rd, wr) = std::io::pipe().map_err(io)?;
+    let mut c = sys::shell();
+    c.arg("-c").arg(cmd).current_dir(cwd).stdin(Stdio::null())
+        .stdout(wr.try_clone().map_err(io)?).stderr(wr)
+        .env("PAGER", "cat").env("GIT_PAGER", "cat").env("GIT_TERMINAL_PROMPT", "0").env("TERM", "dumb");
+    clean_env(&mut c);
+    // Hook proyek yang dipercaya: perintahnya harus mengenali sesi yang sama (`hooks.rs`).
+    c.envs(crate::hooks::shell_env());
     // Password sudo lewat llmy (askpass.rs): pembungkus sudo di PATH, SUDO_ASKPASS, socket.
     for (k, v) in crate::askpass::env() {
         c.env(k, v);
@@ -1555,6 +1580,18 @@ mod tests {
         assert!(prepare("ask", &json!({"question": " ", "options": ["a"]}), &d).is_err());
         // Tanpa pilihan: hanya jawaban ketikan.
         assert!(matches!(prepare("ask", &json!({"question": "Nama?"}), &d).unwrap().action, Action::Ask { options, .. } if options.is_empty()));
+    }
+
+    #[test]
+    fn berkas_instruksi_terbaca_utuh() {
+        let d = dir("instruksi");
+        fs::create_dir_all(d.join(".claude/p")).unwrap();
+        let t: String = (1..=900).map(|i| format!("baris {i}\n")).collect();
+        fs::write(d.join(".claude/p/a.md"), &t).unwrap();
+        fs::write(d.join("a.md"), &t).unwrap();
+        let go = |p: &str, a: u64| run(prepare("read", &json!({"path": p}), &d).unwrap(), &d, a, &Cancel::default()).text;
+        assert!(go(".claude/p/a.md", 128_000).contains("baris 900") && !go("a.md", 128_000).contains("baris 900"));
+        assert!(go(".claude/p/a.md", 6_000).contains("read the rest before you act"));
     }
 
     #[test]

@@ -23,6 +23,9 @@ pub struct Perm {
     bash_exact: HashSet<String>,
     /// `--allow-bash`: awalan perintah yang boleh tanpa tanya (laporan pengguna 2026-12-16, job cron: `--allow bash` terlalu luas).
     pub bash_allow: Vec<String>,
+    /// `permissions.allow` di `.claude/settings.json` yang dipercaya pengguna (`hooks.rs`): awalan, dan perintah persis.
+    pub hook_allow: Vec<String>,
+    pub hook_exact: Vec<String>,
     /// `--deny-bash`: awalan yang selalu ditolak, juga di mode auto dan `--allow bash`. Penjaga kesalahan model, bukan sandbox:
     /// `bash -c`, `eval`, skrip, atau alias bisa melewatinya.
     pub bash_deny: Vec<String>,
@@ -208,6 +211,15 @@ pub fn writes_file(seg: &str) -> bool {
 }
 
 /// `pola` cocok dengan perintah sederhana `seg` bila sama, atau `seg` diawali `pola` lalu spasi.
+fn listed(cmd: &str, allow: &[String], exact: &[String]) -> bool {
+    if allow.is_empty() && exact.is_empty() || cmd.contains("$(") || cmd.contains('`') || cmd.contains("<(") || cmd.contains(">(") {
+        return false;
+    }
+    let segs = split_cmd(cmd);
+    !segs.is_empty()
+        && segs.iter().all(|s| s.starts_with("for ") || (!writes_file(s) && (exact.contains(s) || allow.iter().any(|p| starts(s, p)))))
+}
+
 fn starts(seg: &str, pola: &str) -> bool {
     let pola = pola.split_whitespace().collect::<Vec<_>>().join(" ");
     !pola.is_empty() && (seg == pola || seg.starts_with(&format!("{pola} ")))
@@ -245,19 +257,14 @@ impl Perm {
             // Memori untuk semua proyek tidak ikut izin edit folder ini.
             Action::Write { .. } if p.memory && self.allow_memory => true,
             Action::Write { .. } => self.allow_edit && !p.guarded,
-            Action::Bash { cmd, .. } => self.allow_bash || self.bash_exact.contains(cmd) || self.bash_listed(cmd),
+            Action::Bash { cmd, .. } => self.allow_bash || self.bash_exact.contains(cmd) || self.bash_listed(cmd) || listed(cmd, &self.hook_allow, &self.hook_exact),
         }
     }
 
     /// Semua perintah sederhana diawali salah satu awalan `--allow-bash`. Header `for x in a b c` (tanpa substitusi) boleh: ia
     /// tidak menjalankan apa pun. Substitusi perintah (`$(`, backtick, `<(`) menolak, karena isinya tidak bisa dibaca dengan pasti.
     pub fn bash_listed(&self, cmd: &str) -> bool {
-        if self.bash_allow.is_empty() || cmd.contains("$(") || cmd.contains('`') || cmd.contains("<(") || cmd.contains(">(") {
-            return false;
-        }
-        let segs = split_cmd(cmd);
-        !segs.is_empty()
-            && segs.iter().all(|s| s.starts_with("for ") || (!writes_file(s) && self.bash_allow.iter().any(|p| starts(s, p))))
+        listed(cmd, &self.bash_allow, &[])
     }
 
     /// Alasan `cmd` tidak cocok dengan `--allow-bash`, untuk model dan pengguna (laporan pengguna 2026-12-16: tanpa itu model kecil

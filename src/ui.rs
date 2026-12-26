@@ -1526,6 +1526,8 @@ impl Ui {
                 h += "\n@        sebut file\nEnter    kirim (saat bekerja: antre)\nAlt+Enter, Ctrl+J, atau \\ lalu Enter: baris baru\nShift+Tab mode auto (setujui semua tanpa tanya)\nEsc      hentikan giliran\nCtrl-C   hentikan; dua kali untuk keluar\nCtrl-L   gambar ulang layar";
                 self.lines(DIM, "  ", &h);
             }
+            // Skill yang bisa diketik (`/aidlc ...`): agent yang memuat isinya.
+            _ if crate::skills::typed(&t).is_some() => self.start(Cmd::User(t)),
             _ => self.lines(RED, "✗ ", &format!("Perintah {name} tidak ada. Lihat /help")),
         }
     }
@@ -1851,7 +1853,7 @@ impl Ui {
                 let (pick, whole) = (self.popup[self.popup_sel].0.clone(), self.ed.text());
                 self.accept();
                 // Perintah tanpa argumen langsung dijalankan.
-                if pick.starts_with('/') && pick != "/remember" || whole == pick {
+                if pick != "/remember" && COMMANDS.iter().any(|(k, _)| *k == pick) || whole == pick {
                     let s = self.ed.take();
                     self.submit(s);
                 }
@@ -1892,7 +1894,7 @@ impl Ui {
 
     fn accept(&mut self) {
         let pick = self.popup[self.popup_sel].0.clone();
-        let tail = if pick.starts_with('@') || pick == "/remember" { " " } else { "" };
+        let tail = if pick.starts_with('@') || pick == "/remember" || !COMMANDS.iter().any(|(k, _)| *k == pick) { " " } else { "" };
         self.ed.replace_token(&format!("{pick}{tail}"));
         self.popup.clear();
     }
@@ -1908,6 +1910,14 @@ impl Ui {
             for (k, d) in COMMANDS {
                 if k.starts_with(&tok) {
                     self.popup.push((k.into(), d.into()));
+                }
+            }
+            if tok.len() > 1 {
+                for s in crate::skills::list().into_iter().filter(|s| s.typed) {
+                    let k = format!("/{}", s.name);
+                    if k.starts_with(&tok) && !COMMANDS.iter().any(|(c, _)| *c == k) {
+                        self.popup.push((k, s.description.chars().take(60).collect()));
+                    }
                 }
             }
         } else if let Some(q) = tok.strip_prefix('@') {

@@ -13,6 +13,8 @@ use std::sync::Mutex;
 /// Batas agar context model kecil tidak habis untuk daftar skill: deskripsi dipotong, jumlah dibatasi.
 const DESC_MAX: usize = 400;
 const COUNT_MAX: usize = 40;
+/// Yang dibaca dari disk (AI-DLC memasang 43 skill, 37 di antaranya hanya untuk diketik pengguna).
+const SCAN_MAX: usize = 200;
 const FILE_MAX: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
@@ -20,6 +22,10 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     pub dir: PathBuf,
+    /// `disable-model-invocation: true` (Claude Code): hanya lewat `/nama`, tidak ditawarkan ke model.
+    pub hidden: bool,
+    /// `user-invocable: false`: tidak muncul sebagai `/nama`.
+    pub typed: bool,
 }
 
 static LIST: Mutex<Vec<Skill>> = Mutex::new(Vec::new());
@@ -32,14 +38,15 @@ pub fn on() -> bool {
 pub fn init(cwd: &Path) {
     let list = if on() { scan(&roots(cwd), crate::rules::top(cwd)) } else { vec![] };
     *LIST.lock().unwrap_or_else(|e| e.into_inner()) = list;
+    crate::hooks::load_agents(cwd);
 }
 
 /// Baca ulang; true bila daftar berubah (skill dipasang lewat `/skill`, `llmy skill` dari `bash`, atau tangan, selagi llmy terbuka).
 pub fn reload(cwd: &Path) -> bool {
     let key = |l: &[Skill]| l.iter().map(|s| format!("{}\0{}\0{}", s.name, s.description, s.dir.display())).collect::<Vec<_>>();
-    let before = key(&list());
+    let before = (key(&list()), crate::hooks::agent_names());
     init(cwd);
-    key(&list()) != before
+    (key(&list()), crate::hooks::agent_names()) != before
 }
 
 pub fn list() -> Vec<Skill> {
@@ -98,8 +105,9 @@ fn scan(roots: &[PathBuf], top: &Path) -> Vec<Skill> {
             if name != folder || !valid_name(&name) || out.iter().any(|s| s.name == name) {
                 continue;
             }
-            out.push(Skill { name, description, dir: d });
-            if out.len() >= COUNT_MAX {
+            let (hidden, typed) = (flag(&text, "disable-model-invocation") == Some(true), flag(&text, "user-invocable") != Some(false));
+            out.push(Skill { name, description, dir: d, hidden, typed });
+            if out.len() >= SCAN_MAX {
                 return out;
             }
         }
@@ -150,9 +158,38 @@ pub(crate) fn meta(text: &str) -> Option<(String, String)> {
     (!n.is_empty() && !d.is_empty()).then_some((n, d))
 }
 
+/// Nilai ya/tidak satu kunci frontmatter.
+fn flag(text: &str, key: &str) -> Option<bool> {
+    let head = text.strip_prefix("---")?.split("\n---").next()?;
+    let v = head.lines().find_map(|l| l.strip_prefix(key)?.trim_start().strip_prefix(':'))?;
+    match v.trim().trim_matches(['"', '\'']) {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Isi tanpa frontmatter.
+pub(crate) fn body(text: &str) -> &str {
+    text.strip_prefix("---").and_then(|r| r.find("\n---").map(|i| &r[i + 4..])).unwrap_or(text).trim_start_matches(['-', '\r', '\n']).trim()
+}
+
+/// `/nama argumen` yang diketik pengguna -> (nama, argumen), bila skill itu ada. Perintah bawaan llmy ditangani UI lebih dulu.
+pub fn typed(text: &str) -> Option<(String, String)> {
+    let (n, a) = text.trim().strip_prefix('/')?.split_once(char::is_whitespace).unwrap_or((text.trim().strip_prefix('/')?, ""));
+    list().into_iter().find(|s| s.typed && s.name == n).map(|s| (s.name, a.trim().to_string()))
+}
+
+/// Skill yang ditawarkan ke model.
+fn offered() -> Vec<Skill> {
+    let mut l: Vec<Skill> = list().into_iter().filter(|s| !s.hidden).collect();
+    l.truncate(COUNT_MAX);
+    l
+}
+
 /// Bagian system prompt (kosong bila tidak ada skill).
 pub fn prompt() -> String {
-    prompt_for(&list())
+    prompt_for(&offered())
 }
 
 fn prompt_for(l: &[Skill]) -> String {
@@ -171,7 +208,7 @@ fn prompt_for(l: &[Skill]) -> String {
 }
 
 pub fn tool_schema() -> Option<Value> {
-    schema_for(&list())
+    schema_for(&offered())
 }
 
 fn schema_for(l: &[Skill]) -> Option<Value> {
@@ -220,9 +257,11 @@ fn run_in(l: &[Skill], args: &Value) -> Result<(String, String), String> {
         return Ok((t, format!("skill {name}: {f}")));
     }
     let text = fs::read_to_string(k.dir.join("SKILL.md")).map_err(|e| format!("SKILL.md: {e}"))?;
-    let body = text.strip_prefix("---").and_then(|r| r.find("\n---").map(|i| &r[i + 4..])).unwrap_or(&text).trim_start_matches(['-', '\r', '\n']);
     let others: Vec<String> = files(&k.dir).into_iter().filter(|f| f != "SKILL.md").collect();
-    let mut t = body.trim().to_string();
+    let mut t = body(&text).to_string();
+    if k.dir.parent().and_then(Path::parent).is_some_and(|d| d.ends_with(".claude")) {
+        t = format!("{}\n\n{t}", crate::hooks::NAMES);
+    }
     if !others.is_empty() {
         t += &format!(
             "\n\n[llmy: skill folder {} ({}). Read these files with skill name={name} file=<path> when the instructions point to them. \

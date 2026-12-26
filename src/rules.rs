@@ -118,6 +118,22 @@ fn load_from(cwd: &Path, global: Option<PathBuf>, max: usize, imports: bool) -> 
                 break;
             }
         }
+        // Instruksi yang dipasang untuk Claude Code di `.claude/` (AI-DLC): `CLAUDE.md` dan `rules/*.md` tanpa batasan `paths`.
+        let dot = d.join(".claude");
+        let mut more = vec![dot.join("CLAUDE.md")];
+        let mut rs: Vec<PathBuf> = fs::read_dir(dot.join("rules")).into_iter().flatten().flatten().map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
+        rs.sort();
+        more.extend(rs);
+        for p in more {
+            if let Ok(real) = fs::canonicalize(&p)
+                && real.starts_with(fs::canonicalize(top).unwrap_or_else(|_| top.to_path_buf()))
+                && let Ok(s) = fs::read_to_string(&real)
+                && !(s.starts_with("---") && s.split("\n---").next().is_some_and(|h| h.contains("\npaths:")))
+            {
+                found.push((p, s));
+            }
+        }
     }
     finish(found, top, max, imports)
 }

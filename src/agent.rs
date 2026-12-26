@@ -253,6 +253,17 @@ pub struct Agent {
     pub budget: Option<(std::time::Instant, std::time::Duration)>,
     wrapped: bool,
     /// Tool internet gagal di giliran ini; saran pencarian web sudah ditampilkan di proses ini.
+    /// Hook proyek yang dipercaya (`hooks.rs`), hash yang ditolak, dan sumber SessionStart berikutnya ("" = sudah dikirim).
+    hooks: Option<Arc<crate::hooks::Hooks>>,
+    hooks_no: String,
+    hooks_new: &'static str,
+    /// Hook meminta panggilan ini ditanyakan ke pengguna.
+    hook_ask: bool,
+    /// Jawaban orang untuk `ask` terakhir.
+    human: Option<String>,
+    last_skill: Option<String>,
+    /// Sub-agent yang sedang jalan: (jenis, id), ikut di masukan hook.
+    sub_as: Option<(String, String)>,
     web_fail: bool,
     search_hinted: bool,
     /// Pengalihan alamat tebakan (`guessed_url`): teks giliran ini (pesan pengguna + hasil tool), sudah mencari, jumlah pengalihan.
@@ -306,6 +317,10 @@ const REJECT_MAX: u32 = 3;
 
 /// Pertanyaan `ask` paling banyak per giliran: model kecil bisa bertanya terus alih-alih bekerja.
 const ASK_MAX: u32 = 3;
+
+/// Hook Stop: lanjutan berturut-turut tanpa panggilan tool, dan seluruhnya per giliran.
+const STOP_IDLE: u32 = 3;
+const STOP_ALL: u32 = 100;
 
 enum Step {
     Continue,
@@ -413,7 +428,7 @@ impl Agent {
                 .map(|s| (std::time::Instant::now(), std::time::Duration::from_secs(s))),
             wrapped: false, seen: Default::default(), repo: None, views: Default::default(), stubbed: Default::default(),
             reread: crate::provider::env("LLMY_REREAD").is_none_or(|v| v != "off"),
-            web_fail: false, search_hinted: false, last_request: String::new(), last_end: String::new(), lapor_offered: false,
+            hooks: None, hooks_no: String::new(), hooks_new: "startup", hook_ask: false, human: None, last_skill: None, sub_as: None, web_fail: false, search_hinted: false, last_request: String::new(), last_end: String::new(), lapor_offered: false,
             turn_seen: String::new(), turn_user: String::new(), searched: false, url_redirects: 0,
             source: crate::sumber::Mode::from_env(), turn_dois: Default::default(), pre_dois: vec![],
             dasar: crate::dasar::Mode::from_env(), turn_hits: None, thin_done: false,
@@ -531,6 +546,11 @@ impl Agent {
         for cmd in rx {
             match cmd {
                 Cmd::User(s) => {
+                    let Some(hook_note) = self.hooks_prompt(&s) else {
+                        self.status();
+                        self.send(Ev::Done);
+                        continue;
+                    };
                     self.turn_log.clear();
                     self.turn_git.clear();
                     self.web_fail = false;
@@ -541,7 +561,7 @@ impl Agent {
                     self.effort_reset();
                     self.last_request = user_part(&s).chars().take(600).collect();
                     self.refresh_tools();
-                    let s = self.context(s);
+                    let s = self.skill_typed(s, hook_note);
                     let mut failed = false;
                     let end = if self.flow == Flow::Bdi {
                         self.bdi(s);
@@ -571,6 +591,7 @@ impl Agent {
                     self.stat.loose_edits = tools::LOOSE.swap(0, std::sync::atomic::Ordering::Relaxed);
                     crate::metrics::write(&self.stat, &self.provider.label(), flow, &end, self.used);
                     if !self.interactive {
+                        self.hooks_end("other");
                         self.summary(&end);
                     }
                     if drop_images(&mut self.msgs) {
@@ -611,7 +632,10 @@ impl Agent {
                 Cmd::Proxy(a) => self.set_proxy(&a),
                 Cmd::Effort(r) => self.set_effort(r),
                 Cmd::Update(t) => self.update(t),
-                Cmd::Exit => self.exit_memory(),
+                Cmd::Exit => {
+                    self.exit_memory();
+                    self.hooks_end("prompt_input_exit");
+                }
                 Cmd::Tectonic => self.install_tectonic(),
                 Cmd::M0x => {
                     self.send(Ev::Info("Mengunduh m0x terbaru (tanpa admin)…".into()));
@@ -636,6 +660,8 @@ impl Agent {
                 },
                 Cmd::Flow(f) => self.set_flow(f),
                 Cmd::Clear => {
+                    self.hooks_end("clear");
+                    (self.hooks_new, self.last_skill) = ("clear", None);
                     self.msgs.truncate(1);
                     (self.used, self.counted) = (0, 0);
                     if let Some(s) = &mut self.session {
@@ -840,10 +866,19 @@ impl Agent {
     /// permintaan yang ambigu). Tanpa menu (`-p`, sub-agent) model diminta memilih sendiri dan menyebut asumsinya; pengguna di
     /// Telegram: pertanyaan ditulis sebagai jawaban akhir. Esc = giliran berhenti, seperti izin yang ditolak.
     fn ask_user(&mut self, question: &str, options: &[(String, String)]) -> (Output, Step) {
+        // Pertanyaan berbaris banyak (ringkasan tahap AI-DLC): isinya di atas, baris terakhir jadi judul dan menu.
+        let q = question.trim();
+        let (head, question) = q.rsplit_once('\n').map_or(("", q), |(h, l)| (h.trim(), l.trim()));
+        if !head.is_empty() {
+            self.send(Ev::Info(head.into()));
+        }
         self.send(Ev::Tool { title: format!("? {question}"), detail: vec![] });
-        if self.asked >= ASK_MAX {
+        self.human = None;
+        // Metodologi dengan gerbang persetujuan (AI-DLC) wajar bertanya banyak kali.
+        let max = if self.hooks.is_some() { ASK_MAX * 20 } else { ASK_MAX };
+        if self.asked >= max {
             self.send(Ev::ToolDone { ok: false, summary: "sudah bertanya cukup".into() });
-            return (Output::err(format!("you already asked {ASK_MAX} questions this turn; continue with the most reasonable option and state your assumption")), Step::Continue);
+            return (Output::err(format!("you already asked {max} questions this turn; continue with the most reasonable option and state your assumption")), Step::Continue);
         }
         self.asked += 1;
         self.stat.ask += 1;
@@ -864,11 +899,13 @@ impl Agent {
         let (out, step) = match r {
             Some(Ok(crate::setup::Reply::Pick(i))) => {
                 let (l, d) = &options[i];
+                self.human = Some(l.clone());
                 let d = if d.is_empty() { String::new() } else { format!(" ({d})") };
                 (ok(format!("The user chose option {}: {l}{d}. Do exactly that; do not ask about it again.", i + 1), format!("→ {}. {l}", i + 1)), Step::Continue)
             }
             Some(Ok(crate::setup::Reply::Text(t))) => {
                 self.stat.ask_text += 1;
+                self.human = Some(t.clone());
                 (ok(format!("The user answered in their own words: {t}\nFollow this answer; do not ask about it again."), format!("→ {t}")), Step::Continue)
             }
             Some(Err(())) => (Output {
@@ -1679,6 +1716,7 @@ impl Agent {
         let mut loop_left = 1;
         let mut stale_left = 1;
         let mut empty_left = 1;
+        let (mut stop_all, mut stop_idle, mut stop_mark) = (0u32, 0u32, u32::MAX);
         let mut review_left = crate::review::max_rounds();
         if !self.sub {
             self.turn_dois.clear();
@@ -1887,6 +1925,21 @@ impl Agent {
                     self.push(json!({"role":"user","content":fb}));
                     continue;
                 }
+                // Hook Stop proyek (AI-DLC: tahap berikutnya masih ada). Dibatasi: berturut-turut tanpa satu tool pun, dan per giliran.
+                if !self.sub && !self.cancel.is_set() && self.hooks.is_some() {
+                    let o = self.fire("Stop", "", json!({"stop_hook_active": stop_all > 0, "last_assistant_message": r.content}));
+                    let fb = o.block.or_else(|| (!o.context.is_empty()).then_some(o.context));
+                    if let Some(fb) = fb.filter(|_| o.halt.is_none()) {
+                        stop_idle = if stop_mark == self.stat.steps { stop_idle + 1 } else { 1 };
+                        (stop_all, stop_mark) = (stop_all + 1, self.stat.steps);
+                        if stop_idle > STOP_IDLE || stop_all > STOP_ALL {
+                            self.send(Ev::Info("Hook Stop proyek terus meminta lanjut tanpa kemajuan; giliran diakhiri. Ketik \"lanjutkan\" untuk meneruskan.".into()));
+                        } else {
+                            self.push(json!({"role":"user","content":format!("[llmy: the project's Stop hook says the work is not finished]\n{fb}")}));
+                            continue;
+                        }
+                    }
+                }
                 if !jobs.is_empty() {
                     let l: Vec<String> = jobs.iter().map(|(i, c)| format!("job {i} ({})", c.chars().take(60).collect::<String>())).collect();
                     self.send(Ev::Info(format!("Masih jalan di latar: {}. Dihentikan saat llmy keluar.", l.join(", "))));
@@ -1911,7 +1964,7 @@ impl Agent {
             let mut last_write = None;
             // Beberapa task baca-saja dalam satu jawaban: jalankan bersamaan.
             let mut pre: std::collections::HashMap<usize, Output> = Default::default();
-            if !self.sub {
+            if !self.sub && self.hooks.is_none() {
                 let ro: Vec<(usize, String, Vec<String>)> = r.calls.iter().enumerate().filter_map(|(i, c)| {
                     if c["function"]["name"] != "task" {
                         return None;
@@ -1921,7 +1974,7 @@ impl Agent {
                         v => v.clone(),
                     };
                     match tools::prepare("task", &a, &self.cwd).ok()?.action {
-                        Action::Task { task, files, readonly: true } => Some((i, task, files)),
+                        Action::Task { task, files, readonly: true, agent: None } => Some((i, task, files)),
                         _ => None,
                     }
                 }).collect();
@@ -2293,7 +2346,7 @@ impl Agent {
     }
 
     /// Sub-agent: context baru, tool dan izin yang sama, satu tingkat saja.
-    fn subtask(&mut self, task: &str, files: &[String]) -> (Output, Step) {
+    fn subtask(&mut self, task: &str, files: &[String], agent: Option<&str>) -> (Output, Step) {
         if self.sub {
             return (Output::err("task is not available inside a subtask; do the work yourself"), Step::Continue);
         }
@@ -2307,7 +2360,17 @@ impl Agent {
             u += &format!("\nStart from: {}\n", files.join(", "));
         }
         let rules = rules::load(&self.cwd, self.subagent.as_ref().unwrap_or(&self.provider).ctx).text;
-        let sys = system_prompt(&self.cwd, &rules, &self.checks) + SUB_RULE;
+        let mut sys = system_prompt(&self.cwd, &rules, &self.checks) + SUB_RULE;
+        if let Some(p) = agent.and_then(crate::hooks::agent) {
+            sys += &format!("\n\n# Your role: {}\n{}\n\n{p}", agent.unwrap_or(""), crate::hooks::NAMES);
+        }
+        let kind = agent.unwrap_or("general-purpose").to_string();
+        let id = format!("agent-{}-{}", self.stat.subagents, std::process::id());
+        let o = self.fire("SubagentStart", &kind, json!({"agent_type": kind, "agent_id": id}));
+        if !o.context.is_empty() {
+            u += &format!("\n[Context from the project's hooks]\n{}\n", o.context);
+        }
+        self.sub_as = Some((kind.clone(), id.clone()));
         let before: Vec<PathBuf> = self.turn_log.keys().cloned().collect();
         let main = std::mem::replace(&mut self.msgs, vec![json!({"role":"system","content":sys})]);
         // Context baru: bacaan model utama tidak terlihat di sini.
@@ -2319,6 +2382,7 @@ impl Agent {
         let keep = own.map(|p| std::mem::replace(&mut self.provider, p));
         let end = self.run(u);
         self.live_id = outer;
+        self.sub_as = None;
         drop(live);
         let steps = self.msgs.iter().filter(|m| m["role"] == "tool").count();
         let report = self.msgs.iter().rev().find(|m| m["role"] == "assistant" && m["content"].as_str().is_some_and(|s| !s.trim().is_empty()))
@@ -2331,6 +2395,7 @@ impl Agent {
         self.session = session;
         (self.used, self.counted, self.sub) = (used, counted, false);
         self.send(Ev::EndText);
+        self.fire("SubagentStop", &kind, json!({"agent_type": kind, "agent_id": id, "last_assistant_message": report, "stop_hook_active": false}));
         let changed: Vec<String> = self.turn_log.keys().filter(|p| !before.contains(p))
             .map(|p| p.strip_prefix(&self.cwd).unwrap_or(p).display().to_string()).collect();
         let files = if changed.is_empty() { "none".to_string() } else { changed.join(", ") };
@@ -2439,7 +2504,70 @@ impl Agent {
         }
     }
 
+    /// Satu panggilan tool, dengan hook proyek di sekelilingnya (`hooks.rs`).
     fn call(&mut self, c: &Value, history: &mut Vec<String>) -> (Output, Step) {
+        let mut c = c.clone();
+        let raw = |c: &Value| match &c["function"]["arguments"] {
+            Value::String(s) => tools::repair_args(s),
+            v => v.is_object().then(|| v.clone()),
+        };
+        if let Some((n, a)) = raw(&c).and_then(|a| crate::hooks::native(c["function"]["name"].as_str().unwrap_or(""), &a)) {
+            (c["function"]["name"], c["function"]["arguments"]) = (json!(n), a);
+        }
+        let tool = c["function"]["name"].as_str().unwrap_or("").to_string();
+        let args = raw(&c);
+        let (true, Some(args)) = (self.hooks.is_some(), args) else {
+            return self.call_any(&c, history);
+        };
+        let (name, mut input) = crate::hooks::claude(&tool, &args, &self.cwd);
+        let id = c["id"].as_str().map_or_else(|| format!("call-{}", self.stat.steps), str::to_string);
+        let pre = self.fire("PreToolUse", &name, json!({"tool_name": name, "tool_input": input, "tool_use_id": id}));
+        if let Some(e) = pre.block.or(pre.halt.clone()) {
+            self.send(Ev::Tool { title: format!("{tool} {}", first_arg(&args)), detail: vec![] });
+            self.send(Ev::ToolDone { ok: false, summary: format!("ditolak hook proyek: {}", e.lines().next().unwrap_or("").chars().take(120).collect::<String>()) });
+            return (Output::err(format!("refused by a project hook: {e}")), if pre.halt.is_some() { Step::Stop } else { Step::Continue });
+        }
+        if let Some(u) = pre.input {
+            c["function"]["arguments"] = crate::hooks::back(&tool, &u, &args);
+            for (k, v) in u.as_object().into_iter().flatten() {
+                input[k] = v.clone();
+            }
+        }
+        (self.hook_ask, self.human) = (pre.ask, None);
+        let (mut o, mut step) = self.call_any(&c, history);
+        self.hook_ask = false;
+        let mut p = json!({"tool_name": name, "tool_input": input, "tool_use_id": id});
+        let post = if tool == "ask" {
+            // Hanya jawaban orang sungguhan: tanpa pengguna (`-p`), gerbang persetujuan tidak boleh dianggap terjawab.
+            match self.human.take().filter(|_| o.ok) {
+                Some(a) => {
+                    let a = serde_json::from_str::<Value>(&a).ok().filter(Value::is_object).unwrap_or_else(|| {
+                        let q = input["questions"][0]["question"].as_str().unwrap_or("").to_string();
+                        json!({ q: a })
+                    });
+                    p["tool_response"] = json!({"questions": input["questions"], "answers": a});
+                    self.fire("PostToolUse", &name, p)
+                }
+                None => Default::default(),
+            }
+        } else if o.ok {
+            p["tool_response"] = crate::hooks::response(&name, &input, &o.text);
+            self.fire("PostToolUse", &name, p)
+        } else {
+            p["error"] = json!(o.text);
+            self.fire("PostToolUseFailure", &name, p)
+        };
+        for t in [Some(pre.context), Some(post.context), post.block].into_iter().flatten().filter(|t| !t.is_empty()) {
+            o.text += &format!("\n\n[project hook]\n{t}");
+        }
+        if let Some(w) = post.halt {
+            self.send(Ev::Info(format!("Hook proyek menghentikan giliran: {w}")));
+            step = Step::Stop;
+        }
+        (o, step)
+    }
+
+    fn call_any(&mut self, c: &Value, history: &mut Vec<String>) -> (Output, Step) {
         let name = c["function"]["name"].as_str().unwrap_or("").to_string();
         let args = match &c["function"]["arguments"] {
             Value::String(s) => match serde_json::from_str::<Value>(s).ok().filter(Value::is_object).or_else(|| {
@@ -2490,6 +2618,24 @@ impl Agent {
                 }
             };
         }
+        // Bentuk AskUserQuestion: beberapa pertanyaan dalam satu panggilan, ditanyakan berurutan.
+        if name == "ask" && let Some(qs) = args["questions"].as_array().filter(|q| !q.is_empty()) {
+            let (mut text, mut all) = (String::new(), json!({}));
+            for q in qs.iter().take(4) {
+                let q = crate::hooks::question(q);
+                let ops: Vec<(String, String)> = tools::ask_options(&q["options"]);
+                let t = q["question"].as_str().unwrap_or("").to_string();
+                let show = if q["multiSelect"] == true { format!("{t} (boleh lebih dari satu: pilih Jawab sendiri, pisahkan dengan koma)") } else { t.clone() };
+                let (o, s) = self.ask_user(&show, &ops);
+                text += &format!("Question: {t}\n{}\n\n", o.text);
+                match self.human.take() {
+                    Some(a) => all[t] = json!(a),
+                    None => return (Output { text, ..o }, s),
+                }
+            }
+            self.human = Some(all.to_string());
+            return (Output { text, summary: "dijawab".into(), ok: true }, Step::Continue);
+        }
         let key = format!("{name}{args}");
         history.push(key.clone());
         let repeat = history.iter().rev().take_while(|k| **k == key).count();
@@ -2514,12 +2660,19 @@ impl Agent {
         if let Action::Ask { question, options } = &p.action {
             return self.ask_user(question, options);
         }
-        if let Action::Task { task, files, readonly } = &p.action {
+        if let Action::Task { task, files, readonly, agent } = &p.action {
+            // Dengan hook atau persona, sub-agent baca-saja jalan sendiri di jalur yang diawasi hook.
+            if *readonly && !self.sub && (self.hooks.is_some() || agent.is_some()) {
+                self.readonly = true;
+                let r = self.subtask(task, files, agent.as_deref());
+                self.readonly = false;
+                return r;
+            }
             if *readonly && !self.sub {
                 let o = self.readonly_tasks(vec![(task.clone(), files.clone())]).pop().unwrap_or_else(|| Output::err("sub-agent gagal"));
                 return (o, Step::Continue);
             }
-            return self.subtask(task, files);
+            return self.subtask(task, files, agent.as_deref());
         }
         if let Action::Write { path, new, .. } = &p.action
             && !p.memory
@@ -2567,8 +2720,10 @@ impl Agent {
             self.send(Ev::ToolDone { ok: false, summary: format!("ditolak (--deny-bash: {d})") });
             return (Output::err(format!("blocked: commands starting with `{d}` are not allowed in this run (--deny-bash). Do not try it another way. Continue without it, or say in your answer that it is needed.")), Step::Continue);
         }
+        // Hook proyek minta pengguna ditanya: izin yang sudah ada (juga --auto) tidak berlaku untuk panggilan ini.
+        let auto = self.perm.auto(&p) && !std::mem::take(&mut self.hook_ask);
         // Arahkan ke cara tanpa izin dulu, alih-alih langsung mengganggu pengguna.
-        if !self.perm.auto(&p)
+        if !auto
             && let Some((hint, short)) = redirect(&p)
             && history.iter().filter(|h| *h == HINTED).count() < MAX_HINTS
         {
@@ -2576,7 +2731,7 @@ impl Agent {
             self.send(Ev::ToolDone { ok: false, summary: short.into() });
             return (Output::err(hint), Step::Continue);
         }
-        if !self.perm.auto(&p) {
+        if !auto {
             match self.ask(&p) {
                 Answer::Yes => {}
                 Answer::Always => self.perm.remember(&p),
@@ -2875,6 +3030,136 @@ impl Agent {
 
     /// Kunci dibaca ulang dan skema tool dibangun ulang bila berubah: kunci/bot dari `/setup` atau menu "dibutuhkan" berlaku tanpa
     /// menjalankan llmy lagi; skema ringkas (`lean`) memuat tool yang disebut permintaan terakhir. Tingkat atas saja.
+    /// Jalankan hook proyek untuk satu peristiwa; catatan untuk pengguna ditampilkan di sini.
+    fn fire(&mut self, event: &str, subject: &str, mut payload: Value) -> crate::hooks::Out {
+        let Some(h) = self.hooks.clone() else { return Default::default() };
+        if let Some((kind, id)) = &self.sub_as {
+            (payload["agent_type"], payload["agent_id"]) = (json!(kind), json!(id));
+        }
+        let o = h.fire(event, subject, payload, &self.cancel);
+        for n in &o.notes {
+            self.send(Ev::Info(n.clone()));
+        }
+        o
+    }
+
+    /// Awal pesan pengguna: hook dibaca ulang (isi baru ditanya lagi), SessionStart sekali, lalu UserPromptSubmit. Some(konteks untuk
+    /// model); None = pesan ditolak hook.
+    fn hooks_prompt(&mut self, text: &str) -> Option<String> {
+        let found = crate::hooks::load(&self.cwd);
+        if found.as_ref().map(|h| &h.hash) != self.hooks.as_ref().map(|h| &h.hash) {
+            self.perm.hook_allow.clear();
+            self.perm.hook_exact.clear();
+            self.hooks = None;
+            if let Some(mut h) = found && self.hooks_trust(&h) {
+                h.session = self.session.as_mut().and_then(|s| s.id()).unwrap_or_else(|| format!("llmy-{}", std::process::id()));
+                (self.perm.hook_allow, self.perm.hook_exact) = (h.allow.clone(), h.exact.clone());
+                for d in &h.deny {
+                    if !self.perm.bash_deny.contains(d) {
+                        self.perm.bash_deny.push(d.clone());
+                    }
+                }
+                self.hooks = Some(Arc::new(h));
+            }
+        }
+        let Some(h) = self.hooks.as_mut() else {
+            crate::hooks::clear_env();
+            return Some(String::new());
+        };
+        // Sesi baru sesudah /clear memakai id baru.
+        if let Some(id) = self.session.as_mut().and_then(|s| s.id()) && id != h.session {
+            Arc::make_mut(h).session = id;
+        }
+        h.export();
+        let mut ctx = vec![];
+        if !self.hooks_new.is_empty() {
+            let src = if self.hooks_new == "startup" && self.msgs.len() > 1 { "resume" } else { self.hooks_new };
+            self.hooks_new = "";
+            ctx.push(self.fire("SessionStart", src, json!({"source": src})).context);
+        }
+        let mut p = json!({"prompt": user_part(text)});
+        // Pemeriksaan `/loop` dikirim jadwal, bukan orang: tidak boleh dihitung sebagai persetujuan.
+        if text.contains(crate::pantau::MARK) {
+            p["origin"] = json!({"kind": "host", "reason": "llmy /loop", "source": "record"});
+        }
+        let o = self.fire("UserPromptSubmit", "", p);
+        if let Some(e) = o.block.or(o.halt) {
+            self.send(Ev::Error(format!("Pesan ditolak hook proyek: {e}")));
+            return None;
+        }
+        ctx.push(o.context);
+        ctx.retain(|c| !c.is_empty());
+        Some(if ctx.is_empty() { String::new() } else { format!("[llmy: context from the project's hooks]\n{}", ctx.join("\n\n")) })
+    }
+
+    /// Izin menjalankan hook proyek: sekali per isi. Tanpa menu (`-p`, Telegram) hanya bila sudah dipercaya atau `--hooks`.
+    fn hooks_trust(&mut self, h: &crate::hooks::Hooks) -> bool {
+        if h.trusted() {
+            return true;
+        }
+        if self.hooks_no == h.hash {
+            return false;
+        }
+        self.hooks_no = h.hash.clone();
+        let skip = "Hook proyek (.claude/settings.json) tidak dijalankan: belum dipercaya. Buka llmy interaktif di folder ini sekali dan setujui, atau pakai --hooks.";
+        if !self.interactive {
+            self.send(Ev::Info(skip.into()));
+            return false;
+        }
+        self.send(Ev::Info(h.describe()));
+        let items = vec![
+            ("Percaya".to_string(), "jalankan; ditanya lagi hanya bila isinya berubah".to_string()),
+            ("Sesi ini saja".to_string(), "jalankan sampai llmy ditutup".to_string()),
+            ("Jangan jalankan".to_string(), "lanjut tanpa hook".to_string()),
+        ];
+        match self.choose("Jalankan hook proyek ini?", items, 2) {
+            Pick::Item(0) => {
+                if let Err(e) = h.trust() {
+                    self.send(Ev::Error(format!("Persetujuan hook tidak tersimpan: {e}")));
+                }
+                true
+            }
+            Pick::Item(1) => true,
+            Pick::NoMenu => {
+                self.send(Ev::Info(skip.into()));
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn hooks_end(&mut self, reason: &str) {
+        // Hanya sesi yang sudah dimulai (SessionStart sudah dikirim).
+        if self.hooks_new.is_empty() {
+            self.fire("SessionEnd", reason, json!({"reason": reason}));
+            self.hooks_new = "resume";
+        }
+    }
+
+    /// Pesan pengguna lengkap untuk model: `/nama-skill argumen` membawa isi skill itu, lalu konteks hook.
+    fn skill_typed(&mut self, s: String, mut note: String) -> String {
+        if let Some((n, a)) = crate::skills::typed(&s) {
+            match crate::skills::run(&json!({"name": n})) {
+                Ok((t, _)) => {
+                    let t = if t.contains("$ARGUMENTS") { t.replace("$ARGUMENTS", &a) } else { format!("{t}\n\nARGUMENTS: {a}") };
+                    if t.len() as u64 > self.provider.ctx {
+                        self.send(Ev::Info(format!("Skill {n} ±{} token, context model {} token: pakai model dengan context lebih besar.", t.len() / 3, self.provider.ctx)));
+                    }
+                    self.stat.skill += 1;
+                    self.last_skill = Some(n.clone());
+                    note = format!("[llmy: the user ran the skill /{n}. Follow these instructions now; do not call skill for it again.]\n{t}{}{note}", if note.is_empty() { "" } else { "\n\n" });
+                }
+                Err(e) => self.send(Ev::Error(e)),
+            }
+        }
+        let s = self.context(s);
+        if note.is_empty() {
+            return s;
+        }
+        // Sudah ada catatan llmy di depan: pemisah yang sama dipakai.
+        if user_part(&s).len() < s.len() && s.contains(USER_MARK) { format!("{note}\n\n{s}") } else { format!("{note}{USER_MARK}{s}") }
+    }
+
     fn refresh_tools(&mut self) {
         if self.sub || self.readonly {
             return;
@@ -4194,6 +4479,7 @@ impl Agent {
     /// Ganti riwayat dengan ringkasan. `keep`: permintaan terakhir dan langkah
     /// terakhirnya dipertahankan agar giliran yang sedang berjalan bisa lanjut.
     fn compact(&mut self, keep: bool) -> Result<(), String> {
+        self.fire("PreCompact", if keep { "auto" } else { "manual" }, json!({"trigger": if keep { "auto" } else { "manual" }, "custom_instructions": ""}));
         self.send(Ev::Work("Meringkas"));
         let before = self.estimate();
         let tail = if keep { tail(&self.msgs) } else { vec![] };
@@ -4217,8 +4503,17 @@ impl Agent {
             None => String::new(),
         };
         let changed = if changed.trim().is_empty() { String::new() } else { format!("\n\nFiles changed in this session so far (git diff --stat):\n{}", changed.trim_end()) };
+        // Skill yang sedang diikuti dan konteks hook ikut hilang dengan riwayat lama.
+        let mut after = String::new();
+        if let Some(n) = self.last_skill.as_ref().filter(|_| !self.sub) {
+            after += &format!("\n\nYou were following the skill {n}; its instructions are no longer in this conversation. Call skill with name={n} before you continue that work.");
+        }
+        let o = if self.sub { Default::default() } else { self.fire("SessionStart", "compact", json!({"source": "compact"})) };
+        if !o.context.is_empty() {
+            after += &format!("\n\n[Context from the project's hooks]\n{}", o.context);
+        }
         self.msgs.truncate(1);
-        self.msgs.push(json!({"role":"user","content":format!("{SUMMARY}\n{asked}\n\nNotes (may be imprecise; check files when it matters):\n{sum}{changed}")}));
+        self.msgs.push(json!({"role":"user","content":format!("{SUMMARY}\n{asked}\n\nNotes (may be imprecise; check files when it matters):\n{sum}{changed}{after}")}));
         self.msgs.push(json!({"role":"assistant","content":"OK."}));
         self.msgs.extend(tail);
         (self.used, self.counted) = (0, 0);
@@ -4229,6 +4524,11 @@ impl Agent {
         self.send(Ev::Info(format!("Context diringkas: sekitar {before} → {} token.", self.used)));
         Ok(())
     }
+}
+
+/// Argumen pertama yang bisa dibaca, untuk judul panggilan yang ditolak hook.
+fn first_arg(a: &Value) -> String {
+    ["command", "path", "pattern", "task", "question", "name"].iter().find_map(|k| a[*k].as_str()).unwrap_or("").lines().next().unwrap_or("").chars().take(80).collect()
 }
 
 const SUMMARY: &str = "[Summary of the conversation so far]";

@@ -19,6 +19,7 @@ mod gambar;
 mod git;
 mod gitx;
 mod grep;
+mod hooks;
 mod http;
 mod iface;
 mod lapor;
@@ -159,6 +160,8 @@ Opsi:
                        dibaca); off = tanpa instruksi; noimport = sama dengan --no-import. Berkas bernama off/noimport: ./off.
                        Env LLMY_RULES
       --no-rules       sama dengan --rules off
+      --hooks          percaya hook proyek (.claude/settings.json, misalnya AI-DLC) untuk run ini; di mode interaktif ditanya
+                       sekali per isi. LLMY_HOOKS=on|off
       --no-import      @import di file instruksi tidak diikuti (disebut di baris Instruksi:)
       --json           (-p) stdout berisi satu objek JSON: jawaban, model yang menjawab, perpindahan ke cadangan, jumlah
                        tool, tool gagal dan ditolak (terpisah), alasan berhenti, exit. Tanpa --json, -p menulis satu baris
@@ -333,6 +336,7 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
             "--rules" => rules = Some(val()?),
             "--no-rules" => rules = Some("off".into()),
             "--no-import" => rules::no_import(),
+            "--hooks" => hooks::force(),
             "--on-reject" => {
                 o.on_reject = Some(match val()?.as_str() {
                     "continue" => true,
