@@ -72,7 +72,10 @@ pub const FREE: [Free; 14] = [
         label: "OpenRouter (model :free)", base: "https://openrouter.ai/api/v1", list: None,
         check: Some("https://openrouter.ai/api/v1/key"), public_list: true,
         key_url: "https://openrouter.ai/keys", key_hint: "sk-or-v1-",
-        models: &["nvidia/nemotron-3-ultra-550b-a55b:free", "google/gemma-4-31b-it:free"],
+        // nemotron-3-ultra-550b-a55b (saran pertama sampai v0.74.0): 404 "Function ... Not found for account" di NVIDIA, OpenRouter, dan
+        // Kilo, hilang dari daftar :free kenari (2026-12-26/27). Kini pilihan kedua (pengguna: akun lain bisa saja lancar), dengan
+        // keterangan `star`; pertama = Super VL: tool call lulus di keempatnya, alur AI-DLC tuntas di NVIDIA.
+        models: &["nvidia/nemotron-3.5-super-vl:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "google/gemma-4-31b-it:free"],
         only_free: true, unlisted: false, note: "model :free berganti-ganti; 20 permintaan per menit, 50 per hari",
     },
     Free {
@@ -87,7 +90,7 @@ pub const FREE: [Free; 14] = [
         name: "nvidia", kind: Kind::OpenAi, env: &["NVIDIA_API_KEY"], keyless: false,
         label: "NVIDIA NIM", base: "https://integrate.api.nvidia.com/v1", list: None, check: None, public_list: true,
         key_url: "https://build.nvidia.com (Get API Key di halaman model)", key_hint: "",
-        models: &["nvidia/nemotron-3-ultra-550b-a55b", "z-ai/glm-5.3-flash", "moonshotai/kimi-k3.1-pro"],
+        models: &["nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia/nemotron-3-ultra-550b-a55b", "z-ai/glm-5.3-flash", "moonshotai/kimi-k3.1-pro"],
         only_free: false, unlisted: false, note: "gratis untuk pengembangan; sekitar 40 permintaan per menit",
     },
     Free {
@@ -129,7 +132,7 @@ pub const FREE: [Free; 14] = [
         label: "Kilo Gateway (tanpa akun)", base: "https://ai-gateway.kilo.ai/api/v1", list: None,
         check: Some("https://api.kilo.ai/api/profile"), public_list: true,
         key_url: "https://app.kilo.ai (opsional; tanpa kunci pun jalan)", key_hint: "",
-        models: &["nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-lightning:free", "kilo-auto/free"],
+        models: &["nvidia/nemotron-3.5-super-vl:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia/nemotron-3.5-lightning:free", "kilo-auto/free"],
         only_free: true, unlisted: false, note: "model :free tanpa akun, 200 permintaan per jam per IP; sebagian melatih dari prompt",
     },
     // Ditambahkan 2026-12-08 (usul pengguna; kunci asli Singapura): /models 107 ID tanpa metadata (gambar, suara, embedding ikut ->
@@ -150,14 +153,14 @@ pub const FREE: [Free; 14] = [
     // Ditambahkan 2026-12-11 (usul pengguna; kunci asli `kn-`): gateway Indonesia, OpenAI `/v1` (juga Anthropic `/v1/messages`), Rupiah/QRIS.
     // `/v1/models` publik dengan `endpoints` dan `tool_call` per model (gambar/suara/video disaring `ids`); kunci diperiksa lewat
     // `/v1/account/quota` (401 tanpa/kunci salah). Model `:free`: 50 per hari, 5 per menit (`/api/public/pricing` free_tier; top-up
-    // Rp10.000 -> 1.000/hari). Probe tool call: nemotron-3-ultra :free 28 dtk, nemotron-3-5-lightning :free 6 dtk, solar-mini-4-5 :free
+    // Rp10.000 -> 1.000/hari). Probe tool call: nemotron-3-5-super-vl :free 2 dtk (2026-12-27), nemotron-3-5-lightning :free 6 dtk, solar-mini-4-5 :free
     // 2 dtk lulus; glm-4-7-flash :free tanpa balasan 120 dtk; laguna-xs-2-1 :free tidak memanggil tool.
     Free {
         name: "kenari", kind: Kind::OpenAi, env: &["KENARI_API_KEY"], keyless: false,
         label: "kenari.id (Indonesia)", base: "https://kenari.id/v1", list: None,
         check: Some("https://kenari.id/v1/account/quota"), public_list: true,
         key_url: "https://kenari.id/login (API Keys → Buat API Key)", key_hint: "kn-",
-        models: &["nemotron-3-ultra-550b-a55b:free", "nemotron-3-5-lightning:free", "solar-mini-4-5:free"],
+        models: &["nemotron-3-5-super-vl:free", "nemotron-3-ultra-550b-a55b:free", "nemotron-3-5-lightning:free", "solar-mini-4-5:free"],
         only_free: false, unlisted: false,
         note: "model :free 50 permintaan/hari, 5/menit; model lain berbayar Rupiah (QRIS, langganan)",
     },
@@ -464,13 +467,18 @@ fn models(f: &Free, base: &str, account: &str, key: &str, cancel: &Cancel) -> Re
     }
 }
 
+/// Keterangan model saran di menu; yang tidak bisa dipanggil semua akun diberi tahu, bukan dibuang.
+fn star(m: &str) -> &'static str {
+    if m.contains("nemotron-3-ultra") { "pilihan; di sebagian akun 404" } else { "★ disarankan" }
+}
+
 /// Urutan tampil: yang disarankan dan tersedia dulu, lalu sisanya.
 pub fn order(f: &Free, fetched: &[String]) -> Vec<Item> {
     let ok = |m: &str| !f.only_free || m.ends_with(":free") || m.ends_with("/free");
     let mut v: Vec<Item> = vec![];
     let have = |m: &str| fetched.is_empty() || f.unlisted || fetched.iter().any(|x| x == m);
     for m in f.models.iter().filter(|m| have(m)) {
-        v.push(Item { label: m.to_string(), note: if f.unlisted { "★ gratis" } else { "★ disarankan" }.into() });
+        v.push(Item { label: m.to_string(), note: if f.unlisted { "★ gratis" } else { star(m) }.into() });
     }
     for m in fetched.iter().filter(|m| ok(m) && !f.models.contains(&m.as_str())) {
         let note = if f.unlisted {
@@ -1708,7 +1716,7 @@ fn model_loop(scr: &mut Screen, current: &str, base: &str) -> Result<Option<Stri
             add(&mut menu, format!("{name}/{m}"), "tersimpan");
         }
         for m in find(name).map(|f| f.models).unwrap_or(&[]) {
-            add(&mut menu, format!("{name}/{m}"), "disarankan");
+            add(&mut menu, format!("{name}/{m}"), star(m).trim_start_matches("★ "));
         }
         let spec = format!("{name}/{}", p.model.clone().unwrap_or_else(|| "_".into()));
         menu.push((Pilih::Muat(name.clone(), spec), Item { label: format!("{name}/…"), note: "muat daftar lengkap dari server".into() }));
@@ -1830,9 +1838,10 @@ mod tests {
             {"id": "kenari/auto"}]});
         assert_eq!(ids(&k), vec!["kenari/auto", "qwen3-8-max", "solar-mini-4-5:free"]);
         let f = find("kenari").unwrap();
-        let items = order(f, &["glm-5:free".into(), "nemotron-3-ultra-550b-a55b:free".into(), "claude-sonnet-5-5".into()]);
+        let items = order(f, &["glm-5:free".into(), "nemotron-3-ultra-550b-a55b:free".into(), "nemotron-3-5-super-vl:free".into(), "claude-sonnet-5-5".into()]);
         let got: Vec<(&str, &str)> = items.iter().map(|i| (i.label.as_str(), i.note.as_str())).collect();
-        assert_eq!(got, vec![("nemotron-3-ultra-550b-a55b:free", "★ disarankan"), ("glm-5:free", "gratis"), ("claude-sonnet-5-5", "")]);
+        assert_eq!(got, vec![("nemotron-3-5-super-vl:free", "★ disarankan"),
+            ("nemotron-3-ultra-550b-a55b:free", "pilihan; di sebagian akun 404"), ("glm-5:free", "gratis"), ("claude-sonnet-5-5", "")]);
     }
 
     #[test]
