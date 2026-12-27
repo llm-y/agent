@@ -14,6 +14,8 @@ use std::time::Duration;
 pub const HOST: &str = "id.ll.llmy";
 /// ID ekstensi (tetap, dari `key` di manifest ekstensi). `LLMY_CHROME_EXT_ID` untuk uji atau build sendiri.
 pub const EXT_ID: &str = "dnekbgilkmbbefgiahafboigkapfjbcg";
+/// ID ekstensi yang sama di Chrome Web Store (terbit 2026-12-27; ditentukan store, manifest unggahan tanpa `key`).
+pub const STORE_ID: &str = "kpamhfnakgbaojabbocmpfamdlmfohon";
 /// Pesan dari host ke Chrome maksimal 1 MB (dokumentasi native messaging).
 const TO_CHROME_MAX: usize = 1 << 20;
 
@@ -308,9 +310,19 @@ fn host_dirs() -> Vec<PathBuf> {
     rel.iter().map(|r| h.join(r)).filter(|p| p.is_dir()).map(|p| p.join("NativeMessagingHosts")).collect()
 }
 
+/// Ekstensi yang boleh menjalankan host: dari Web Store dan Load unpacked, atau hanya `LLMY_CHROME_EXT_ID` bila diatur.
+fn origins() -> Vec<String> {
+    let own = ext_id();
+    let mut v = vec![format!("chrome-extension://{own}/")];
+    if own == EXT_ID {
+        v.push(format!("chrome-extension://{STORE_ID}/"));
+    }
+    v
+}
+
 fn manifest(exe: &std::path::Path) -> Value {
     json!({"name": HOST, "description": "llmy: tangan llmy di browser", "path": exe.to_string_lossy(), "type": "stdio",
-           "allowed_origins": [format!("chrome-extension://{}/", ext_id())]})
+           "allowed_origins": origins()})
 }
 
 pub fn installed() -> bool {
@@ -394,8 +406,11 @@ pub fn cli(args: &[String]) -> i32 {
                 };
                 let f = folder.or_else(|| ext_dir().filter(|p| p.join("manifest.json").exists()))
                     .map_or("folder ekstensi (hasil ekstrak llmy-chrome.zip)".to_string(), |p| p.display().to_string());
-                println!("\nSekali saja: buka chrome://extensions, nyalakan Developer mode, Load unpacked, pilih\n  {f}\nlalu buka ulang Chrome. \
-                          Sudah pernah? Tekan tombol muat ulang ekstensi llmy di chrome://extensions.\nID ekstensi: {}", ext_id());
+                println!("\nPasang ekstensinya dari Chrome Web Store (diperbarui otomatis oleh browser):\n  \
+                          https://chromewebstore.google.com/detail/llmy/{STORE_ID}\n\n\
+                          Atau tanpa store: buka chrome://extensions, nyalakan Developer mode, Load unpacked, pilih\n  {f}\n\
+                          Sudah pernah? Tekan tombol muat ulang ekstensi llmy di sana. ID-nya: {}\n\n\
+                          Pakai salah satu saja (hapus yang lain), lalu buka ulang browser.", ext_id());
                 0
             }
             Err(e) => {
@@ -566,7 +581,7 @@ mod tests {
         let m = manifest(std::path::Path::new("/opt/llmy"));
         assert_eq!(m["name"], HOST);
         assert_eq!(m["type"], "stdio");
-        assert_eq!(m["allowed_origins"][0], format!("chrome-extension://{}/", ext_id()));
+        assert_eq!(m["allowed_origins"], json!([format!("chrome-extension://{EXT_ID}/"), format!("chrome-extension://{STORE_ID}/")]));
         assert_ne!(token(), token());
         assert_eq!(token().len(), 32);
     }
