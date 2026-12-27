@@ -35,6 +35,14 @@ cek("install: host diuji langsung", r.returncode == 0 and "✓ host" in r.stdout
 if bawaan:  # dengan --user-data-dir, manifest per pengguna dibaca dari folder itu
     shutil.copytree(Path.home() / bawaan / "NativeMessagingHosts", profil / "NativeMessagingHosts")
 eks = next(l.split(": ", 1)[1] for l in r.stdout.splitlines() if l.startswith("ekstensi v"))
+# Pendaftaran salah dari llmy <= v0.76.1 (path berawalan \\\\?\\, laporan pengguna 2026-12-28) dipulihkan sendiri.
+if sys.platform == "win32":
+    f = Path(os.environ["LOCALAPPDATA"]) / "llmy/chrome/id.ll.llmy.json"
+    m = json.loads(f.read_text(encoding="utf-8"))
+    cek("manifest: path tanpa awalan \\\\?\\", not m["path"].startswith("\\\\?\\"), m)
+    f.write_text(json.dumps({**m, "path": "\\\\?\\" + m["path"]}), encoding="utf-8")
+    r2 = jalan("chrome", "status")
+    cek("manifest lama dipulihkan", "✓ host" in r2.stdout and json.loads(f.read_text(encoding="utf-8"))["path"] == m["path"], f.read_text(encoding="utf-8"))
 ID = "dnekbgilkmbbefgiahafboigkapfjbcg"
 log = open(W / "chrome.log", "wb")
 p = subprocess.Popen([chrome, "--headless=new", f"--user-data-dir={profil}", f"--load-extension={eks}", "--no-first-run", "--no-default-browser-check", "--enable-logging=stderr",

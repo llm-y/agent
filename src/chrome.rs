@@ -429,8 +429,125 @@ fn open_store() -> bool {
     })
 }
 
+/// Binary yang didaftarkan ke browser. Sesudah `llmy update` di sesi yang sama, Linux menyebut proses ini `.llmy.lama` (berkasnya sudah
+/// diganti nama): yang didaftarkan binary penggantinya, bukan versi lama yang akan tertimpa pembaruan berikutnya.
+fn host_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.file_name()?.to_string_lossy().into_owned();
+    let name = name.strip_suffix(" (deleted)").unwrap_or(&name);
+    let now = exe.with_file_name(name.replacen(".llmy.lama", "llmy", 1));
+    now.canonicalize().ok().map(|p| plain(&p))
+}
+
+/// Path tanpa awalan `\\?\` hasil `canonicalize` di Windows: browser menjalankan host lewat `cmd.exe`, yang tidak mengenalnya. Host tidak pernah
+/// jalan dan browser hanya menyebut "Error when communicating with the native messaging host" (laporan pengguna 2026-12-28).
+fn plain(p: &std::path::Path) -> PathBuf {
+    let t = p.to_string_lossy();
+    match t.strip_prefix(r"\\?\UNC\") {
+        Some(r) => PathBuf::from(format!(r"\\{r}")),
+        None => t.strip_prefix(r"\\?\").map_or_else(|| p.to_path_buf(), PathBuf::from),
+    }
+}
+
+/// Pendaftaran dari llmy <= v0.76.1 di Windows memuat path itu: ditulis ulang tanpa menunggu `llmy chrome install`. Registry menunjuk
+/// berkas yang sama, dan browser membacanya setiap kali menyambung.
+pub fn repair() {
+    for (f, m) in manifests() {
+        if m["path"].as_str().is_some_and(|p| p.starts_with(r"\\?\"))
+            && let Some(exe) = host_exe()
+        {
+            let _ = std::fs::write(&f, serde_json::to_string_pretty(&manifest(&exe)).unwrap_or_default());
+        }
+    }
+}
+
+/// Manifest host yang terdaftar: (berkas, isi).
+fn manifests() -> Vec<(PathBuf, Value)> {
+    let dirs = if cfg!(windows) { dir().into_iter().collect() } else { host_dirs() };
+    dirs.into_iter().map(|d| d.join(format!("{HOST}.json")))
+        .filter_map(|f| std::fs::read_to_string(&f).ok().map(|t| (f, serde_json::from_str(&t).unwrap_or(Value::Null)))).collect()
+}
+
+/// Jalankan binary yang terdaftar seperti browser menjalankannya. Browser hanya memberi pesan umum ("Error when communicating with the native
+/// messaging host", "Native host has exited"; laporan pengguna 2026-12-28), jadi sebabnya dicari di sini. Ok = versinya.
+fn try_host(exe: &std::path::Path) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    if exe.to_string_lossy().starts_with(r"\\?\") {
+        return Err("browser tidak bisa menjalankan path berawalan \\\\?\\".into());
+    }
+    if !exe.is_file() {
+        return Err("berkasnya tidak ada (llmy dipindah atau dihapus)".into());
+    }
+    let ver = Command::new(exe).arg("--version").stdin(Stdio::null()).output().map_err(|e| format!("tidak bisa dijalankan: {e}"))?;
+    let ver = String::from_utf8_lossy(&ver.stdout).trim().to_string();
+    // Folder state sementara: host.json milik host yang sedang dipakai browser tidak ditimpa.
+    let tmp = std::env::temp_dir().join(format!("llmy-host-{}", std::process::id()));
+    let mut p = Command::new(exe).arg(format!("chrome-extension://{}/", ext_id())).env("XDG_STATE_HOME", &tmp)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("tidak bisa dijalankan: {e}"))?;
+    let up = tmp.join("llmy/chrome/host.json");
+    let mut early = false;
+    for _ in 0..50 {
+        early = p.try_wait().ok().flatten().is_some();
+        if early || up.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let ready = up.exists();
+    if !early && !ready {
+        let _ = p.kill();
+    }
+    // wait_with_output menutup stdin: host berhenti sendiri.
+    let o = p.wait_with_output().map_err(|e| e.to_string());
+    let _ = std::fs::remove_dir_all(&tmp);
+    let o = o?;
+    let say = |b: &[u8]| String::from_utf8_lossy(b).trim().chars().take(200).collect::<String>();
+    if !o.stdout.is_empty() {
+        return Err(format!("menulis teks yang bukan protokol browser: {}", say(&o.stdout)));
+    }
+    if early || !ready {
+        let why = say(&o.stderr);
+        return Err(format!("{ver} {} ({}){}", if early { "langsung berhenti" } else { "tidak siap dalam 5 detik" }, o.status, if why.is_empty() { String::new() } else { format!(": {why}") }));
+    }
+    Ok(ver)
+}
+
+/// Folder state bisa ditulis: host menulis `host.json` di sana.
+fn state_writable() -> Result<(), String> {
+    let d = dir().ok_or("folder state llmy tidak diketahui (HOME kosong)")?;
+    let f = d.join(format!(".uji-{}", std::process::id()));
+    std::fs::create_dir_all(&d).and_then(|()| std::fs::write(&f, "x")).map_err(|e| format!("folder {} tidak bisa ditulis: {e}", d.display()))?;
+    let _ = std::fs::remove_file(f);
+    Ok(())
+}
+
+/// Baris pemeriksaan untuk `llmy chrome status` dan sesudah `install`: (baik, teks).
+fn check() -> Vec<(bool, String)> {
+    let mut out = vec![];
+    let mut done: Vec<PathBuf> = vec![];
+    for (f, m) in manifests() {
+        let exe = PathBuf::from(m["path"].as_str().unwrap_or_default());
+        let has = |o: &String| m["allowed_origins"].as_array().is_some_and(|v| v.iter().any(|x| x == o.as_str()));
+        if !origins().iter().all(has) {
+            out.push((false, format!("{}: belum mengizinkan ekstensi dari Web Store; jalankan llmy chrome install", f.display())));
+        }
+        if done.contains(&exe) {
+            continue;
+        }
+        out.push(match try_host(&exe) {
+            Ok(v) => (true, format!("host {}: jalan ({v})", exe.display())),
+            Err(e) => (false, format!("host {}: {e}. Jalankan llmy chrome install, lalu buka ulang browser", exe.display())),
+        });
+        done.push(exe);
+    }
+    if let Err(e) = state_writable() {
+        out.push((false, e));
+    }
+    out
+}
+
 fn install() -> Result<Vec<String>, String> {
-    let exe = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| e.to_string())?;
+    let exe = host_exe().ok_or("path binary llmy tidak terbaca; tutup llmy, buka lagi, lalu ulangi")?;
     let text = serde_json::to_string_pretty(&manifest(&exe)).unwrap_or_default();
     let mut done = vec![];
     if cfg!(windows) {
@@ -486,6 +603,9 @@ pub fn cli(args: &[String]) -> i32 {
                 for f in &v {
                     println!("host terdaftar: {f}");
                 }
+                for (ok, t) in check() {
+                    println!("{} {t}", if ok { "✓" } else { "✗" });
+                }
                 let offline = args.iter().any(|a| a == "--no-download") || ext_base() == "off/";
                 let folder = if offline {
                     None
@@ -521,7 +641,11 @@ pub fn cli(args: &[String]) -> i32 {
             0
         }
         Some("status") | None => {
+            repair();
             println!("manifest host: {}", if installed() { "terpasang" } else { "belum (llmy chrome install)" });
+            for (ok, t) in check() {
+                println!("{} {t}", if ok { "✓" } else { "✗" });
+            }
             match call("tabs", &json!({}), 5) {
                 Ok(v) => println!("ekstensi: tersambung, {} tab di grup llmy", v["tabs"].as_array().map_or(0, Vec::len)),
                 Err(e) => println!("ekstensi: tidak tersambung ({e})"),
@@ -680,6 +804,14 @@ mod tests {
         assert_eq!(m["allowed_origins"], json!([format!("chrome-extension://{EXT_ID}/"), format!("chrome-extension://{STORE_ID}/")]));
         assert_ne!(token(), token());
         assert_eq!(token().len(), 32);
+    }
+
+    #[test]
+    fn path_host_tanpa_awalan_panjang() {
+        for (a, b) in [(r"\\?\C:\Users\Budi S\llmy.exe", r"C:\Users\Budi S\llmy.exe"), (r"\\?\UNC\srv\d\llmy.exe", r"\\srv\d\llmy.exe"), ("/opt/llmy", "/opt/llmy")] {
+            assert_eq!(plain(std::path::Path::new(a)), PathBuf::from(b));
+        }
+        assert!(try_host(std::path::Path::new(r"\\?\C:\llmy.exe")).is_err_and(|e| e.contains("tidak bisa menjalankan")));
     }
 
     #[test]

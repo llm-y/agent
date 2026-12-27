@@ -387,6 +387,18 @@ fn input(scr: &mut Screen, head: &[(&str, String)], prompt: &str, secret: bool) 
     }
 }
 
+/// Masukan kunci API: dirapikan (`api::tidy_key`); yang tersalin dalam bentuk tersamar ditolak dan ditanya lagi. Bukan untuk password.
+fn key_input(scr: &mut Screen, head: &[(&str, String)], prompt: &str) -> Result<Option<String>, String> {
+    let mut lines = head.to_vec();
+    loop {
+        let Some(k) = input(scr, &lines, prompt, true)? else { return Ok(None) };
+        let k = api::tidy_key(&k);
+        let Some(e) = api::bad_key(&k) else { return Ok(Some(k)) };
+        lines.truncate(head.len());
+        lines.push((BOLD, format!("  ✗ {e}")));
+    }
+}
+
 // ---- jaringan ----
 
 fn get(url: &str, key: &str, kind: Kind, cancel: &Cancel) -> Result<serde_json::Value, http::Fail> {
@@ -566,7 +578,7 @@ fn provider(scr: &mut Screen, f: &Free, how: Use) -> Result<Option<Done>, String
             (None, None) if f.key_hint.is_empty() => "Kunci API: ".into(),
             (None, None) => format!("Kunci API ({}...): ", f.key_hint),
         };
-        let Some(k) = input(scr, &head, &prompt, true)? else { return Ok(None) };
+        let Some(k) = key_input(scr, &head, &prompt)? else { return Ok(None) };
         let key = match (k.is_empty(), keep, from_env) {
             (false, _, _) => k,
             (true, Some(k), _) => k,
@@ -702,7 +714,7 @@ fn server(scr: &mut Screen, how: Use) -> Result<Option<Done>, String> {
             continue;
         }
         let key = if http::is_tls(&url) {
-            let Some(k) = input(scr, &head, "Kunci API (Enter = tanpa kunci): ", true)? else { return Ok(None) };
+            let Some(k) = key_input(scr, &head, "Kunci API (Enter = tanpa kunci): ")? else { return Ok(None) };
             k
         } else {
             String::new()
@@ -824,7 +836,8 @@ fn enter_key(scr: &mut Screen, w: &WebKey) -> Result<Option<(bool, String)>, Str
         Some(k) => format!("{} (Enter = tetap {}, - = hapus): ", w.var, api::mask(k)),
         None => format!("{}: ", w.var),
     };
-    let Some(k) = input(scr, &head, &prompt, w.secret)? else { return Ok(None) };
+    let k = if w.secret { key_input(scr, &head, &prompt)? } else { input(scr, &head, &prompt, false)? };
+    let Some(k) = k else { return Ok(None) };
     let msg = match k.as_str() {
         "" => return Ok(None),
         "-" => {
@@ -870,7 +883,7 @@ fn telegram(scr: &mut Screen, how: Use) -> Result<Option<(bool, String)>, String
         Some(k) => format!("Token (Enter = tetap {}, - = hapus): ", api::mask(k)),
         None => "Token: ".into(),
     };
-    let Some(k) = input(scr, &head, &prompt, true)? else { return Ok(None) };
+    let Some(k) = key_input(scr, &head, &prompt)? else { return Ok(None) };
     let token = match k.trim() {
         "-" => {
             cfg.web.remove(TOKEN);
@@ -1238,7 +1251,7 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
                 Need::ProviderKey(p) => match find(p) {
                     Some(f) => {
                         let head = [(DIM, format!("{}: {}", f.label, f.key_url))];
-                        match input(scr, &head, &format!("{} (kosong = batal): ", f.env.first().unwrap_or(&"KEY")), true)? {
+                        match key_input(scr, &head, &format!("{} (kosong = batal): ", f.env.first().unwrap_or(&"KEY")))? {
                             Some(k) if !k.trim().is_empty() => {
                                 let mut cfg = Config::load_strict()?;
                                 let prof = cfg.providers.entry(p.to_string()).or_insert(crate::api::Profile {

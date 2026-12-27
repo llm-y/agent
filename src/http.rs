@@ -343,7 +343,9 @@ fn exchange(sock: TcpStream, t: &Target, px: Option<&crate::proxy::Proxy>, req: 
             return Err(format!("nama header {k:?} tidak sah").into());
         }
         if v.contains(|c: char| c.is_control() || !c.is_ascii()) {
-            return Err(format!("nilai header {k} mengandung karakter tidak sah").into());
+            let key = ["authorization", "x-api-key", "x-goog-api-key"].iter().any(|h| k.eq_ignore_ascii_case(h));
+            let why = if key { ": kunci API-nya memuat karakter tak terlihat atau tersamar (mis. `…`); isi ulang lewat /setup" } else { "" };
+            return Err(format!("nilai header {k} mengandung karakter tidak sah{why}").into());
         }
         head += &format!("{k}: {v}\r\n");
     }

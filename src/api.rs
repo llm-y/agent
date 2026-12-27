@@ -124,6 +124,28 @@ pub fn mask(k: &str) -> String {
     format!("{head}...{tail}")
 }
 
+/// Kunci API tanpa yang ikut tersalin: spasi dan ganti baris (kunci yang terpotong ke dua baris), karakter kendali dan tak terlihat
+/// (BOM, zero-width), kutip pengapit, `Bearer `, dan `NAMA_KEY=`. Karakter lain dibiarkan; lihat `bad_key`.
+pub fn tidy_key(k: &str) -> String {
+    let hidden = |c: char| c.is_control() || matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}');
+    let quote = |c: char| matches!(c, '"' | '\'' | '`' | '“' | '”' | '‘' | '’');
+    let k = k.trim_matches(|c: char| c.is_whitespace() || hidden(c));
+    // `export NAMA_API_KEY="..."` dari .env atau dokumentasi. Awalan huruf besar saja: kunci base64 bisa memuat `=`.
+    let k = k.strip_prefix("export ").unwrap_or(k);
+    let k = match k.split_once('=') {
+        Some((n, v)) if !v.is_empty() && n.contains('_') && n.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') => v,
+        _ => k,
+    };
+    let k = k.trim_matches(quote);
+    let k = k.strip_prefix("Bearer ").or_else(|| k.strip_prefix("bearer ")).unwrap_or(k);
+    k.chars().filter(|c| !c.is_whitespace() && !hidden(*c)).collect::<String>().trim_matches(quote).to_string()
+}
+
+/// Kunci yang tidak mungkin benar: masih memuat karakter di luar ASCII, biasanya bentuk tersamar dari halaman web (`urn_ab…yz`, `••••`).
+pub fn bad_key(k: &str) -> Option<String> {
+    k.chars().find(|c| !c.is_ascii_graphic()).map(|c| format!("kunci memuat `{c}`: yang tersalin bentuk tersamarnya. Pakai tombol salin di situsnya, atau buat kunci baru"))
+}
+
 fn non_empty(v: &Value) -> Option<String> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
 }
@@ -161,7 +183,7 @@ impl Config {
                 cfg.providers.insert(name.clone(), Profile {
                     protocol: proto,
                     url: non_empty(&p["url"]).map(|u| u.trim_end_matches('/').to_string()),
-                    key: non_empty(&p["key"]),
+                    key: non_empty(&p["key"]).map(|k| tidy_key(&k)),
                     model: non_empty(&p["model"]),
                 });
             }
@@ -353,7 +375,7 @@ pub fn build_profile(name: &str, existing: Option<&Profile>, o: SetOpts) -> Resu
         None
     } else {
         o.key
-            .map(|k| k.trim().to_string())
+            .map(|k| tidy_key(&k))
             .filter(|k| !k.is_empty())
             .or_else(|| existing.and_then(|p| p.key.clone()))
     };
@@ -664,6 +686,19 @@ mod tests {
         assert_eq!(mask("abc"), "••••");
         assert_eq!(mask("12345678"), "••••");
         assert_eq!(mask("sk-ant-1234567890"), "sk-a...7890");
+    }
+
+    #[test]
+    fn kunci_dirapikan() {
+        for k in ["urn_abc123", " urn_abc123\n", "urn_abc\n  123", "\u{feff}urn_abc123\u{200b}", "\u{16}urn_abc123", "\"urn_abc123\"", "“urn_abc123”",
+                  "Bearer urn_abc123", "UR_API_KEY=urn_abc123", "export UR_API_KEY='urn_abc123'", "urn_abc123\u{a0}"] {
+            assert_eq!(tidy_key(k), "urn_abc123", "{k:?}");
+        }
+        // Kunci base64 dengan `=` di ujung atau tengah tidak disentuh.
+        assert_eq!(tidy_key("AbC_dEf=="), "AbC_dEf==");
+        assert_eq!(tidy_key("ABC_DEF="), "ABC_DEF=");
+        assert!(bad_key("urn_abc123").is_none());
+        assert!(bad_key("urn_ab…23").is_some_and(|e| e.contains("tersamar")) && bad_key("••••").is_some());
     }
 
     #[test]

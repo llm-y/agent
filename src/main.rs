@@ -393,6 +393,11 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
 fn main() {
     sys::close_inherited();
     let raw_args: Vec<String> = std::env::args().collect();
+    // Dijalankan Chrome sebagai host native messaging (argumen: origin ekstensi; Windows menambah --parent-window). Paling awal: host tidak
+    // memakai jaringan, jadi LLMY_PROXY yang salah atau Tor yang lambat tidak boleh menghentikannya.
+    if raw_args.get(1).is_some_and(|a| a.starts_with("chrome-extension://")) {
+        std::process::exit(chrome::host());
+    }
     // Proxy (proxy.rs) sebelum thread atau subperintah apa pun: --proxy/LLMY_PROXY ditulis ke variabel standar untuk proses anak.
     let early_proxy = raw_args.iter().position(|a| a == "--proxy").and_then(|i| raw_args.get(i + 1).cloned());
     if let Err(e) = proxy::apply(early_proxy.as_deref()) {
@@ -406,10 +411,6 @@ fn main() {
     // Dipanggil sudo lewat SUDO_ASKPASS (askpass.rs): secepat mungkin, tanpa keluaran lain.
     if sub(1) == Some("askpass") {
         std::process::exit(askpass::client(&raw_args[2..]));
-    }
-    // Dijalankan Chrome sebagai host native messaging (argumen: origin ekstensi; Windows menambah --parent-window).
-    if sub(1).is_some_and(|a| a.starts_with("chrome-extension://")) {
-        std::process::exit(chrome::host());
     }
     if sub(1) == Some("chrome") {
         std::process::exit(chrome::cli(&raw_args[2..]));
@@ -482,6 +483,9 @@ fn main() {
     let cancel = Arc::new(Cancel::default());
     let (tx, rx) = channel();
     let interactive = o.prompt.is_none();
+    if cfg!(windows) && interactive {
+        chrome::repair();
+    }
     if interactive && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         die("mode interaktif butuh terminal; pakai -p <prompt>");
     }

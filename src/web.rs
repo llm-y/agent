@@ -36,7 +36,7 @@ pub fn secret(k: &str) -> Option<String> {
     env(k).or_else(|| {
         let mut g = SAVED.lock().unwrap_or_else(|e| e.into_inner());
         g.get_or_insert_with(|| crate::api::Config::load().web).get(k).cloned()
-    })
+    }).map(|v| crate::api::tidy_key(&v)).filter(|v| !v.is_empty())
 }
 
 static SAVED: std::sync::Mutex<Option<std::collections::BTreeMap<String, String>>> = std::sync::Mutex::new(None);
