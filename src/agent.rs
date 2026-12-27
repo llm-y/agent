@@ -112,6 +112,8 @@ pub enum Cmd {
     Pdfium,
     /// `/m0x`: pasang atau perbarui m0x (kontrol desktop) sekarang.
     M0x,
+    /// `/chrome`: pasang ekstensi Chrome sekarang (menu yang sama dengan tawaran).
+    Chrome,
     /// `/skill [nama...|hapus nama]`: kosong = menu katalog.
     Skill(String),
     /// `/proxy [off|ur [negara]|<alamat>]`: kosong = menu.
@@ -637,6 +639,13 @@ impl Agent {
                     self.hooks_end("prompt_input_exit");
                 }
                 Cmd::Tectonic => self.install_tectonic(),
+                Cmd::Chrome if crate::chrome::connected() => self.send(Ev::Info("Ekstensi Chrome sudah tersambung.".into())),
+                Cmd::Chrome if !crate::chrome::supported() => {
+                    self.send(Ev::Info(format!("Tidak menemukan Chrome, Chromium, Brave, atau Edge di komputer ini. Ekstensi: {}", crate::chrome::store_url())));
+                }
+                Cmd::Chrome => {
+                    self.ask_need(crate::setup::Need::Chrome, "diminta lewat /chrome");
+                }
                 Cmd::M0x => {
                     self.send(Ev::Info("Mengunduh m0x terbaru (tanpa admin)…".into()));
                     match crate::desktop::install(&self.cancel) {
@@ -3012,6 +3021,11 @@ impl Agent {
         if !self.interactive || self.sub || self.offered.contains(&n) || n.muted() {
             return false;
         }
+        self.ask_need(n, why)
+    }
+
+    /// Menu `Need` tanpa memeriksa bungkam atau sudah ditawarkan (perintah eksplisit seperti `/chrome`).
+    fn ask_need(&mut self, n: crate::setup::Need, why: &str) -> bool {
         self.offered.insert(n);
         let (reply, rx) = std::sync::mpsc::channel();
         self.send(Ev::Need { need: n, why: why.into(), reply });
@@ -3296,7 +3310,11 @@ impl Agent {
         if wos.is_match(user) && none("WOS_API_KEY") {
             self.offer(Need::Key("WOS_API_KEY"), "permintaan menyebut Web of Science, kunci belum ada");
         }
-        if crate::web::search_tool().is_none() && (web.is_match(user) || crate::dasar::current(user)) {
+        let browser = crate::chrome::wanted(user);
+        if browser && crate::chrome::missing() {
+            self.offer(Need::Chrome, "permintaan memakai browser Anda");
+        }
+        if !browser && crate::web::search_tool().is_none() && (web.is_match(user) || crate::dasar::current(user)) {
             self.offer(Need::Searxng, "permintaan butuh pencarian web");
         }
         // Proxy/VPN diminta lewat kalimat ("lewat Tor", "pakai VPN gratis", URnetwork): menu /proxy dengan pilihan itu disorot,
@@ -3332,6 +3350,9 @@ impl Agent {
     fn missing_key(&self, c: &Value, o: &Output) -> Option<(crate::setup::Need, String)> {
         use crate::setup::Need;
         let name = c["function"]["name"].as_str()?;
+        if name == "browser" && !o.ok && crate::chrome::supported() && crate::chrome::unreachable(&o.text) {
+            return Some((Need::Chrome, "belum tersambung (browser tertutup?)".into()));
+        }
         if !matches!(name, "openalex" | "bibtex") {
             return None;
         }

@@ -1055,6 +1055,8 @@ pub enum Need {
     Pdfium,
     /// Kontrol desktop lewat m0x (`desktop.rs`): tool `desktop` hanya ada bila m0x terpasang.
     M0x,
+    /// Ekstensi Chrome (`chrome.rs`): daftarkan host, buka Web Store, tunggu tersambung.
+    Chrome,
     /// Program `git` untuk perintah git dari `bash` (snapshot llmy sendiri tidak memerlukannya).
     Git,
     /// Kunci provider gratis (`setup::FREE` menurut nama), disimpan di profilnya tanpa mengubah provider bawaan.
@@ -1079,6 +1081,7 @@ impl Need {
             Need::Tectonic => "TECTONIC",
             Need::Pdfium => "PDFIUM",
             Need::M0x => "M0X",
+            Need::Chrome => "CHROME",
             Need::Git => "GIT",
             Need::Vision => "VISION",
             Need::Update => "UPDATE",
@@ -1095,6 +1098,7 @@ impl Need {
             Need::Tectonic => "LaTeX (Tectonic)".into(),
             Need::Pdfium => "Pembaca PDF (PDFium)".into(),
             Need::M0x => "Kontrol desktop (m0x)".into(),
+            Need::Chrome => "Ekstensi Chrome llmy".into(),
             Need::Git => "git".into(),
             Need::Vision => "Membaca gambar".into(),
             Need::Update => "Pembaruan llmy".into(),
@@ -1170,6 +1174,19 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
             _ => Ok((false, None)),
         };
     }
+    if n == Need::Chrome {
+        let it = |l: &str, n: &str| Item { label: format!("{l:<19}"), note: n.into() };
+        let items = [it("Pasang/sambungkan", "daftarkan llmy, buka Chrome Web Store, lanjut begitu tersambung"), it("Nanti", "lanjut tanpa ini"),
+                     it("Jangan tanya lagi", "tetap bisa lewat /chrome")];
+        return match pick(scr, &format!("{} dibutuhkan: {why}", n.label()), "↑↓ atau 1-3 pilih · Enter lanjut · Esc nanti", &items, false)? {
+            Some(0) => chrome(scr),
+            Some(2) => {
+                mute(n)?;
+                Ok((false, Some("Ekstensi Chrome tidak ditawarkan lagi; /chrome tetap bisa.".into())))
+            }
+            _ => Ok((false, None)),
+        };
+    }
     if n == Need::Vision {
         let it = |l: &str, n: &str| Item { label: format!("{l:<26}"), note: n.into() };
         // Model utama tidak bisa melihat gambar dan tidak ada model vision lokal.
@@ -1199,7 +1216,7 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
         Need::Tectonic => "unduh Tectonic (±20 MB, tanpa admin); paket LaTeX diunduh saat dipakai".into(),
         Need::Pdfium => "unduh PDFium dari pdfium-binaries (±8 MB, tanpa admin)".into(),
         Need::M0x => "unduh m0x terbaru (tanpa admin, cek sha256)".into(),
-        Need::Vision | Need::Update | Need::Skill(_) => String::new(),
+        Need::Vision | Need::Update | Need::Skill(_) | Need::Chrome => String::new(),
         Need::ProviderKey(p) => find(p).map_or(String::new(), |f| format!("buat kunci di {}", f.key_url)),
         Need::Git => match crate::git::install_plan() {
             Some((c, root)) => format!("{}{c}", if root && !crate::sys::is_root() { "sudo " } else { "" }),
@@ -1217,7 +1234,7 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
                     None => None,
                 },
                 // Ditangani di awal fungsi.
-                Need::Vision | Need::Update | Need::Skill(_) => None,
+                Need::Vision | Need::Update | Need::Skill(_) | Need::Chrome => None,
                 Need::ProviderKey(p) => match find(p) {
                     Some(f) => {
                         let head = [(DIM, format!("{}: {}", f.label, f.key_url))];
@@ -1291,6 +1308,36 @@ fn need_menu(scr: &mut Screen, n: Need, why: &str) -> Result<(bool, Option<Strin
         }
         _ => Ok((false, None)),
     }
+}
+
+/// Memasang ekstensi harus diklik pengguna di browser; llmy menunggu sampai tersambung (ekstensi menyambung sendiri, jeda <= 60 dtk).
+fn chrome(scr: &mut Screen) -> Result<(bool, Option<String>), String> {
+    const WAIT: u64 = 300;
+    let url = crate::chrome::store_url();
+    let opened = match crate::chrome::setup() {
+        Ok(o) => o,
+        Err(e) => return Ok((false, Some(format!("✗ Ekstensi Chrome: {e}")))),
+    };
+    let start = std::time::Instant::now();
+    loop {
+        if crate::chrome::connected() {
+            return Ok((true, Some("✓ Ekstensi Chrome tersambung; tool browser siap dipakai.".into())));
+        }
+        let s = start.elapsed().as_secs();
+        if s >= WAIT {
+            break;
+        }
+        scr.draw(&[
+            ("", if opened { "Klik \"Tambahkan ke Chrome\" di halaman yang baru dibuka:" } else { "Buka tautan ini di Chrome, lalu klik \"Tambahkan ke Chrome\":" }.into()),
+            ("", format!("  {url}")),
+            (DIM, "Sudah terpasang? Cukup buka browsernya.".into()),
+            (DIM, format!("Menunggu ekstensi tersambung… {s} dtk · Esc lanjut tanpa menunggu")),
+        ]);
+        if let Some(Key::Esc) = scr.poll(Duration::from_secs(1))? {
+            break;
+        }
+    }
+    Ok((false, Some(format!("Ekstensi belum tersambung; llmy sudah terdaftar di browser. Pasang dari {url}, lalu ulangi permintaannya."))))
 }
 
 /// Dari mana menu dibuka.

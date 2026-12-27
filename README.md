@@ -53,6 +53,9 @@ Proxy: `--proxy`/`LLMY_PROXY` atau `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PR
 perintah yang dijalankan model. Proxy yang gagal tidak pernah diganti koneksi langsung; alamat komputer ini selalu langsung. CA tambahan:
 `LLMY_CA_CERT`.
 
+Browser: tool `browser` lewat [ekstensi Chrome](https://ll.my.id/extensions/) llmy, dipasang dengan `/chrome`, `llmy chrome install`, atau
+ditawarkan saat permintaan butuh browser Anda; izin sendiri (`--allow browser`).
+
 Desktop: tool `desktop` lewat [m0x](https://github.com/n0z0/m0x) (mouse, keyboard, tangkapan layar, `jiggle` penjaga layar), dipasang
 dengan `llmy m0x install` atau `/m0x`, izin sendiri (`--allow desktop`). GitHub: buat, isi, ubah, fork, clone, hapus repo lewat `gh` yang
 login dengan token Anda (panduan izin token per operasi di situs).

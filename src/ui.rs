@@ -28,7 +28,7 @@ const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'
 /// berjalan tidak ikut menyetujui.
 const ASK_GUARD: Duration = Duration::from_millis(500);
 
-const COMMANDS: [(&str, &str); 26] = [
+const COMMANDS: [(&str, &str); 27] = [
     ("/help", "bantuan"),
     ("/model", "pilih model dari menu, atau /model <nama>"),
     ("/api", "pilih, jadikan bawaan, atau hapus profil API provider"),
@@ -37,6 +37,7 @@ const COMMANDS: [(&str, &str); 26] = [
     ("/tectonic", "pasang Tectonic (LaTeX ringan) sekarang, tanpa admin"),
     ("/pdf", "pasang pembaca PDF (PDFium, ±8 MB) sekarang, tanpa admin"),
     ("/m0x", "pasang/perbarui m0x (mouse, keyboard, layar, jiggle) sekarang, tanpa admin"),
+    ("/chrome", "pasang ekstensi Chrome llmy: model memakai browser Anda, hanya di grup tab llmy"),
     ("/skill", "pasang skill: menu, /skill <nama> (katalog), /skill <folder|zip> (privat lokal), -g untuk semua proyek, /skill hapus <nama>"),
     ("/think", "aktif/nonaktifkan thinking"),
     ("/effort", "tingkat usaha model: low…max, atau auto (naik saat kesulitan)"),
@@ -1488,6 +1489,7 @@ impl Ui {
             "/tectonic" => self.start(Cmd::Tectonic),
             "/pdf" => self.start(Cmd::Pdfium),
             "/m0x" => self.start(Cmd::M0x),
+            "/chrome" => self.start(Cmd::Chrome),
             "/skill" | "/skills" => self.start(Cmd::Skill(arg.trim().into())),
             "/think" => self.start(Cmd::Think),
             "/remember" if arg.trim().is_empty() => self.lines(DIM, "  ", "Pakai: /remember <fakta> (proyek ini) atau /remember all <fakta> (semua proyek)"),

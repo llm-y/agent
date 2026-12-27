@@ -332,6 +332,103 @@ pub fn installed() -> bool {
     host_dirs().iter().any(|d| d.join(format!("{HOST}.json")).exists())
 }
 
+/// Pendaftaran host mengizinkan ekstensi yang sekarang (llmy < v0.74.2 belum menyebut ID Web Store).
+fn fresh() -> bool {
+    let mut files: Vec<PathBuf> = if cfg!(windows) { dir().into_iter().collect() } else { host_dirs() };
+    files.iter_mut().for_each(|d| d.push(format!("{HOST}.json")));
+    files.iter().filter_map(|f| std::fs::read_to_string(f).ok()).any(|t| origins().iter().all(|o| t.contains(o)))
+}
+
+/// Ada browser yang bisa didaftari di komputer ini.
+pub fn supported() -> bool {
+    cfg!(windows) || !host_dirs().is_empty()
+}
+
+/// Ekstensi tersambung; sakelar yang dimatikan pengguna tetap tersambung (bukan alasan menawarkan pemasangan).
+pub fn connected() -> bool {
+    call("tabs", &json!({}), 2).map_or_else(|e| e.contains("turned off"), |_| true)
+}
+
+/// Belum siap dipakai: dasar tawaran `Need::Chrome` di awal giliran.
+pub fn missing() -> bool {
+    supported() && !fresh() && !connected()
+}
+
+/// Galat tool `browser` yang bisa diatasi pengguna dengan memasang ekstensi atau membuka browser.
+pub fn unreachable(text: &str) -> bool {
+    ["extension is not running", "has not connected yet", "host is not reachable"].iter().any(|m| text.contains(m))
+}
+
+/// Permintaan yang butuh browser milik pengguna: dasar tawaran memasang ekstensi. Tanpa ini model tidak tahu tool `browser` ada (skema
+/// hanya bila host terdaftar). Sempit: membuat aplikasi/situs/ekstensi atau browser otomatis (Playwright, headless) bukan permintaan ini.
+pub fn wanted(text: &str) -> bool {
+    static RE: std::sync::OnceLock<[regex_lite::Regex; 2]> = std::sync::OnceLock::new();
+    let [yes, no] = RE.get_or_init(|| {
+        let b = r"(google )?(browser|peramban|chrome|chromium|brave|edge)(ku|mu)?\b";
+        [
+            regex_lite::Regex::new(&format!(
+                r"(?i)\b(buka|bukakan|klik|isi|isikan|ketik|login|masuk|daftar|pesan|kendalikan|kontrol|open|click|fill|log in|sign in|control)\b.{{0,80}}\b(di|lewat|pakai|pake|via|dengan|in|on|using|with) {b}|\b(lewat|pakai|pake|gunakan|via|kendalikan|kontrol|using|use|control) (my )?{b}|\b(ekstensi|extension) (chrome )?llmy\b|\bllmy (chrome|browser)\b"
+            )).unwrap(),
+            regex_lite::Regex::new(concat!(
+                r"(?i)\b(buat|bikin|kembangkan|create|build|develop|write)(kan|in)?\b.{0,40}\b(aplikasi|app|web|website|situs|halaman|page|game|ekstensi|extension|skrip|script|kode|code|uji|tes|test)\b",
+                r"|headless|puppeteer|playwright|selenium|devtools|user.?agent|\.html?\b",
+            )).unwrap(),
+        ]
+    });
+    yes.is_match(text) && !no.is_match(text)
+}
+
+/// Daftarkan host, lalu buka halaman Web Store di browser. Ok(true) = browser dibuka; false = pengguna membuka tautannya sendiri.
+pub fn setup() -> Result<bool, String> {
+    install()?;
+    Ok(open_store())
+}
+
+pub fn store_url() -> String {
+    format!("https://chromewebstore.google.com/detail/llmy/{STORE_ID}")
+}
+
+fn open_store() -> bool {
+    use std::process::{Command, Stdio};
+    let url = store_url();
+    let mut tries: Vec<Command> = vec![];
+    let mut add = |prog: PathBuf, args: &[&str]| {
+        let mut c = Command::new(prog);
+        c.args(args).arg(&url);
+        tries.push(c);
+    };
+    if cfg!(windows) {
+        let bases: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect();
+        for rel in ["Google/Chrome/Application/chrome.exe", "BraveSoftware/Brave-Browser/Application/brave.exe", "Microsoft/Edge/Application/msedge.exe"] {
+            bases.iter().map(|b| b.join(rel)).filter(|p| p.is_file()).for_each(|p| add(p, &[]));
+        }
+    } else if cfg!(target_os = "macos") {
+        for app in ["Google Chrome", "Brave Browser", "Microsoft Edge", "Chromium"] {
+            if std::path::Path::new("/Applications").join(format!("{app}.app")).exists() {
+                add("open".into(), &["-a", app]);
+            }
+        }
+    } else {
+        // Tanpa layar (ssh, server): tidak ada browser yang bisa dibuka.
+        if ["DISPLAY", "WAYLAND_DISPLAY"].iter().all(|k| std::env::var_os(k).is_none_or(|v| v.is_empty())) {
+            return false;
+        }
+        for name in ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "microsoft-edge"] {
+            if let Some(p) = crate::sys::which(name) {
+                add(p, &[]);
+            }
+        }
+    }
+    tries.into_iter().any(|mut c| {
+        crate::tools::clean_env(&mut c);
+        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        crate::sys::spawn_detached(&mut c).is_ok_and(|mut p| {
+            std::thread::spawn(move || p.wait());
+            true
+        })
+    })
+}
+
 fn install() -> Result<Vec<String>, String> {
     let exe = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| e.to_string())?;
     let text = serde_json::to_string_pretty(&manifest(&exe)).unwrap_or_default();
@@ -406,11 +503,10 @@ pub fn cli(args: &[String]) -> i32 {
                 };
                 let f = folder.or_else(|| ext_dir().filter(|p| p.join("manifest.json").exists()))
                     .map_or("folder ekstensi (hasil ekstrak llmy-chrome.zip)".to_string(), |p| p.display().to_string());
-                println!("\nPasang ekstensinya dari Chrome Web Store (diperbarui otomatis oleh browser):\n  \
-                          https://chromewebstore.google.com/detail/llmy/{STORE_ID}\n\n\
+                println!("\nPasang ekstensinya dari Chrome Web Store (diperbarui otomatis oleh browser):\n  {}\n\n\
                           Atau tanpa store: buka chrome://extensions, nyalakan Developer mode, Load unpacked, pilih\n  {f}\n\
                           Sudah pernah? Tekan tombol muat ulang ekstensi llmy di sana. ID-nya: {}\n\n\
-                          Pakai salah satu saja (hapus yang lain), lalu buka ulang browser.", ext_id());
+                          Pakai salah satu saja (hapus yang lain), lalu buka ulang browser.", store_url(), ext_id());
                 0
             }
             Err(e) => {
@@ -584,6 +680,25 @@ mod tests {
         assert_eq!(m["allowed_origins"], json!([format!("chrome-extension://{EXT_ID}/"), format!("chrome-extension://{STORE_ID}/")]));
         assert_ne!(token(), token());
         assert_eq!(token().len(), 32);
+    }
+
+    #[test]
+    fn permintaan_browser_pengguna() {
+        for t in ["isi formulir pendaftaran itu di Chrome saya", "buka tokopedia di browser lalu cari keyboard", "pakai browser saya untuk login ke siakad",
+                  "tolong klik tombol simpan di halaman itu lewat chrome", "pasang ekstensi chrome llmy", "log in to the portal using my browser",
+                  "kendalikan browserku", "open example.com in chrome and fill the form"] {
+            assert!(wanted(t), "{t}");
+        }
+        for t in ["buatkan halaman web yang bisa dibuka di browser", "buat ekstensi chrome untuk catatan", "kenapa CSS ini beda di Chrome dan Firefox?",
+                  "buka index.html di browser", "scraping pakai chrome headless", "tulis uji pakai browser Playwright", "error CORS di browser",
+                  "cari berita terbaru di internet", "jelaskan cara kerja browser", "buka berkas a.txt dengan editor"] {
+            assert!(!wanted(t), "{t}");
+        }
+        assert!(unreachable(&call_error_contoh()) && !unreachable("the user turned off \"Allow llmy to control the browser\""));
+    }
+
+    fn call_error_contoh() -> String {
+        "Error: the llmy Chrome extension is not running: the user must open Chrome".into()
     }
 
     #[test]
