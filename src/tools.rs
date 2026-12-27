@@ -341,7 +341,7 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
         "read" => {
             let path = resolve(cwd, &str_arg(a, "path")?)?;
             if !path.exists() {
-                return Err(format!("{} tidak ada. Pakai path relatif terhadap folder kerja", show(cwd, &path)));
+                return Err(format!("{} tidak ada. Pakai path relatif terhadap folder kerja{}", show(cwd, &path), crate::berkas::hint(cwd, &path)));
             }
             if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
                 return Err("this is a PDF: read it with the pdf tool (pages, find, references)".into());
@@ -370,8 +370,8 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
             let at = if a["path"].is_null() { String::new() } else { str_arg(a, "path")? };
             let path = resolve(cwd, if at.trim().is_empty() { "." } else { &at })?;
             if !path.is_dir() {
-                let what = if path.is_file() { "file, bukan folder; pakai read" } else { "tidak ada" };
-                return Err(format!("{} {what}. Pakai path relatif terhadap folder kerja", show(cwd, &path)));
+                let (what, hint) = if path.is_file() { ("file, bukan folder; pakai read", String::new()) } else { ("tidak ada", crate::berkas::hint(cwd, &path)) };
+                return Err(format!("{} {what}. Pakai path relatif terhadap folder kerja{hint}", show(cwd, &path)));
             }
             let depth = int_arg(a, "depth").unwrap_or(1).clamp(1, 3) as usize;
             Ok(Prepared {
@@ -384,7 +384,7 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
         "head" | "tail" => {
             let path = resolve(cwd, &str_arg(a, "path")?)?;
             if !path.is_file() {
-                return Err(format!("{} bukan file atau tidak ada. Pakai path relatif terhadap folder kerja", show(cwd, &path)));
+                return Err(format!("{} bukan file atau tidak ada. Pakai path relatif terhadap folder kerja{}", show(cwd, &path), crate::berkas::hint(cwd, &path)));
             }
             let n = int_arg(a, "lines").or_else(|| int_arg(a, "limit")).unwrap_or(20).clamp(1, 2000) as usize;
             let offset = if name == "tail" { load(&path)?.lines().count().saturating_sub(n) + 1 } else { 1 };
@@ -453,7 +453,7 @@ pub fn prepare(name: &str, a: &Value, cwd: &Path) -> Result<Prepared, String> {
             let (pattern, glob, at) = (opt("pattern")?, opt("glob")?, opt("path")?);
             let path = resolve(cwd, if at.trim().is_empty() { "." } else { &at })?;
             if !path.exists() {
-                return Err(format!("{} tidak ada. Pakai path relatif terhadap folder kerja", show(cwd, &path)));
+                return Err(format!("{} tidak ada. Pakai path relatif terhadap folder kerja{}", show(cwd, &path), crate::berkas::hint(cwd, &path)));
             }
             // Mencari teks di PDF atau gambar dengan grep tidak menemukan apa pun (biner): arahkan ke tool yang membacanya.
             // Model kecil tidak mengikuti arahan ke tool lain (2026-12-05: qwen2.5:3b), jadi llmy menjalankannya sendiri.
@@ -1053,6 +1053,8 @@ impl Output {
 
 pub fn run(p: Prepared, cwd: &Path, ctx: u64, cancel: &Cancel) -> Output {
     match p.action {
+        Action::Read { path, .. } if path.is_dir() => crate::berkas::dir(cwd, &path)
+            .map_or_else(Output::err, |(text, n)| Output { text, summary: format!("{n} entri"), ok: true }),
         Action::Read { path, offset, limit } => read(&path, offset, limit, cap(READ_MAX, ctx)).unwrap_or_else(Output::err),
         Action::List { path, depth } => list(&path, depth),
         Action::Grep { path, query } => {
@@ -1167,21 +1169,6 @@ fn instructions(p: &Path) -> bool {
 }
 
 fn read(path: &Path, offset: usize, limit: usize, max: usize) -> Result<Output, String> {
-    if path.is_dir() {
-        let mut v: Vec<String> = fs::read_dir(path).map_err(|e| e.to_string())?.flatten()
-            .map(|e| {
-                let d = e.file_type().is_ok_and(|t| t.is_dir());
-                format!("{}{}", e.file_name().to_string_lossy(), if d { "/" } else { "" })
-            }).collect();
-        v.sort();
-        let n = v.len();
-        if n > 300 {
-            v.truncate(300);
-            v.push(format!("... {} entri lagi", n - 300));
-        }
-        let text = if n == 0 { "(folder kosong)".into() } else { v.join("\n") };
-        return Ok(Output { text, summary: format!("{n} entri"), ok: true });
-    }
     let src = load(path)?;
     let total = src.lines().count();
     if total == 0 {

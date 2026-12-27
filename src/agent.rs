@@ -21,6 +21,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 const MAX_REPEAT: usize = 3;
 /// Tanpa batas langkah, model yang macet dihentikan setelah sekian tool gagal berturut-turut.
 const MAX_FAILS: usize = 8;
+/// Percobaan tambahan di gerbang uji selama jumlah uji yang lulus masih naik.
+const GATE_EXTRA: usize = 4;
 
 /// Periode (2–4) bila ekor jejak berupa urutan yang sama diulang 3 kali, dan bukan satu panggilan saja
 /// (panggilan identik berturut-turut sudah ditolak `MAX_REPEAT`).
@@ -218,6 +220,9 @@ pub struct Agent {
     gate_ok: Option<u64>,
     /// File yang diubah selama sesi, untuk catatan state di awal giliran.
     touched: std::collections::BTreeSet<PathBuf>,
+    /// Skor uji terbaik (lulus, gagal) di giliran ini, dan skor terbaik di gerbang akhir giliran.
+    turn_best: Option<(usize, usize)>,
+    gate_score: Option<(usize, usize)>,
     /// Sub-agent baca-saja: hanya read/grep/head/tail.
     readonly: bool,
     pub gate_mode: GateMode,
@@ -302,7 +307,8 @@ pub struct Agent {
 enum GateEnd {
     Pass,
     Skip,
-    Fail(String),
+    /// Umpan balik untuk model; `true` bila lebih banyak uji lulus daripada gerbang sebelumnya di giliran ini.
+    Fail(String, bool),
 }
 
 /// Mode gerbang akhir giliran (`LLMY_GATE`), untuk eksperimen kontrol: `on` (bawaan) uji + keluaran +
@@ -416,6 +422,8 @@ pub(crate) fn system_prompt(cwd: &std::path::Path, rules: &str, checks: &[Check]
         s += "\n\n# Project instructions\nFollow these. The user's own messages take precedence.\n\n";
         s += rules;
     }
+    // Paling akhir: berbeda tiap sesi, jadi aturan proyek di atasnya tetap bisa di-cache.
+    s += &crate::berkas::section(cwd);
     s
 }
 
@@ -443,7 +451,7 @@ impl Agent {
             hooks: None, hooks_no: String::new(), hooks_new: "startup", hook_ask: false, human: None, last_skill: None, sub_as: None, web_fail: false, search_hinted: false, last_request: String::new(), last_end: String::new(), lapor_offered: false,
             turn_seen: String::new(), turn_user: String::new(), searched: false, url_redirects: 0,
             source: crate::sumber::Mode::from_env(), turn_dois: Default::default(), pre_dois: vec![],
-            dasar: crate::dasar::Mode::from_env(), turn_hits: None, thin_done: false,
+            dasar: crate::dasar::Mode::from_env(), turn_hits: None, thin_done: false, turn_best: None, gate_score: None,
         };
         // Skill dibaca sebelum skema dan system prompt dibangun (keduanya memuat daftarnya).
         crate::skills::init(&a.cwd);
@@ -1740,6 +1748,8 @@ impl Agent {
         let mut fail_mark = 0;
         // Uji yang gagal dikembalikan ke model paling banyak dua kali per giliran; DOI yang gagal sekali.
         let mut gate_left = 2;
+        // Selama jumlah uji yang lulus masih naik, percobaan tidak dikurangi (paling banyak `GATE_EXTRA` kali tambahan).
+        let mut gate_extra = GATE_EXTRA;
         let mut gate_cmd_left = 2;
         let mut source_left = 1;
         let mut ground_left = 1;
@@ -1760,6 +1770,7 @@ impl Agent {
         (self.turn_seen, self.turn_user, self.searched, self.url_redirects) = (text.clone(), user_part(&text).to_string(), false, 0);
         (self.turn_hits, self.thin_done) = (None, false);
         if !self.sub {
+            (self.turn_best, self.gate_score) = (None, None);
             self.offer_at_start(user_part(&text));
         }
         // Tanpa batas langkah: giliran berakhir bila model berhenti memanggil tool, pengguna
@@ -1881,13 +1892,17 @@ impl Agent {
                 }
                 if !self.sub && !self.cancel.is_set() && matches!(self.gate_mode, GateMode::On | GateMode::Blind) {
                     match self.gate() {
-                        GateEnd::Fail(fb) if gate_left > 0 => {
-                            gate_left -= 1;
+                        GateEnd::Fail(fb, up) if gate_left > 0 || (up && gate_extra > 0) => {
+                            if up && gate_extra > 0 {
+                                gate_extra -= 1;
+                            } else {
+                                gate_left -= 1;
+                            }
                             self.escalate("uji proyek gagal");
                             self.push(json!({"role":"user","content":fb}));
                             continue;
                         }
-                        GateEnd::Fail(_) => return self.stuck("Berhenti: uji proyek masih gagal setelah dua kali diperbaiki. Ketik \"lanjutkan\" atau beri arahan lain.".into()),
+                        GateEnd::Fail(..) => return self.stuck("Berhenti: uji proyek masih gagal setelah beberapa kali diperbaiki dan yang lulus tidak bertambah. Ketik \"lanjutkan\" atau beri arahan lain.".into()),
                         GateEnd::Pass | GateEnd::Skip => {}
                     }
                 }
@@ -2879,8 +2894,8 @@ impl Agent {
             self.tree = Some(after);
             self.bash_changes(changes, &mut o, script);
         }
-        if test_cmd && !self.sub && let (Some(s), Some(r)) = (crate::git::score(&o.text), &mut self.repo) {
-            r.scored(s);
+        if test_cmd && !self.sub && let Some(s) = crate::git::score(&o.text) {
+            self.tested(s);
         }
         if o.ok
             && let Some((path, new)) = written
@@ -4401,6 +4416,20 @@ impl Agent {
         }
     }
 
+    /// Skor uji proyek, dari gerbang atau `bash`: snapshot, dan kemajuan. Lebih banyak uji lulus (atau semuanya lulus) berarti model
+    /// tidak macet, jadi hitungan verifikasi gagal mulai lagi. E24: `node --check` menolak kode yang ujinya lulus, llmy berhenti.
+    fn tested(&mut self, s: (usize, usize)) {
+        if let Some(r) = &mut self.repo {
+            r.scored(s);
+        }
+        if self.turn_best.map_or(s.1 == 0, |b| crate::git::better(s, b)) {
+            self.vmem.streak = 0;
+        }
+        if self.turn_best.is_none_or(|b| crate::git::better(s, b)) {
+            self.turn_best = Some(s);
+        }
+    }
+
     /// Uji proyek untuk file yang berubah di giliran ini, bila belum lulus untuk isi yang sama.
     fn gate(&mut self) -> GateEnd {
         let changed: Vec<PathBuf> = self.turn_log.keys().cloned().collect();
@@ -4470,8 +4499,8 @@ impl Agent {
         for i in gone.iter().rev() {
             self.gates.remove(*i);
         }
-        if let (Some(s), Some(r)) = (score, &mut self.repo) {
-            r.scored(s);
+        if let Some(s) = score {
+            self.tested(s);
         }
         if failed.is_empty() {
             self.stat.gate_pass += 1;
@@ -4480,6 +4509,10 @@ impl Agent {
             return GateEnd::Pass;
         }
         self.stat.gate_fail += 1;
+        let up = matches!((score, self.gate_score), (Some(s), Some(b)) if crate::git::better(s, b));
+        if score.is_some() && (up || self.gate_score.is_none()) {
+            self.gate_score = score;
+        }
         self.send(Ev::ToolDone { ok: false, summary: "gagal; dikembalikan ke model".into() });
         let all = failed.join("\n\n");
         let mut code = String::new();
@@ -4491,9 +4524,9 @@ impl Agent {
             }
         }
         if self.gate_mode == GateMode::Blind {
-            return GateEnd::Fail(BLIND.into());
+            return GateEnd::Fail(BLIND.into(), up);
         }
-        GateEnd::Fail(format!("{BLIND}\n{all}{code}"))
+        GateEnd::Fail(format!("{BLIND}\n{all}{code}"), up)
     }
 
     /// `--gate-cmd`: perintah pengguna di akhir giliran, juga tanpa file berubah. Ditulis pengguna sendiri, jadi tidak ditanya.

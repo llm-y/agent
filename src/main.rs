@@ -1,6 +1,7 @@
 mod agent;
 mod aktif;
 mod askpass;
+mod berkas;
 mod tanya;
 mod anthropic;
 mod api;
