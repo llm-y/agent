@@ -65,7 +65,10 @@ pub fn is_search(name: &str) -> bool {
 /// Permintaan tentang berita atau hal terkini (kategori `news` SearXNG, tool `berita`).
 pub fn news_wanted(text: &str) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?i)\b(berita|kabar|terkini|trending|tren|viral|headlines?|news|breaking)\b").unwrap()).is_match(text)
+    static SAPA: OnceLock<Regex> = OnceLock::new();
+    // "apa kabar" sapaan, "beri kabar" minta diberi tahu: bukan permintaan berita (uji-belajar 2026-12-27: menu SearXNG muncul).
+    let text = SAPA.get_or_init(|| Regex::new(r"(?i)\b(apa|beri|kasih|kirim)\s+kabar\b").unwrap()).replace_all(text, " ");
+    R.get_or_init(|| Regex::new(r"(?i)\b(berita|kabar|terkini|trending|tren|viral|headlines?|news|breaking)\b").unwrap()).is_match(&text)
 }
 
 /// Cara mengaktifkan pencarian web, untuk pengguna (UI) dan model (system prompt, tool).

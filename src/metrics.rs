@@ -150,7 +150,7 @@ pub fn write(t: &Turn, model: &str, flow: &str, end: &str, tokens: u64) {
 /// Ringkasan baris metrik terakhir (untuk `llmy lapor`): model, akhir, langkah, tool gagal, versi.
 pub fn last_line() -> Option<String> {
     let text = std::fs::read_to_string(file()?).ok()?;
-    let v: serde_json::Value = serde_json::from_str(text.lines().last()?).ok()?;
+    let v: serde_json::Value = text.lines().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v["flow"] != "belajar")?;
     Some(format!("{} {} langkah={} tool_gagal={} uji_gagal={} v{}", v["model"].as_str().unwrap_or("?"), v["end"].as_str().unwrap_or("?"),
         v["steps"], v["tool_fail"], v["gate_fail"], v["v"].as_str().unwrap_or("?")))
 }
@@ -166,6 +166,8 @@ pub fn cli() -> i32 {
         println!("Belum ada metrik ({}).{}", f.display(), if enabled() { "" } else { " LLMY_METRICS=off." });
         return 0;
     }
+    // Tinjauan skill (`belajar.rs`) bukan giliran pengguna: dihitung terpisah.
+    let (learn, rows): (Vec<Value>, Vec<Value>) = rows.into_iter().partition(|r| r["flow"] == "belajar");
     let mut models: Vec<String> = rows.iter().filter_map(|r| r["model"].as_str().map(String::from)).collect();
     models.sort();
     models.dedup();
@@ -185,6 +187,11 @@ pub fn cli() -> i32 {
         let rest: Vec<&Value> = rows.iter().filter(|r| r["effort_up"].as_u64().unwrap_or(0) == 0).collect();
         let n: u64 = up.iter().map(|r| r["effort_up"].as_u64().unwrap_or(0)).sum();
         println!("\nEffort otomatis: {} giliran naik ({n} kenaikan), selesai {:.0}%; giliran lain selesai {:.0}%.", up.len(), done(&up), done(&rest));
+    }
+    if !learn.is_empty() {
+        let n = |e: &str| learn.iter().filter(|r| r["end"] == e).count();
+        let tok: u64 = learn.iter().map(|r| r["tokens_total"].as_u64().unwrap_or(0)).sum();
+        println!("\nSkill: {} tinjauan sesi ({tok} token), {} usulan, {} disimpan, {} ditolak pengguna.", n("Usul") + n("Kosong") + n("Galat"), n("Usul"), n("Disimpan"), n("Ditolak"));
     }
     println!("\n{} giliran tercatat di {}", rows.len(), f.display());
     0

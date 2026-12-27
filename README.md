@@ -56,6 +56,11 @@ perintah yang dijalankan model. Proxy yang gagal tidak pernah diganti koneksi la
 Browser: tool `browser` lewat [ekstensi Chrome](https://ll.my.id/extensions/) llmy, dipasang dengan `/chrome`, `llmy chrome install`, atau
 ditawarkan saat permintaan butuh browser Anda; izin sendiri (`--allow browser`).
 
+Skill buatan sendiri: sesudah koreksi pengguna, skill yang dipakai lalu gagal, atau pekerjaan panjang yang sempat gagal, llmy meninjau sesi
+di latar dan mengusulkan skill baru atau perbaikan skill yang dipakai (juga yang dipasang dari katalog atau zip). Model mengusulkan, kode yang
+memeriksa dan menulis: perintah dan URL harus pernah muncul di sesi, tanpa kunci dan path lokal, versi lama disimpan. Ditanya dulu;
+`/skill belajar on|auto|off`, `/skill buatan|kembalikan|kunci|buka`, `LLMY_SKILL_BELAJAR` (di `-p` hanya `auto`).
+
 Desktop: tool `desktop` lewat [m0x](https://github.com/n0z0/m0x) (mouse, keyboard, tangkapan layar, `jiggle` penjaga layar), dipasang
 dengan `llmy m0x install` atau `/m0x`, izin sendiri (`--allow desktop`). GitHub: buat, isi, ubah, fork, clone, hapus repo lewat `gh` yang
 login dengan token Anda (panduan izin token per operasi di situs).

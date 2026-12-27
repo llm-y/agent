@@ -377,6 +377,7 @@ mod tests {
         assert_eq!(drop_stale_years("hasil pemilu 2024 terbaru", "berita pemilu 2024 terbaru", 2026), None);
         assert_eq!(drop_stale_years("2025", REQ, 2026), None);
         assert!(current(REQ) && current("versi terbaru tokio") && !current("perbaiki bug di main.rs"));
+        assert!(!current("halo, apa kabar?") && !current("beri kabar kalau selesai") && current("apa kabar terkini soal KRL") && current("kabar pasar saham"));
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(civil(20_425), (2025, 12, 3));
         assert_eq!(civil(11_016), (2000, 2, 29));

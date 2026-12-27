@@ -8,6 +8,7 @@ mod bib;
 mod review;
 mod job;
 mod bdi;
+mod belajar;
 mod chrome;
 mod desktop;
 mod cancel;
@@ -97,6 +98,8 @@ Pakai:
   llmy skill [daftar|cari <kata>|pasang <nama>... [-g]|hapus <nama>]  Agent Skills dari https://ll.my.id/skill ke
                            .agents/skills (-g: semua proyek); skill dari llm-y/instruction juga memasang instruksi intinya
                            (AGENTS.md bila belum ada). Di dalam llmy: /skill; ditawarkan bila permintaan cocok (LLMY_SKILL_OFFER=off)
+  llmy skill [buatan|belajar on|auto|off|kembalikan <nama>|kunci <nama>|buka <nama>]  skill yang dibuat dan diperbaiki llmy
+                           sendiri dari pekerjaan Anda (/skill belajar [petunjuk] di chat; LLMY_SKILL_BELAJAR=on|auto|off)
   llmy bib cek <file.bib>  periksa setiap entri ke Crossref, DataCite, OpenAlex, dan Scopus (bila kuncinya ada);
                            exit 1 bila ada yang belum terverifikasi
   llmy lapor [catatan]     tautan laporan bug siap kirim ke @buglaporbot (Telegram); isinya ditampilkan dulu.

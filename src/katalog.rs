@@ -254,12 +254,8 @@ pub fn import_local(src: &Path, cwd: &Path, global: bool) -> Result<String, Stri
             return Err(e);
         }
         let to = dir.join(&name);
-        let _ = fs::remove_dir_all(&to);
-        fs::rename(&part, &to).map_err(|e| {
-            let _ = fs::remove_dir_all(&part);
-            format!("{}: {e}", to.display())
-        })?;
-        Ok(format!("Terpasang: {name} ({})", to.display()))
+        let kept = swap(&part, &to)?;
+        Ok(format!("Terpasang: {name} ({}){kept}", to.display()))
     })();
     if cleanup {
         let _ = fs::remove_dir_all(&tmp);
@@ -268,7 +264,7 @@ pub fn import_local(src: &Path, cwd: &Path, global: bool) -> Result<String, Stri
 }
 
 /// Unduh semua berkas satu skill ke `dir/<nama>`, dicek sha256; yang lama diganti utuh hanya bila semua berhasil.
-fn fetch_skill(e: &Entry, dir: &Path) -> Result<PathBuf, String> {
+fn fetch_skill(e: &Entry, dir: &Path) -> Result<(PathBuf, &'static str), String> {
     if e.files.is_empty() || !e.files.iter().any(|(p, _)| p == "SKILL.md") {
         return Err(format!("{}: katalog tanpa SKILL.md", e.name));
     }
@@ -300,9 +296,23 @@ fn fetch_skill(e: &Entry, dir: &Path) -> Result<PathBuf, String> {
         return Err(x);
     }
     let to = dir.join(&e.name);
-    let _ = fs::remove_dir_all(&to);
-    fs::rename(&tmp, &to).map_err(|x| format!("{}: {x}", to.display()))?;
-    Ok(to)
+    let kept = swap(&tmp, &to)?;
+    Ok((to, kept))
+}
+
+/// Folder skill baru menggantikan yang lama. Isi yang sudah disesuaikan llmy (`belajar.rs`) disimpan dulu ke riwayat; hasil:
+/// keterangan untuk layar.
+fn swap(part: &Path, to: &Path) -> Result<&'static str, String> {
+    let kept = crate::belajar::before_reinstall(to);
+    if crate::belajar::locked(to) {
+        let _ = crate::belajar::lock(part);
+    }
+    let _ = fs::remove_dir_all(to);
+    fs::rename(part, to).map_err(|x| {
+        let _ = fs::remove_dir_all(part);
+        format!("{}: {x}", to.display())
+    })?;
+    Ok(if kept { "; versi yang disesuaikan llmy disimpan, kembalikan: llmy skill kembalikan <nama>" } else { "" })
 }
 
 /// Isi `SKILL.md` core untuk `AGENTS.md`: tanpa frontmatter dan tanpa catatan "dibangkitkan dari" di depannya.
@@ -350,15 +360,15 @@ pub fn install(cat: &[Entry], names: &[String], cwd: &Path, global: bool, agents
         }
     }
     for e in &want {
-        let p = fetch_skill(e, &dir)?;
-        done.lines.push(format!("Terpasang: {} ({})", e.name, p.display()));
+        let (p, kept) = fetch_skill(e, &dir)?;
+        done.lines.push(format!("Terpasang: {} ({}){kept}", e.name, p.display()));
     }
     for c in cores {
         // Core ke AGENTS.md: proyek belum punya instruksi dan isinya muat dibaca utuh.
         if agents && !global && !has_rules && done.agents.is_none() {
             let tmp = std::env::temp_dir().join(format!("llmy-core-{}", std::process::id()));
             let _ = fs::remove_dir_all(&tmp);
-            let p = fetch_skill(c, &tmp)?;
+            let (p, _) = fetch_skill(c, &tmp)?;
             let text = core_text(&fs::read_to_string(p.join("SKILL.md")).unwrap_or_default());
             let _ = fs::remove_dir_all(&tmp);
             if text.len() <= AGENTS_MAX {
@@ -375,8 +385,8 @@ pub fn install(cat: &[Entry], names: &[String], cwd: &Path, global: bool, agents
             done.lines.push(format!("Instruksi inti {} sudah ada di instruksi proyek", c.name));
             continue;
         }
-        let p = fetch_skill(c, &dir)?;
-        done.lines.push(format!("Terpasang: {} ({}, instruksi inti yang dirujuk)", c.name, p.display()));
+        let (p, kept) = fetch_skill(c, &dir)?;
+        done.lines.push(format!("Terpasang: {} ({}, instruksi inti yang dirujuk){kept}", c.name, p.display()));
     }
     Ok(done)
 }
@@ -426,7 +436,12 @@ const HELP: &str = "Pakai: llmy skill [daftar|cari <kata>|pasang <nama>|<folder>
   pasang    nama dari katalog, ATAU skill privat dari folder lokal / arsip .zip / .tar.gz (impor tanpa katalog).
             Ke .agents/skills di akar proyek (-g: ~/.agents/skills, semua proyek). Skill dari llm-y/instruction
             juga memasang instruksi intinya: ke AGENTS.md bila proyek belum punya AGENTS.md/CLAUDE.md, selain itu sebagai skill
-  hapus     buang folder skill (AGENTS.md tidak disentuh)";
+  hapus     buang folder skill (AGENTS.md tidak disentuh)
+Skill yang dibuat dan diperbaiki llmy sendiri:
+  buatan              daftar skill buatan llmy dan skill terpasang yang disesuaikannya
+  belajar on|auto|off tanya dulu (bawaan), simpan tanpa tanya, atau mati
+  kembalikan <nama>   versi sebelum perbaikan terakhir
+  kunci|buka <nama>   llmy tidak boleh / boleh mengubah skill itu";
 
 pub fn cli(args: &[String]) -> i32 {
     let global = args.iter().any(|a| a == "-g" || a == "--global");
@@ -446,6 +461,19 @@ pub fn cli(args: &[String]) -> i32 {
             None
         }
     };
+    let own: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+    if let Some(r) = crate::belajar::command(&own, &cwd) {
+        return match r {
+            Ok(s) => {
+                println!("{s}");
+                0
+            }
+            Err(e) => {
+                eprintln!("llmy skill: {e}");
+                1
+            }
+        };
+    }
     match sub {
         "daftar" | "list" | "ls" => {
             crate::skills::init(&cwd);

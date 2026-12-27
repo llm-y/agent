@@ -70,6 +70,8 @@ pub enum Ev {
     /// Jawaban akhir giliran ini berupa pertanyaan dengan pilihan bernomor (`tanya::parse`), tanpa file berubah: UI menawarkannya
     /// sebagai menu saat giliran selesai bila pengguna belum mengetik pesan berikutnya.
     Choices(Vec<(String, String)>),
+    /// Tinjauan latar menghasilkan usulan skill (`belajar.rs`): UI mengirim `Cmd::Learned` saat diam.
+    Learned,
     /// Buka menu `llmy setup` (dari menu `/api`: tambah provider).
     OpenSetup,
     Done,
@@ -116,6 +118,8 @@ pub enum Cmd {
     Chrome,
     /// `/skill [nama...|hapus nama]`: kosong = menu katalog.
     Skill(String),
+    /// Tampilkan atau simpan usulan skill yang siap.
+    Learned,
     /// `/proxy [off|ur [negara]|<alamat>]`: kosong = menu.
     Proxy(String),
 }
@@ -199,6 +203,12 @@ pub struct Agent {
     /// Skill baru di `.claude/skills` yang sudah ditandai ⚠ (sekali per folder per proses).
     skill_place_told: std::collections::HashSet<PathBuf>,
     undo: Vec<Undo>,
+    /// Skill dari pekerjaan sendiri (`belajar.rs`): awal catatan yang belum ditinjau, usulan yang siap, tinjauan latar yang jalan
+    /// (pembatal, awal catatannya, selesai), dan pemberitahuan sekali per proses.
+    learn_mark: usize,
+    learned: Arc<std::sync::Mutex<Option<crate::belajar::Ready>>>,
+    learn_run: Option<(Arc<Cancel>, usize, Arc<std::sync::atomic::AtomicBool>)>,
+    learn_told: bool,
     /// Catatan untuk model, ikut pesan pengguna berikutnya (mis. setelah `/undo`).
     note: Option<String>,
     /// Pemindaian folder terakhir, untuk melihat file yang diubah `bash`.
@@ -416,7 +426,7 @@ impl Agent {
             used: 0, counted: 0, ratio: 3.0, session: None,
             checks: vec![], verify_ok: false, vmem: verify::Memory::default(),
             flow: Flow::Loop, planner: None, fallback: vec![], snap: None, sub: false,
-            subagent: None, live_id: None, worked: 0, reviewers: vec![], review_spec: String::new(), eyes: vec![], eyes_spec: String::new(), eyes_warned: false, eyes_ready: false, turn_log: BTreeMap::new(), turn_git: Default::default(), turn_snap: None, lost_told: Default::default(), skill_place_told: Default::default(), undo: vec![], note: None, tree: None, gates: vec![], gate_ok: None,
+            subagent: None, live_id: None, worked: 0, reviewers: vec![], review_spec: String::new(), eyes: vec![], eyes_spec: String::new(), eyes_warned: false, eyes_ready: false, turn_log: BTreeMap::new(), turn_git: Default::default(), turn_snap: None, lost_told: Default::default(), skill_place_told: Default::default(), undo: vec![], learn_mark: 1, learned: Default::default(), learn_run: None, learn_told: false, note: None, tree: None, gates: vec![], gate_ok: None,
             touched: Default::default(), stat: Default::default(), readonly: false, gate_cmd: None, on_reject_continue: false, rejects: 0, switches: vec![], turn_model: String::new(),
             gate_mode: match crate::provider::env("LLMY_GATE").as_deref() {
                 Some("off") => GateMode::Off,
@@ -542,12 +552,15 @@ impl Agent {
     }
 
     pub fn serve(mut self, rx: Receiver<Cmd>) {
+        // Sesi yang dilanjutkan: giliran terakhirnya ikut, karena pesan pertama sering berupa koreksi atasnya.
+        self.learn_mark = self.msgs.iter().rposition(|m| m["role"] == "user" && !m["content"].as_str().unwrap_or("").starts_with("[llmy: ")).unwrap_or(self.msgs.len());
         self.replay();
         self.warn_remote();
         self.status();
         for cmd in rx {
             match cmd {
                 Cmd::User(s) => {
+                    self.learn_stop();
                     let Some(hook_note) = self.hooks_prompt(&s) else {
                         self.status();
                         self.send(Ev::Done);
@@ -565,6 +578,8 @@ impl Agent {
                     self.refresh_tools();
                     let s = self.skill_typed(s, hook_note);
                     let mut failed = false;
+                    let mut asked_skill = Some(user_part(&s).to_string()).filter(|u| crate::belajar::wanted(u));
+                    let watching = s.contains(crate::pantau::MARK);
                     let end = if self.flow == Flow::Bdi {
                         self.bdi(s);
                         self.last_end = "bdi".into();
@@ -606,6 +621,9 @@ impl Agent {
                     {
                         self.send(Ev::Choices(o));
                     }
+                    if self.turn_log.keys().any(|p| p.file_name().is_some_and(|f| f == "SKILL.md")) {
+                        asked_skill = None;
+                    }
                     self.touched.extend(self.turn_log.keys().cloned());
                     self.touched.extend(self.turn_git.iter().cloned());
                     if !self.turn_log.is_empty() || !self.turn_git.is_empty() {
@@ -625,7 +643,11 @@ impl Agent {
                             crate::web::HOW_TO_SEARCH
                         )));
                     }
+                    if end == "Done" && !watching {
+                        self.learn(asked_skill);
+                    }
                 }
+                Cmd::Learned => self.propose(),
                 Cmd::Undo => self.undo(),
                 Cmd::Lapor(note) => self.report(note, true),
                 Cmd::Searxng => self.install_searxng(),
@@ -635,6 +657,8 @@ impl Agent {
                 Cmd::Effort(r) => self.set_effort(r),
                 Cmd::Update(t) => self.update(t),
                 Cmd::Exit => {
+                    self.learn_stop();
+                    self.propose();
                     self.exit_memory();
                     self.hooks_end("prompt_input_exit");
                 }
@@ -671,6 +695,8 @@ impl Agent {
                 Cmd::Clear => {
                     self.hooks_end("clear");
                     (self.hooks_new, self.last_skill) = ("clear", None);
+                    self.learn_stop();
+                    self.learn_mark = 1;
                     self.msgs.truncate(1);
                     (self.used, self.counted) = (0, 0);
                     if let Some(s) = &mut self.session {
@@ -2618,6 +2644,9 @@ impl Agent {
             return match r {
                 Ok((text, summary)) => {
                     self.stat.skill += 1;
+                    if !self.sub {
+                        crate::belajar::used(args["name"].as_str().unwrap_or(""));
+                    }
                     self.send(Ev::ToolDone { ok: true, summary: summary.clone() });
                     (Output { text, summary, ok: true }, Step::Continue)
                 }
@@ -3160,6 +3189,7 @@ impl Agent {
                         self.send(Ev::Info(format!("Skill {n} ±{} token, context model {} token: pakai model dengan context lebih besar.", t.len() / 3, self.provider.ctx)));
                     }
                     self.stat.skill += 1;
+                    crate::belajar::used(&n);
                     self.last_skill = Some(n.clone());
                     note = format!("[llmy: the user ran the skill /{n}. Follow these instructions now; do not call skill for it again.]\n{t}{}{note}", if note.is_empty() { "" } else { "\n\n" });
                 }
@@ -3194,10 +3224,176 @@ impl Agent {
         }
     }
 
+    /// Hentikan tinjauan latar yang belum selesai: giliran pengguna didahulukan, catatannya ikut tinjauan berikutnya.
+    fn learn_stop(&mut self) {
+        if let Some((c, from, done)) = self.learn_run.take()
+            && !done.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            c.cancel();
+            self.learn_mark = self.learn_mark.min(from);
+        }
+    }
+
+    /// Tinjau pekerjaan sejak tinjauan terakhir: skill baru atau perbaikan skill yang dipakai (`belajar.rs`). `ask`: petunjuk pengguna
+    /// (diminta langsung, seluruh sesi, ditunggu); tanpa itu hanya bila layak dan, di mode interaktif, di latar.
+    fn learn(&mut self, ask: Option<String>) {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let mode = crate::belajar::mode(self.interactive);
+        if self.sub || (mode == crate::belajar::Mode::Off && ask.is_none()) || (!self.interactive && mode == crate::belajar::Mode::Off) {
+            return;
+        }
+        if self.learn_run.as_ref().is_some_and(|r| !r.2.load(SeqCst)) {
+            if ask.is_none() {
+                return;
+            }
+            self.learn_stop();
+        }
+        let from = if ask.is_some() { 1 } else { self.learn_mark.min(self.msgs.len()) };
+        let s = crate::belajar::session(&self.msgs, from, &self.cwd);
+        if ask.is_none() && !crate::belajar::due(&s) {
+            return;
+        }
+        if s.digest.trim().is_empty() {
+            return self.send(Ev::Info("Belum ada pekerjaan di sesi ini yang bisa dijadikan skill.".into()));
+        }
+        let Ok(dest) = crate::katalog::dest(&self.cwd, false) else { return };
+        crate::skills::init(&self.cwd);
+        let job = crate::belajar::job(&s, &crate::skills::list(), dest, ask.as_deref().unwrap_or(""));
+        self.learn_mark = self.msgs.len();
+        let mut p = self.subagent.clone().unwrap_or_else(|| self.provider.clone());
+        (p.think, p.temperature) = (false, Some(0.2));
+        p.set_tools(crate::detect::Tools::Native);
+        let mut turn = crate::metrics::Turn { start: Some(std::time::Instant::now()), ..Default::default() };
+        let log = |turn: &crate::metrics::Turn, model: &str, r: &Result<Option<crate::belajar::Ready>, String>| {
+            let end = match r {
+                Ok(Some(_)) => "Usul",
+                Ok(None) => "Kosong",
+                Err(_) => "Galat",
+            };
+            crate::metrics::write(turn, model, "belajar", end, turn.tokens_total);
+        };
+        if ask.is_some() || !self.interactive {
+            self.send(Ev::Tool { title: "tinjau sesi untuk skill · Esc lewati".into(), detail: vec![] });
+            let r = crate::belajar::review(&job, &mut p, &self.cancel, &mut turn);
+            log(&turn, &p.label(), &r);
+            let (ok, sum) = match &r {
+                Ok(Some(x)) => (true, format!("{} {}", if x.before.is_some() { "perbaikan" } else { "skill baru" }, x.name)),
+                Ok(None) => (true, "tidak ada yang perlu disimpan".into()),
+                Err(_) if self.cancel.is_set() => (false, "dilewati".into()),
+                Err(e) => (false, format!("gagal: {}", e.chars().take(160).collect::<String>())),
+            };
+            self.send(Ev::ToolDone { ok, summary: sum });
+            if let Ok(Some(x)) = r {
+                *self.learned.lock().unwrap_or_else(|e| e.into_inner()) = Some(x);
+                self.propose();
+            }
+            return;
+        }
+        if !std::mem::replace(&mut self.learn_told, true) {
+            self.send(Ev::Info(format!("Sesi ini ditinjau di latar ({}) untuk membuat atau memperbaiki skill. Matikan: /skill belajar off", p.label())));
+        }
+        let (cancel, done) = (Arc::new(Cancel::default()), Arc::new(AtomicBool::new(false)));
+        self.learn_run = Some((cancel.clone(), from, done.clone()));
+        let (slot, tx) = (self.learned.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let r = crate::belajar::review(&job, &mut p, &cancel, &mut turn);
+            if cancel.is_set() {
+                return;
+            }
+            log(&turn, &p.label(), &r);
+            if let Ok(Some(x)) = r {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(x);
+                let _ = tx.send(Ev::Learned);
+            }
+            done.store(true, SeqCst);
+        });
+    }
+
+    /// Usulan yang siap: diff ditampilkan, lalu ditanyakan (atau disimpan langsung di mode `auto`). Esc menunda sampai `/skill belajar`
+    /// atau `/exit`. Mode auto izin (Shift+Tab) tidak berlaku: skill adalah instruksi tetap untuk sesi berikutnya.
+    fn propose(&mut self) {
+        let Some(mut r) = self.learned.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let end = |r: &crate::belajar::Ready, e: &str| {
+            crate::metrics::write(&crate::metrics::Turn::default(), &r.name, "belajar", e, 0);
+        };
+        let new = r.before.is_none();
+        let kind = if new { "skill baru" } else if r.foreign { "sesuaikan skill terpasang" } else { "perbaiki skill" };
+        let mut detail: Detail = r.why.lines().map(|l| (' ', 0, l.to_string())).collect();
+        detail.extend(line_diff(r.before.as_deref().unwrap_or(""), &r.after).into_iter().take(90));
+        self.send(Ev::Tool { title: format!("{kind}: {}", r.name), detail });
+        if crate::belajar::mode(self.interactive) != crate::belajar::Mode::Auto {
+            let it = |l: &str, n: &str| (l.to_string(), n.to_string());
+            let mut items = vec![];
+            let mut acts = vec![];
+            if new {
+                items.extend([it("Simpan di proyek ini", ".agents/skills"), it("Simpan untuk semua proyek", "~/.agents/skills")]);
+                acts.extend(["save", "global"]);
+            } else {
+                items.push(it("Simpan perubahan", "versi lama bisa dikembalikan"));
+                acts.push("save");
+            }
+            items.extend([it("Selalu simpan sendiri", "skill berikutnya juga, tanpa tanya"), it("Jangan", "tidak diusulkan lagi"), it("Matikan fitur ini", "/skill belajar on menyalakan lagi")]);
+            acts.extend(["always", "no", "off"]);
+            let title = if new { format!("Simpan skill {}?", r.name) } else { format!("Ubah skill {}?", r.name) };
+            let act = match self.choose(&title, items, 0) {
+                Pick::Item(i) => acts[i],
+                Pick::Cancel | Pick::NoMenu => {
+                    self.send(Ev::ToolDone { ok: false, summary: "ditunda; /skill belajar menampilkannya lagi".into() });
+                    let mut g = self.learned.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.is_none() {
+                        *g = Some(r);
+                    }
+                    return;
+                }
+            };
+            match act {
+                "no" => {
+                    crate::belajar::reject(&r);
+                    end(&r, "Ditolak");
+                    return self.send(Ev::ToolDone { ok: false, summary: "tidak disimpan".into() });
+                }
+                "off" => {
+                    let e = crate::belajar::set_mode(crate::belajar::Mode::Off).err();
+                    end(&r, "Ditolak");
+                    return self.send(Ev::ToolDone { ok: false, summary: e.unwrap_or_else(|| "dimatikan; /skill belajar on menyalakan lagi".into()) });
+                }
+                "always" => {
+                    if let Err(e) = crate::belajar::set_mode(crate::belajar::Mode::Auto) {
+                        self.send(Ev::Info(format!("Pilihan \"selalu\" gagal disimpan: {e}")));
+                    }
+                }
+                "global" => match crate::katalog::dest(&self.cwd, true) {
+                    Ok(d) => r.dir = d.join(&r.name),
+                    Err(e) => return self.send(Ev::ToolDone { ok: false, summary: e }),
+                },
+                _ => {}
+            }
+        }
+        match crate::belajar::save(&r) {
+            Ok(p) => {
+                end(&r, "Disimpan");
+                let undo = if new { "hapus" } else { "kembalikan" };
+                self.send(Ev::ToolDone { ok: true, summary: format!("{} · batalkan: /skill {undo} {}", p.display(), r.name) });
+            }
+            Err(e) => self.send(Ev::ToolDone { ok: false, summary: format!("tidak disimpan: {e}") }),
+        }
+    }
+
     /// `/skill`: menu katalog (✓ = terpasang), `/skill <nama>...` dari katalog, `/skill <folder|zip>` impor privat lokal,
     /// `-g` ke `~/.agents/skills` (semua proyek), `/skill hapus <nama>`. Berlaku mulai pesan ini juga (`refresh_tools`).
     fn skill_command(&mut self, arg: &str) {
         let mut words: Vec<String> = arg.split_whitespace().map(str::to_string).collect();
+        if let Some(r) = crate::belajar::command(&words, &self.cwd) {
+            return self.send(match r {
+                Ok(s) => Ev::Info(s),
+                Err(e) => Ev::Error(format!("Skill: {e}")),
+            });
+        }
+        // `/skill belajar [petunjuk]`: tampilkan usulan yang tertunda, atau tinjau seluruh sesi sekarang.
+        if words.first().is_some_and(|w| w == "belajar") {
+            let waiting = self.learned.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            return if waiting && words.len() == 1 { self.propose() } else { self.learn(Some(words[1..].join(" "))) };
+        }
         // -g / --global: pasang/hapus di ~/.agents/skills (semua proyek), bukan proyek ini.
         let global = words.iter().any(|w| w == "-g" || w == "--global");
         words.retain(|w| w != "-g" && w != "--global");
@@ -4533,6 +4729,7 @@ impl Agent {
         if !o.context.is_empty() {
             after += &format!("\n\n[Context from the project's hooks]\n{}", o.context);
         }
+        self.learn_mark = 1;
         self.msgs.truncate(1);
         self.msgs.push(json!({"role":"user","content":format!("{SUMMARY}\n{asked}\n\nNotes (may be imprecise; check files when it matters):\n{sum}{changed}{after}")}));
         self.msgs.push(json!({"role":"assistant","content":"OK."}));

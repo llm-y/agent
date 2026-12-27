@@ -863,7 +863,7 @@ pub static LOOSE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 
 /// Edit longgar: baris `old` cocok dengan baris file bila isinya sama setelah spasi ujung dibuang
 /// dan selisih indentasinya sama untuk semua baris. Hasil None bila tidak ada atau lebih dari satu.
-fn loose_edit(src: &str, old: &str, new: &str) -> Option<Result<String, String>> {
+pub(crate) fn loose_edit(src: &str, old: &str, new: &str) -> Option<Result<String, String>> {
     let want: Vec<&str> = old.trim_end_matches(['\n', '\r']).split('\n').map(|l| l.trim_end_matches('\r')).collect();
     if want.iter().all(|l| l.trim().is_empty()) {
         return None;

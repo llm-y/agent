@@ -38,7 +38,7 @@ const COMMANDS: [(&str, &str); 27] = [
     ("/pdf", "pasang pembaca PDF (PDFium, ±8 MB) sekarang, tanpa admin"),
     ("/m0x", "pasang/perbarui m0x (mouse, keyboard, layar, jiggle) sekarang, tanpa admin"),
     ("/chrome", "pasang ekstensi Chrome llmy: model memakai browser Anda, hanya di grup tab llmy"),
-    ("/skill", "pasang skill: menu, /skill <nama> (katalog), /skill <folder|zip> (privat lokal), -g untuk semua proyek, /skill hapus <nama>"),
+    ("/skill", "pasang skill: menu, /skill <nama> (katalog), /skill <folder|zip> (privat lokal), -g untuk semua proyek, /skill hapus <nama>; buatan llmy: /skill belajar [petunjuk|on|auto|off], buatan, kembalikan|kunci|buka <nama>"),
     ("/think", "aktif/nonaktifkan thinking"),
     ("/effort", "tingkat usaha model: low…max, atau auto (naik saat kesulitan)"),
     ("/auto", "mode auto: setujui semua tanpa tanya (juga Shift+Tab)"),
@@ -458,6 +458,9 @@ struct Ui {
     /// Pilihan dari pertanyaan teks model (`Ev::Choices`); `offer` = giliran selesai, tampilkan menunya.
     choices: Option<Vec<(String, String)>>,
     offer_choices: bool,
+    /// Usulan skill (`belajar.rs`) siap: ditampilkan saat diam dan kotak ketik kosong. `learning`: menunya sedang diminta.
+    learned: bool,
+    learning: bool,
     #[allow(clippy::type_complexity)]
     question: Option<(String, Vec<(String, String)>, std::sync::mpsc::Sender<Option<Option<crate::setup::Reply>>>)>,
     /// Effort dari agent ("" = bawaan server, "auto:low", "high").
@@ -638,7 +641,7 @@ pub fn run(cwd: PathBuf, cancel: Arc<Cancel>, tx: Sender<Ev>, rx: Receiver<Ev>, 
         partial: String::new(), in_text: false, in_code: false, table: vec![], answer: String::new(), last_answer: String::new(),
         thought: 0, tool: None, status: (0, 1, String::new(), false),
         cwd, cancel: cancel.clone(), cmd, auto, quit: false, setup: false, task: String::new(),
-        title: title_on().then(String::new), model_menu: false, effort_menu: false, choose: None, question: None, secret: None, choices: None, offer_choices: false, effort: String::new(), base: String::new(), tele, need: None, exiting: false, asked: false, looping: false, turn_err: false,
+        title: title_on().then(String::new), model_menu: false, effort_menu: false, choose: None, question: None, secret: None, choices: None, offer_choices: false, learned: false, learning: false, effort: String::new(), base: String::new(), tele, need: None, exiting: false, asked: false, looping: false, turn_err: false,
     };
     if ui.title.is_some() && !cfg!(windows) {
         // Simpan judul asli (XTWINOPS push) agar bisa dipulihkan saat keluar.
@@ -708,6 +711,13 @@ impl Ui {
                 && let Some(o) = self.choices.take()
             {
                 self.run_choices(&rx, o)?;
+            }
+            if self.learned && !self.busy && !self.exiting && !self.quit && self.choices.is_none() && self.ed.buf.is_empty()
+                && !self.tele.as_ref().is_some_and(|t| t.active)
+            {
+                self.learned = false;
+                self.start(Cmd::Learned);
+                self.learning = true;
             }
             if self.exit_hint.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
                 self.exit_hint = None;
@@ -1376,6 +1386,7 @@ impl Ui {
             Ev::Need { need, why, reply } => self.need = Some((need, why, reply)),
             Ev::Choose { title, items, start, reply } => self.choose = Some((title, items, start, reply)),
             Ev::Choices(o) => self.choices = Some(o),
+            Ev::Learned => self.learned = true,
             Ev::Secret { prompt, cmd, attempt, reply } => self.secret = Some((prompt, cmd, attempt, reply)),
             Ev::Question { question, options, reply } => self.question = Some((question, options, reply)),
             Ev::OpenSetup => self.setup = true,
@@ -1423,6 +1434,7 @@ impl Ui {
             t.answered = false;
         }
         self.looping = false;
+        self.learning = false;
         self.turn_err = false;
         // Reset di sini, bukan di thread agent, supaya Esc tepat setelah Enter tidak hilang.
         self.cancel.reset();
@@ -1584,7 +1596,27 @@ impl Ui {
         self.erase();
         self.flush()?;
         let mut later = vec![];
-        let r = crate::setup::choose_menu(menu_keys(rx, &mut later), &title, &items, start);
+        // Menu usulan skill muncul sendiri: tombol 0,8 dtk pertama diabaikan, dan huruf berarti pengguna mulai mengetik pesan
+        // (menu ditutup, huruf masuk ke kotak ketik, usulan ditunda).
+        let typed = std::cell::RefCell::new(String::new());
+        let r = if self.learning {
+            let (mut inner, since, typed) = (menu_keys(rx, &mut later), Instant::now(), &typed);
+            crate::setup::choose_menu(Box::new(move |t| loop {
+                let e = inner(t)?;
+                let Some(crossterm::event::Event::Key(k)) = &e else { return Ok(e) };
+                match k.code {
+                    KeyCode::Char(c) if !c.is_ascii_digit() && !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        typed.borrow_mut().push(c);
+                        return Ok(Some(crossterm::event::Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))));
+                    }
+                    _ if since.elapsed() < Duration::from_millis(800) => {}
+                    _ => return Ok(e),
+                }
+            }), &title, &items, start)
+        } else {
+            crate::setup::choose_menu(menu_keys(rx, &mut later), &title, &items, start)
+        };
+        self.ed.insert(&typed.into_inner());
         (self.w, self.h) = size(terminal::size().unwrap_or((0, 0)));
         let _ = reply.send(Some(match r {
             Ok(i) => i,

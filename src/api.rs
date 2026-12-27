@@ -28,6 +28,8 @@ pub struct Config {
     pub fallback: Vec<String>,
     /// Peninjau (`review.rs`): "auto" atau daftar model dipisah koma.
     pub review: Option<String>,
+    /// Skill yang dibuat dan diperbaiki sendiri (`belajar.rs`): "auto", "off"; None = usulan ditanyakan.
+    pub skill_learn: Option<String>,
     /// Model vision pembantu (`vision.rs`): "lokal", "auto", "off", atau daftar model.
     pub vision: Option<String>,
     /// Kunci tool internet dari `llmy setup`, menurut nama env-nya (`TAVILY_API_KEY`, ...).
@@ -149,6 +151,7 @@ impl Config {
             plan: non_empty(&v["plan"]),
             fallback: v["fallback"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect(),
             review: non_empty(&v["review"]),
+            skill_learn: non_empty(&v["skill_learn"]),
             vision: non_empty(&v["vision"]),
             web: v["web"].as_object().into_iter().flatten().filter_map(|(k, s)| Some((k.clone(), non_empty(s)?))).collect(),
         };
@@ -201,6 +204,9 @@ impl Config {
         }
         if let Some(r) = &self.review {
             root["review"] = json!(r);
+        }
+        if let Some(s) = &self.skill_learn {
+            root["skill_learn"] = json!(s);
         }
         if let Some(v) = &self.vision {
             root["vision"] = json!(v);

@@ -89,7 +89,7 @@ fn similar(a: &str, b: &str) -> bool {
 }
 
 /// Memori masuk git dan dikirim ke model: jangan sampai memuat kunci atau sandi.
-fn secret(s: &str) -> bool {
+pub(crate) fn secret(s: &str) -> bool {
     let l = s.to_lowercase();
     if s.contains("-----BEGIN") {
         return true;
