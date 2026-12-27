@@ -212,8 +212,9 @@ fn find(cwd: &Path, name: &str) -> Option<PathBuf> {
 
 /// Sah bila lolos sebagai modul ES, atau (tanpa `import`/`export`) sebagai CommonJS. `node --check` saja salah dua arah: Node 22
 /// meloloskan .js ber-`export` yang rusak, Node 18/20 menolak yang sah bila package.json tanpa `"type": "module"` (proyek Jest/Babel;
-/// E24: llmy berhenti sesudah 4 "kegagalan" palsu). JSX di .js tidak bisa diperiksa node: dilewati. `[stdin]` diganti nama filenya.
-const JS_TAIL: &str = r#"; do if out=$(case "$f" in *.cjs) node --check "$f" 2>&1;; *) node --input-type=module --check < "$f" 2>&1;; esac); then continue; fi; case "$f" in *.cjs) ;; *) if ! grep -qE "^[[:space:]]*(export[[:space:]{*]|import[[:space:]]*[\"'{*[:alpha:]_\$])" "$f"; then out=$(node --check "$f" 2>&1) && continue; fi;; esac; case "$out" in *"Unexpected token '<'"*) grep -qE '</|/>' "$f" && continue;; esac; printf '%s\n' "$out" | sed "s|^\[stdin\]|$f|" | grep -v -e '^    at ' -e '^Node.js v'; exit 1; done"#;
+/// E24: llmy berhenti sesudah 4 "kegagalan" palsu). JSX di .js tidak bisa diperiksa node: dilewati. `case` tidak boleh di
+/// dalam `$( )`: sh macOS (bash 3.2) salah membacanya. `[stdin]` diganti nama filenya.
+const JS_TAIL: &str = r#"; do js() { case "$f" in *.cjs) node --check "$f" 2>&1;; *) node --input-type=module --check < "$f" 2>&1;; esac; }; out=$(js) && continue; case "$f" in *.cjs) ;; *) if ! grep -qE "^[[:space:]]*(export[[:space:]{*]|import[[:space:]]*[\"'{*[:alpha:]_\$])" "$f"; then out=$(node --check "$f" 2>&1) && continue; fi;; esac; case "$out" in *"Unexpected token '<'"*) grep -qE '</|/>' "$f" && continue;; esac; printf '%s\n' "$out" | sed "s|^\[stdin\]|$f|" | grep -v -e '^    at ' -e '^Node.js v'; exit 1; done"#;
 
 /// Pemeriksaan bawaan menurut berkas proyek. `custom`: dari `--verify`/`LLMY_VERIFY`
 /// (`off` mematikan).
@@ -747,7 +748,7 @@ mod tests {
             let f = d.join(nama);
             fs::write(&f, isi).unwrap();
             let o = std::process::Command::new("sh").arg("-c").arg(js.command(&[f]).unwrap()).current_dir(&d).output().unwrap();
-            let teks = String::from_utf8_lossy(&o.stdout).to_string();
+            let teks = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
             assert_eq!(o.status.success(), sah, "{nama}: {teks}");
             assert!(sah || teks.contains("SyntaxError") && teks.contains(nama), "{nama}: {teks}");
         }
