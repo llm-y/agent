@@ -1,0 +1,27 @@
+name: uji-chrome-os
+on:
+  workflow_dispatch:
+jobs:
+  uji:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo build
+      - run: pip install websocket-client
+      - shell: bash
+        run: npx -y @puppeteer/browsers install chrome@stable --path cft | tee cft.txt
+      - shell: bash
+        run: |
+          jalur=$(tail -1 cft.txt | cut -d' ' -f2- | tr -d '\r')
+          bin=target/debug/llmy; [ -f target/debug/llmy.exe ] && bin=target/debug/llmy.exe
+          python .github/uji-chrome-os.py "$bin" "$jalur"
