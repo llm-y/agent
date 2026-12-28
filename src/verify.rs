@@ -5,12 +5,14 @@
 //! llmy sendiri menjalankan pemeriksaan proyek; isi file yang terbukti gagal diingat dan
 //! ditolak bila ditulis lagi, sampai ada verifikasi yang lulus.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 /// Berhenti setelah sekian verifikasi gagal berturut-turut tanpa kemajuan.
 pub const MAX_STREAK: usize = 4;
+/// Batas verifikasi gagal beruntun walau galatnya selalu baru (E25: batas 4 memotong model yang masih bergerak, `nucleotide-codons` detik ke-79).
+pub const MAX_FAILED: usize = 12;
 const MAX_LINES: usize = 40;
 const MAX_BYTES: usize = 4_000;
 
@@ -227,7 +229,7 @@ pub fn detect(cwd: &Path, custom: Option<&str>) -> Vec<Check> {
     }
     let mut v = vec![];
     if let Some(d) = find(cwd, "Cargo.toml") {
-        v.push(plain("cargo check --quiet --all-targets --message-format short".into(), d, vec!["rs"], vec!["Cargo.toml"]));
+        v.push(plain("cargo check --quiet --all-targets".into(), d, vec!["rs"], vec!["Cargo.toml"]));
     }
     if let Some(d) = find(cwd, "go.mod") {
         v.push(plain("go build ./... && go vet ./...".into(), d, vec!["go"], vec!["go.mod"]));
@@ -408,9 +410,72 @@ fn error_lines(out: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Ukuran kasar banyaknya galat, untuk menilai kemajuan antar-verifikasi.
+/// Ukuran kasar banyaknya galat, untuk menilai kemajuan antar-verifikasi. Saran kompilator (`HELP`) bukan galat.
 pub fn weight(out: &str) -> usize {
-    error_lines(out).len()
+    error_lines(out).iter().filter(|l| !l.starts_with(HELP)).count()
+}
+
+const HELP: &str = "    = ";
+
+/// Keluaran lengkap rustc diringkas: satu baris per galat seperti `--message-format short`, ditambah sarannya. E25: format pendek membuang
+/// "consider changing this to be mutable: `mut f`", dan model berputar FnOnce -> Fn -> FnMut -> FnOnce sampai dihentikan.
+/// Keluaran lain (galat Cargo.toml, linker, bukan rustc) dikembalikan apa adanya.
+pub fn rustc_brief(out: &str) -> String {
+    static RE: std::sync::OnceLock<(regex_lite::Regex, regex_lite::Regex, regex_lite::Regex)> = std::sync::OnceLock::new();
+    let (at, label, patch) = RE.get_or_init(|| {
+        (
+            regex_lite::Regex::new(r"^\s*--> (.+:\d+:\d+)$").unwrap(),
+            regex_lite::Regex::new(r"^\s*\|.*\^+ (\S.*)$").unwrap(),
+            regex_lite::Regex::new(r"^\s*\d+ +[+~-] ").unwrap(),
+        )
+    });
+    let head = |l: &str| l.starts_with("error") || l.starts_with("warning");
+    let lines: Vec<&str> = out.lines().collect();
+    let mut v: Vec<String> = vec![];
+    let mut i = 0;
+    while i < lines.len() {
+        let end = (i + 1..lines.len()).find(|j| head(lines[*j])).unwrap_or(lines.len());
+        let block = &lines[i..end];
+        let place = block.iter().take(4).find_map(|l| at.captures(l)).map(|c| c[1].to_string());
+        let Some(place) = place.filter(|_| head(lines[i])) else {
+            v.extend(block.iter().map(|l| (*l).to_string()));
+            i = end;
+            continue;
+        };
+        let why = block.iter().find_map(|l| label.captures(l)).map_or(String::new(), |c| format!(": {}", &c[1]));
+        v.push(format!("{place}: {}{why}", lines[i]));
+        let mut helps = 0;
+        for (k, l) in block.iter().enumerate() {
+            let t = l.trim_start().trim_start_matches("= ");
+            if helps < 3 && t.starts_with("help: ") && !t.contains("--explain") {
+                helps += 1;
+                v.push(format!("{HELP}{t}"));
+                // Usulan perubahan: baris `7 + kode`/`7 - kode`, atau baris kode yang ditandai `+++`/`~~~` di bawahnya.
+                for (j, x) in block.iter().enumerate().skip(k + 1).take_while(|(_, x)| !x.trim_start().trim_start_matches("= ").starts_with("help: ")).take(12) {
+                    let mark = block.get(j + 1).is_some_and(|n| {
+                        let n = n.trim_start().trim_start_matches('|').trim();
+                        !n.is_empty() && n.chars().all(|c| matches!(c, '+' | '~' | ' '))
+                    });
+                    if patch.is_match(x) || (mark && x.contains(" | ")) {
+                        v.push(format!("{HELP}  {}", x.trim()));
+                    }
+                }
+            }
+        }
+        // Sisa blok terakhir: `[exit 101]` dari llmy.
+        v.extend(block.iter().filter(|l| l.starts_with("[exit")).map(|l| (*l).to_string()));
+        i = end;
+    }
+    v.join("\n")
+}
+
+/// Sidik galat untuk membedakan "galat yang sama lagi" dari "galat baru": tanpa angka (nomor baris bergeser) dan tanpa saran.
+fn mark(errors: &str) -> u64 {
+    let mut l: Vec<String> = errors.lines().filter(|l| !l.starts_with(HELP) && !l.starts_with("$ "))
+        .map(|l| l.chars().filter(|c| !c.is_ascii_digit()).collect()).collect();
+    l.sort();
+    l.dedup();
+    crate::sys::fnv(l.join("\n").as_bytes())
 }
 
 /// Pesan galat dulu, dipotong.
@@ -491,7 +556,12 @@ pub fn state_hash(path: &Path, content: &str) -> u64 {
 /// Isi file yang verifikasinya gagal, dan isi yang ditulis di langkah ini.
 #[derive(Default)]
 pub struct Memory {
-    failed: HashSet<u64>,
+    /// Isi yang gagal -> galat pertamanya.
+    failed: HashMap<u64, String>,
+    /// Sidik galat yang sudah muncul sejak terakhir lulus.
+    seen: HashSet<u64>,
+    /// Verifikasi gagal tanpa galat berkurang sejak terakhir lulus atau uji bertambah.
+    stall: usize,
     step: Vec<(PathBuf, u64)>,
     pub streak: usize,
     /// Banyaknya galat pada kegagalan terakhir.
@@ -502,7 +572,30 @@ pub struct Memory {
 
 impl Memory {
     pub fn tried(&self, path: &Path, content: &str) -> bool {
-        self.failed.contains(&state_hash(path, content))
+        self.failed.contains_key(&state_hash(path, content))
+    }
+
+    /// Galat yang dulu dihasilkan isi ini: model yang menulisnya lagi perlu diingatkan sebabnya.
+    pub fn why(&self, path: &Path, content: &str) -> &str {
+        self.failed.get(&state_hash(path, content)).map_or("", String::as_str)
+    }
+
+    /// Model tidak macet (uji yang lulus bertambah): hitungan mulai lagi.
+    pub fn progress(&mut self) {
+        (self.streak, self.stall) = (0, 0);
+    }
+
+    /// Berhenti? Galat yang sama berulang `MAX_STREAK` kali, atau `MAX_FAILED` kegagalan walau galatnya berganti. Hitungan dikosongkan.
+    pub fn stuck(&mut self) -> Option<String> {
+        let e = if self.streak >= MAX_STREAK {
+            format!("galat yang sama berulang {} kali", self.streak)
+        } else if self.stall >= MAX_FAILED {
+            format!("verifikasi gagal {} kali tanpa kemajuan", self.stall)
+        } else {
+            return None;
+        };
+        self.progress();
+        Some(e)
     }
 
     /// Jumlah tulisan di langkah ini yang belum diverifikasi.
@@ -528,8 +621,9 @@ impl Memory {
 
     pub fn passed(&mut self) {
         self.failed.clear();
+        self.seen.clear();
         self.step.clear();
-        self.streak = 0;
+        self.progress();
         self.last = None;
         self.errors.clear();
     }
@@ -543,20 +637,27 @@ impl Memory {
     /// yang sudah gagal tetap ditolak.
     pub fn rollback(&mut self) {
         self.step.clear();
-        self.streak = 0;
+        self.seen.clear();
+        self.progress();
         self.last = None;
         self.errors.clear();
     }
 
     /// `weight`: banyaknya galat. Refactor lintas file wajar gagal di tengah jalan; selama
-    /// galatnya berkurang, itu kemajuan dan hitungan mulai dari satu lagi.
-    pub fn failed(&mut self, weight: usize) {
-        self.failed.extend(self.step.drain(..).map(|(_, h)| h));
-        self.streak = match self.last {
-            Some(prev) if weight < prev => 1,
-            _ => self.streak + 1,
-        };
+    /// galatnya berkurang, itu kemajuan dan hitungan mulai dari satu lagi. Galat yang belum pernah muncul tidak menambah hitungan.
+    pub fn failed(&mut self, weight: usize, errors: &str) {
+        let first: String = errors.lines().filter(|l| !l.starts_with("$ ")).take(6).collect::<Vec<_>>().join("\n").chars().take(700).collect();
+        self.failed.extend(self.step.drain(..).map(|(_, h)| (h, first.clone())));
+        let new = self.seen.insert(mark(errors));
+        match self.last {
+            Some(prev) if weight < prev => self.streak = 1,
+            _ => {
+                self.streak = if new { self.streak.max(1) } else { self.streak + 1 };
+                self.stall += 1;
+            }
+        }
         self.last = Some(weight);
+        self.errors = errors.to_string();
     }
 
     /// Langkah tanpa verifikasi (tidak ada pemeriksaan yang cocok, atau dilewati).
@@ -707,23 +808,61 @@ mod tests {
         m.wrote(b, "2");
         m.wrote(a, "3");
         assert_eq!(m.changed(), vec![a.to_path_buf(), b.to_path_buf()]);
-        m.failed(5);
+        m.failed(5, "$ cargo check\na.rs:1:2: error: x");
         assert!(m.tried(a, "1") && m.tried(b, "2") && m.tried(a, "3") && !m.tried(b, "1"));
         assert_eq!((m.streak, m.changed().len()), (1, 0));
+        assert!(m.why(a, "3").contains("error: x") && m.why(b, "1").is_empty());
         m.wrote(a, "4");
-        m.failed(5);
+        m.failed(5, "a.rs:7:9: error: x"); // galat yang sama, barisnya bergeser
         assert_eq!(m.streak, 2);
-        m.failed(6);
+        m.failed(6, "a.rs:7:9: error: x");
         assert_eq!(m.streak, 3);
         // Galat berkurang: kemajuan.
-        m.failed(2);
+        m.failed(2, "a.rs:7:9: error: x");
         assert_eq!(m.streak, 1);
-        m.failed(2);
+        m.failed(2, "a.rs:7:9: error: x");
         assert_eq!(m.streak, 2);
         m.passed();
         assert!(!m.tried(a, "1") && !m.tried(a, "4") && m.streak == 0);
-        m.failed(9);
+        m.failed(9, "a.rs:7:9: error: x");
         assert_eq!(m.streak, 1);
+    }
+
+    #[test]
+    fn galat_baru_bukan_macet() {
+        let abc = |i: usize| ["satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "delapan", "sembilan", "sepuluh", "sebelas", "duabelas"][i];
+        // E25 nucleotide-codons: tiap langkah galatnya lain; dulu dihentikan pada kegagalan ke-4.
+        let mut m = Memory::default();
+        for i in 0..MAX_FAILED - 1 {
+            m.failed(1, &format!("a.rs:{i}:1: error: {}", abc(i)));
+            assert!(m.stuck().is_none(), "{i}");
+        }
+        m.failed(1, &format!("a.rs:1:1: error: {}", abc(11)));
+        assert!(m.stuck().is_some_and(|e| e.contains("12")) && m.stuck().is_none());
+        // Bolak-balik antara dua galat tetap macet.
+        let mut m = Memory::default();
+        let n = (0..20).take_while(|i| { m.failed(1, abc(i % 2)); m.stuck().is_none() }).count();
+        assert_eq!(n, 4);
+        // Uji yang lulus bertambah mengulang hitungan.
+        let mut m = Memory::default();
+        for _ in 0..3 { m.failed(1, "x"); }
+        m.progress();
+        m.failed(1, "x");
+        assert!(m.stuck().is_none());
+    }
+
+    #[test]
+    fn saran_rustc_ikut_diringkas() {
+        let out = "error[E0596]: cannot borrow `f` as mutable, as it is not declared as mutable\n --> src/lib.rs:3:28\n  |\n3 |     for i in input { r.push(f(i)); }\n  |                            ^ cannot borrow as mutable\n  |\nhelp: consider changing this to be mutable\n  |\n1 | pub fn map<T, U, F>(input: Vec<T>, mut f: F) -> Vec<U> {\n  |                                    +++\n\nerror[E0425]: cannot find type `HashMap` in this scope\n --> src/lib.rs:7:27\n  |\n7 | pub fn g() -> HashMap<i32,i32> { todo!() }\n  |               ^^^^^^^ not found in this scope\n  |\nhelp: consider importing this struct\n  |\n1 + use std::collections::HashMap;\n  |\n\nFor more information about an error, try `rustc --explain E0425`.\nerror: could not compile `h` (lib) due to 2 previous errors\n\n[exit 101]";
+        let b = rustc_brief(out);
+        assert!(b.starts_with("src/lib.rs:3:28: error[E0596]: cannot borrow `f` as mutable, as it is not declared as mutable: cannot borrow as mutable\n    = help: consider changing this to be mutable\n    =   1 | pub fn map<T, U, F>(input: Vec<T>, mut f: F)"), "{b}");
+        assert!(b.contains("src/lib.rs:7:27: error[E0425]") && b.contains("=   1 + use std::collections::HashMap;") && b.contains("[exit 101]"), "{b}");
+        assert!(!b.contains("^^^") && !b.contains("--explain"), "{b}");
+        assert_eq!(weight(&b), 4, "{b}"); // dua galat, ringkasan cargo, [exit]
+        assert_eq!(locations(&b, Path::new("/tidak-ada"), Path::new("/tidak-ada"), 2).len(), 0);
+        // Bukan rustc: apa adanya.
+        let toml = "error: failed to parse manifest at `/p/Cargo.toml`\n\nCaused by:\n  missing field";
+        assert_eq!(rustc_brief(toml), toml);
     }
 
     #[cfg(unix)]

@@ -24,6 +24,32 @@ const MAX_FAILS: usize = 8;
 /// Percobaan tambahan di gerbang uji selama jumlah uji yang lulus masih naik.
 const GATE_EXTRA: usize = 4;
 
+/// Tool "selesai" bawaan agent lain. Model yang dilatih dengannya memanggilnya walau tidak ada di skema (E25, Nemotron Lightning: 163 panggilan di
+/// 11 dari 120 jalan); dibalas "tool tidak ada", ia berputar sampai batas waktu padahal tugasnya sudah selesai.
+const FINISH: [&str; 9] = ["finish", "finish_task", "task_complete", "complete_task", "attempt_completion", "task_done", "mark_complete", "final_answer", "submit"];
+
+/// Panggilan `FINISH` yang tidak ada di skema dibuang dari jawaban: tanpa panggilan lain, giliran berakhir lewat gerbang seperti biasa. Jawaban tanpa teks
+/// memakai ringkasan di argumennya, yang dikembalikan untuk ditampilkan.
+fn finished(r: &mut crate::provider::Reply, tools: &Value) -> Option<String> {
+    let has = |n: &str| tools.as_array().is_some_and(|a| a.iter().any(|t| t["function"]["name"] == n));
+    let is = |c: &Value| c["function"]["name"].as_str().is_some_and(|n| FINISH.contains(&n) && !has(n));
+    let args = r.calls.iter().rev().find(|c| is(c)).map(|c| match &c["function"]["arguments"] {
+        Value::String(s) => tools::repair_args(s).unwrap_or_else(|| json!(s)),
+        v => v.clone(),
+    })?;
+    r.calls.retain(|c| !is(c));
+    // Blok asli masih memuat panggilan itu.
+    (r.blocks, r.parts) = (None, None);
+    if !r.calls.is_empty() || !r.content.trim().is_empty() {
+        return None;
+    }
+    let text = |k: &str| args[k].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
+    let t = ["summary", "result", "answer", "message", "text", "output", "task"].iter().find_map(|k| text(k))
+        .or_else(|| args.as_object()?.values().filter_map(Value::as_str).map(str::trim).max_by_key(|t| t.len()).filter(|t| !t.is_empty()).map(String::from))?;
+    r.content.clone_from(&t);
+    Some(t)
+}
+
 /// Periode (2–4) bila ekor jejak berupa urutan yang sama diulang 3 kali, dan bukan satu panggilan saja
 /// (panggilan identik berturut-turut sudah ditolak `MAX_REPEAT`).
 fn cycle(trail: &[u64]) -> Option<usize> {
@@ -1804,7 +1830,7 @@ impl Agent {
                     let _ = tx.send(Ev::Think(thought));
                 }
             });
-            let r = match r {
+            let mut r = match r {
                 Ok(r) => r,
                 Err(e) => {
                     // Simpan teks yang sudah terlihat agar riwayat sesuai layar.
@@ -1842,6 +1868,9 @@ impl Agent {
             }
             if let Some(n) = &r.note {
                 self.send(Ev::Info(n.clone()));
+            }
+            if let Some(t) = finished(&mut r, &self.tools) && !quiet {
+                self.send(Ev::Text(t));
             }
             if r.tokens > 0 {
                 let sent = bytes(&self.msgs) + self.schema_bytes + r.content.len() + r.thinking.len() + r.reasoning.len();
@@ -2138,10 +2167,8 @@ impl Agent {
                 }
                 self.push(m);
             }
-            if self.vmem.streak >= verify::MAX_STREAK {
-                let n = self.vmem.streak;
-                self.vmem.streak = 0;
-                return self.stuck(format!("Berhenti: verifikasi gagal {n} kali berturut-turut tanpa kemajuan. Ketik \"lanjutkan\" atau beri arahan lain."));
+            if let Some(why) = self.vmem.stuck() {
+                return self.stuck(format!("Berhenti: {why}. Ketik \"lanjutkan\" atau beri arahan lain."));
             }
             // 3 dan 6 tool gagal berturut-turut (MAX_FAILS 8 menghentikan giliran).
             if fails == 0 {
@@ -2731,7 +2758,7 @@ impl Agent {
             && !p.memory
             && self.vmem.tried(path, new)
         {
-            let e = "this exact file content already failed verification; do not write it again. Read the errors and make a different fix";
+            let e = format!("this exact file content already failed verification; do not write it again. Make a different fix. It failed with:\n{}", self.vmem.why(path, new));
             self.send(Ev::Tool { title: p.title.clone(), detail: vec![] });
             self.send(Ev::ToolDone { ok: false, summary: "isi ini sudah gagal diverifikasi".into() });
             return (Output::err(e), Step::Continue);
@@ -4423,7 +4450,7 @@ impl Agent {
             r.scored(s);
         }
         if self.turn_best.map_or(s.1 == 0, |b| crate::git::better(s, b)) {
-            self.vmem.streak = 0;
+            self.vmem.progress();
         }
         if self.turn_best.is_none_or(|b| crate::git::better(s, b)) {
             self.turn_best = Some(s);
@@ -4609,7 +4636,10 @@ impl Agent {
         }
         let (mut failed, mut ran, mut gone, mut weight) = (vec![], vec![], vec![], 0);
         for (i, cmd) in &run {
-            let o = tools::run_check(cmd, 300, &self.checks[*i].dir, self.provider.ctx, &self.cancel);
+            let mut o = tools::run_check(cmd, 300, &self.checks[*i].dir, self.provider.ctx, &self.cancel);
+            if !o.ok && cmd.starts_with("cargo ") {
+                o.text = verify::rustc_brief(&o.text);
+            }
             if self.cancel.is_set() {
                 self.vmem.skip();
                 self.send(Ev::ToolDone { ok: false, summary: "dibatalkan".into() });
@@ -4643,8 +4673,7 @@ impl Agent {
             return Some(format!("\n\n[llmy check passed: {}]", ran.join("; ")));
         }
         self.stat.check_fail += 1;
-        self.vmem.failed(weight);
-        self.vmem.errors = failed.join("\n\n");
+        self.vmem.failed(weight, &failed.join("\n\n"));
         let n = self.vmem.streak;
         self.send(Ev::ToolDone { ok: false, summary: format!("gagal ({n}/{}){missing}", verify::MAX_STREAK) });
         // Potongan kode di lokasi galat: model kecil tidak perlu membaca file lagi.
@@ -5061,6 +5090,29 @@ fn detail(p: &Prepared) -> Detail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finish_mengakhiri_giliran() {
+        let tools = json!([{"type":"function","function":{"name":"read"}}]);
+        let call = |n: &str, a: Value| json!({"function":{"name":n,"arguments":a}});
+        let r = |c: &str, calls: Vec<Value>| crate::provider::Reply { content: c.into(), calls, ..Default::default() };
+        // Ringkasan di argumen jadi jawaban (juga argumen berupa teks JSON).
+        for a in [json!({"summary":"Semua uji lulus."}), json!("{\"task\":\"Semua uji lulus.\"}"), json!({"x":"Semua uji lulus."})] {
+            let mut x = r("", vec![call("finish", a)]);
+            assert_eq!(finished(&mut x, &tools).as_deref(), Some("Semua uji lulus."));
+            assert!(x.calls.is_empty() && x.content == "Semua uji lulus.");
+        }
+        // Sudah ada teks (sudah tampil), panggilan kosong, dan bersama tool lain.
+        let mut x = r("Selesai.", vec![call("finish", json!({"summary":"lain"}))]);
+        assert!(finished(&mut x, &tools).is_none() && x.calls.is_empty() && x.content == "Selesai.");
+        let mut x = r("", vec![call("task_complete", json!({}))]);
+        assert!(finished(&mut x, &tools).is_none() && x.calls.is_empty());
+        let mut x = r("", vec![call("read", json!({"path":"a"})), call("finish", json!({"summary":"s"}))]);
+        assert!(finished(&mut x, &tools).is_none() && x.calls.len() == 1);
+        // Tool bernama sama yang memang ada, dan tool lain, tidak disentuh.
+        let mut x = r("", vec![call("submit", json!({}))]);
+        assert!(finished(&mut x, &json!([{"function":{"name":"submit"}}])).is_none() && x.calls.len() == 1);
+    }
 
     #[test]
     fn galat_context_dikenali() {

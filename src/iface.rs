@@ -106,8 +106,18 @@ pub fn check(path: &Path, old: &str, new: &str) -> Option<String> {
         return None;
     }
     let mut parts = vec![];
+    // Rust: definisinya masih ada tetapi `pub`-nya hilang (E25 robot-name: "removed or renamed" diabaikan model 8 kali).
+    let private: Vec<String> = if path.extension().is_some_and(|e| e == "rs") {
+        let d = crate::bdi::defs_in("x.rs", new);
+        o.names.keys().filter(|k| !n.names.contains_key(*k) && d.iter().any(|(_, _, m)| m == *k)).cloned().collect()
+    } else {
+        vec![]
+    };
+    if !private.is_empty() {
+        parts.push(format!("no longer public, add `pub` again: {}", private.iter().take(6).map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ")));
+    }
     let removed: Vec<&str> = o.names.iter()
-        .filter(|(k, v)| n.names.get(*k).map_or(0, Vec::len) < v.len())
+        .filter(|(k, v)| n.names.get(*k).map_or(0, Vec::len) < v.len() && !private.contains(k))
         .map(|(k, _)| k.as_str()).collect();
     if !removed.is_empty() {
         let more = if removed.len() > 6 { format!(" and {} more", removed.len() - 6) } else { String::new() };
@@ -115,7 +125,7 @@ pub fn check(path: &Path, old: &str, new: &str) -> Option<String> {
     }
     let changed: Vec<String> = o.names.iter()
         .filter_map(|(k, v)| match (v.as_slice(), n.names.get(k).map(Vec::as_slice)) {
-            ([a], Some([b])) if !a.is_empty() && !b.is_empty() && a != b => Some(format!("`{a}` -> `{b}`")),
+            ([a], Some([b])) if !a.is_empty() && !b.is_empty() && a != b && !a.contains("???") => Some(format!("`{a}` -> `{b}`")),
             _ => None,
         })
         .take(3).collect();
@@ -140,6 +150,15 @@ mod tests {
 
     fn c(p: &str, a: &str, b: &str) -> Option<String> {
         check(Path::new(p), a, b)
+    }
+
+    #[test]
+    fn pub_hilang_disebut_dan_stub_tanpa_tipe_dilewati() {
+        let m = c("a.rs", "pub struct Robot;\n", "struct Robot {\n    n: String,\n}\n").unwrap();
+        assert!(m.contains("add `pub` again: `Robot`") && !m.contains("removed"), "{m}");
+        assert!(c("a.rs", "pub struct Robot;\n", "pub struct Lain;\n").unwrap().contains("removed or renamed: `Robot`"));
+        // Exercism menulis `???` di stub: signature itu memang harus diganti.
+        assert!(c("a.rs", "pub fn map(i: Vec<i32>, _f: ???) -> Vec<i32> {\n}\n", "pub fn map<F>(i: Vec<i32>, f: F) -> Vec<i32> {\n}\n").is_none());
     }
 
     #[test]
