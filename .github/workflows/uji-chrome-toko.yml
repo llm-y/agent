@@ -1,0 +1,46 @@
+name: uji-chrome-toko
+on:
+  workflow_dispatch:
+    inputs:
+      lama:
+        description: versi llmy lama
+        default: v0.76.1
+      build:
+        description: "ya = uji build commit ini, bukan rilis publik"
+        default: "tidak"
+jobs:
+  uji:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install websocket-client
+      - if: inputs.build == 'ya'
+        run: cargo build
+      # Chrome bermerek menolak --load-extension: ekstensi store dipasang lewat kebijakan browser.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $k = 'HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist'
+          New-Item -Force $k | Out-Null
+          Set-ItemProperty $k -Name 1 -Value 'kpamhfnakgbaojabbocmpfamdlmfohon;https://clients2.google.com/service/update2/crx'
+      - if: runner.os == 'Linux'
+        run: |
+          sudo mkdir -p /etc/opt/chrome/policies/managed
+          echo '{"ExtensionInstallForcelist":["kpamhfnakgbaojabbocmpfamdlmfohon;https://clients2.google.com/service/update2/crx"]}' | sudo tee /etc/opt/chrome/policies/managed/llmy.json
+      - shell: bash
+        run: |
+          chrome=/usr/bin/google-chrome
+          [ "$RUNNER_OS" = Windows ] && chrome='C:\Program Files\Google\Chrome\Application\chrome.exe'
+          bin=
+          if [ '${{ inputs.build }}' = ya ]; then bin=target/debug/llmy; [ "$RUNNER_OS" = Windows ] && bin='target\debug\llmy.exe'; fi
+          python .github/uji-chrome-toko.py "$chrome" '${{ inputs.lama }}' "$bin"
