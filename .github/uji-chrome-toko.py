@@ -98,7 +98,9 @@ class Browser:
                     if (sampai and s and sampai in s) or time.time() > akhir:
                         return lihat
             except (OSError, websocket.WebSocketException, KeyError) as e:
-                lihat.append(f"({type(e).__name__})") if f"({type(e).__name__})" not in lihat else None
+                g = f"({type(e).__name__}: {str(e)[:200]})"
+                if g not in lihat:
+                    lihat.append(g)
             finally:
                 if t:
                     try:

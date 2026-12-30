@@ -33,10 +33,11 @@ jobs:
           $k = 'HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist'
           New-Item -Force $k | Out-Null
           Set-ItemProperty $k -Name 1 -Value 'kpamhfnakgbaojabbocmpfamdlmfohon;https://clients2.google.com/service/update2/crx'
+          Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Google\Chrome' -Name DeveloperToolsAvailability -Value 1 -Type DWord
       - if: runner.os == 'Linux'
         run: |
           sudo mkdir -p /etc/opt/chrome/policies/managed
-          echo '{"ExtensionInstallForcelist":["kpamhfnakgbaojabbocmpfamdlmfohon;https://clients2.google.com/service/update2/crx"]}' | sudo tee /etc/opt/chrome/policies/managed/llmy.json
+          echo '{"DeveloperToolsAvailability":1,"ExtensionInstallForcelist":["kpamhfnakgbaojabbocmpfamdlmfohon;https://clients2.google.com/service/update2/crx"]}' | sudo tee /etc/opt/chrome/policies/managed/llmy.json
       - shell: bash
         run: |
           chrome=/usr/bin/google-chrome
