@@ -611,7 +611,9 @@ impl Provider {
             && (matches!(e.status, 408 | 409 | 429 | 500..=599)
                 || e.status == 0 && self.remote().is_some()
                 // Terhubung lalu putus atau diam di tengah jawaban: diulang juga untuk server lokal (gagal terhubung tidak).
-                || e.status == 0 && (e.msg.contains("terputus sebelum jawaban") || e.msg.contains("diam terlalu lama")))
+                || e.status == 0 && (e.msg.contains("terputus sebelum jawaban") || e.msg.contains("diam terlalu lama"))
+                // Galat server di dalam aliran 200 (`data: {"error":...}`), juga lewat gateway lokal (E25, 2026-12-28: NVIDIA sesudah 600 dtk).
+                || e.status == 0 && ["internal server error", "overloaded"].iter().any(|c| e.msg.to_lowercase().contains(c)))
     }
 
     fn explain(&self, e: Fail) -> String {
