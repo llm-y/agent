@@ -191,8 +191,13 @@ finally:
     b.tutup()
 
 print("\n== 5. ekstensi dipasang lebih dulu, llmy didaftarkan 3 menit kemudian ==", flush=True)
-exe3 = exe2 if WIN else EXE
-lari([exe3, "chrome", "remove"], env)
+exe3, env = EXE, {}  # folder data yang sama dengan yang diwarisi browser
+if build:
+    EXE.unlink()
+    shutil.copy(build, EXE)
+else:
+    pasang()
+lari([exe3, "chrome", "remove"])
 b = Browser("tiga", 9343)
 if BAWAAN:
     (Path.home() / BAWAAN / "NativeMessagingHosts").mkdir(parents=True, exist_ok=True)
