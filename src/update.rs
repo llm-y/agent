@@ -219,7 +219,7 @@ fn place(tag: &str, name: &str, tmp: &Path, dir: &Path, exe: &Path) -> Result<St
     if let Some(f) = state() {
         let _ = std::fs::write(f, serde_json::json!({"checked": now(), "latest": tag}).to_string());
     }
-    Ok(format!("{ver} terpasang di {}; versi lama disimpan (llmy update --rollback). Berlaku saat llmy dibuka lagi.", exe.display()))
+    Ok(format!("{ver} terpasang di {}; versi lama disimpan (llmy update --rollback). Berlaku saat llmy dibuka lagi.", crate::chrome::plain(exe).display()))
 }
 
 /// Singkirkan versi lama. Di Windows berkas yang masih berjalan (host ekstensi yang dinyalakan browser sebelum pembaruan terakhir) tidak bisa

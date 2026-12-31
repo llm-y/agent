@@ -442,7 +442,7 @@ fn host_exe() -> Option<PathBuf> {
 
 /// Path tanpa awalan `\\?\` hasil `canonicalize` di Windows: browser menjalankan host lewat `cmd.exe`, yang tidak mengenalnya. Host tidak pernah
 /// jalan dan browser hanya menyebut "Error when communicating with the native messaging host" (laporan pengguna 2026-12-28).
-fn plain(p: &std::path::Path) -> PathBuf {
+pub fn plain(p: &std::path::Path) -> PathBuf {
     let t = p.to_string_lossy();
     match t.strip_prefix(r"\\?\UNC\") {
         Some(r) => PathBuf::from(format!(r"\\{r}")),
