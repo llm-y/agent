@@ -210,7 +210,7 @@ fn place(tag: &str, name: &str, tmp: &Path, dir: &Path, exe: &Path) -> Result<St
             return Err("binary baru tidak bisa dijalankan di mesin ini; pembaruan dibatalkan".into());
         }
     };
-    let _ = std::fs::remove_file(&old);
+    clear(&old);
     std::fs::rename(exe, &old).map_err(|e| format!("tidak bisa memindahkan binary lama: {e}"))?;
     if let Err(e) = std::fs::rename(&new, exe) {
         let _ = std::fs::rename(&old, exe);
@@ -220,6 +220,20 @@ fn place(tag: &str, name: &str, tmp: &Path, dir: &Path, exe: &Path) -> Result<St
         let _ = std::fs::write(f, serde_json::json!({"checked": now(), "latest": tag}).to_string());
     }
     Ok(format!("{ver} terpasang di {}; versi lama disimpan (llmy update --rollback). Berlaku saat llmy dibuka lagi.", exe.display()))
+}
+
+/// Singkirkan versi lama. Di Windows berkas yang masih berjalan (host ekstensi yang dinyalakan browser sebelum pembaruan terakhir) tidak bisa
+/// dihapus atau ditimpa, tetapi bisa diganti nama; sisanya dihapus pada pembaruan berikutnya.
+fn clear(old: &Path) {
+    let Some(dir) = old.parent() else { return };
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if f.file_name().to_string_lossy().starts_with(".llmy.lama-") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+    if std::fs::remove_file(old).is_err() && old.exists() {
+        let _ = std::fs::rename(old, dir.join(format!(".llmy.lama-{}{}", std::process::id(), std::env::consts::EXE_SUFFIX)));
+    }
 }
 
 /// Kembalikan binary sebelum pembaruan terakhir.

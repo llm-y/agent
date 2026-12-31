@@ -399,6 +399,7 @@ fn main() {
     if raw_args.get(1).is_some_and(|a| a.starts_with("chrome-extension://")) {
         std::process::exit(chrome::host());
     }
+    chrome::repair();
     // Proxy (proxy.rs) sebelum thread atau subperintah apa pun: --proxy/LLMY_PROXY ditulis ke variabel standar untuk proses anak.
     let early_proxy = raw_args.iter().position(|a| a == "--proxy").and_then(|i| raw_args.get(i + 1).cloned());
     if let Err(e) = proxy::apply(early_proxy.as_deref()) {
@@ -484,9 +485,6 @@ fn main() {
     let cancel = Arc::new(Cancel::default());
     let (tx, rx) = channel();
     let interactive = o.prompt.is_none();
-    if cfg!(windows) && interactive {
-        chrome::repair();
-    }
     if interactive && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         die("mode interaktif butuh terminal; pakai -p <prompt>");
     }

@@ -228,6 +228,8 @@ pub struct Agent {
     turn_snap: Option<String>,
     /// File yang sudah dilaporkan "isi lama tidak tersimpan" (sekali per sesi: generator yang dijalankan ulang tidak mengulang pesan).
     lost_told: std::collections::HashSet<PathBuf>,
+    /// Sudah diberi tahu bahwa Chrome ada di komputer lain (SSH).
+    chrome_told: bool,
     /// Skill baru di `.claude/skills` yang sudah ditandai ⚠ (sekali per folder per proses).
     skill_place_told: std::collections::HashSet<PathBuf>,
     undo: Vec<Undo>,
@@ -460,7 +462,7 @@ impl Agent {
             used: 0, counted: 0, ratio: 3.0, session: None,
             checks: vec![], verify_ok: false, vmem: verify::Memory::default(),
             flow: Flow::Loop, planner: None, fallback: vec![], snap: None, sub: false,
-            subagent: None, live_id: None, worked: 0, reviewers: vec![], review_spec: String::new(), eyes: vec![], eyes_spec: String::new(), eyes_warned: false, eyes_ready: false, turn_log: BTreeMap::new(), turn_git: Default::default(), turn_snap: None, lost_told: Default::default(), skill_place_told: Default::default(), undo: vec![], learn_mark: 1, learned: Default::default(), learn_run: None, learn_told: false, note: None, tree: None, gates: vec![], gate_ok: None,
+            subagent: None, live_id: None, worked: 0, reviewers: vec![], review_spec: String::new(), eyes: vec![], eyes_spec: String::new(), eyes_warned: false, eyes_ready: false, turn_log: BTreeMap::new(), turn_git: Default::default(), turn_snap: None, lost_told: Default::default(), chrome_told: false, skill_place_told: Default::default(), undo: vec![], learn_mark: 1, learned: Default::default(), learn_run: None, learn_told: false, note: None, tree: None, gates: vec![], gate_ok: None,
             touched: Default::default(), stat: Default::default(), readonly: false, gate_cmd: None, on_reject_continue: false, rejects: 0, switches: vec![], turn_model: String::new(),
             gate_mode: match crate::provider::env("LLMY_GATE").as_deref() {
                 Some("off") => GateMode::Off,
@@ -698,6 +700,7 @@ impl Agent {
                 }
                 Cmd::Tectonic => self.install_tectonic(),
                 Cmd::Chrome if crate::chrome::connected() => self.send(Ev::Info("Ekstensi Chrome sudah tersambung.".into())),
+                Cmd::Chrome if crate::chrome::remote().is_some() => self.send(Ev::Info(crate::chrome::remote().unwrap_or_default())),
                 Cmd::Chrome if !crate::chrome::supported() => {
                     self.send(Ev::Info(format!("Tidak menemukan Chrome, Chromium, Brave, atau Edge di komputer ini. Ekstensi: {}", crate::chrome::store_url())));
                 }
@@ -3549,6 +3552,14 @@ impl Agent {
             self.offer(Need::Key("WOS_API_KEY"), "permintaan menyebut Web of Science, kunci belum ada");
         }
         let browser = crate::chrome::wanted(user);
+        if browser
+            && !self.chrome_told
+            && let Some(t) = crate::chrome::remote()
+            && !crate::chrome::connected()
+        {
+            self.chrome_told = true;
+            self.send(Ev::Info(t));
+        }
         if browser && crate::chrome::missing() {
             self.offer(Need::Chrome, "permintaan memakai browser Anda");
         }
@@ -3588,7 +3599,7 @@ impl Agent {
     fn missing_key(&self, c: &Value, o: &Output) -> Option<(crate::setup::Need, String)> {
         use crate::setup::Need;
         let name = c["function"]["name"].as_str()?;
-        if name == "browser" && !o.ok && crate::chrome::supported() && crate::chrome::unreachable(&o.text) {
+        if name == "browser" && !o.ok && crate::chrome::supported() && crate::chrome::remote().is_none() && crate::chrome::unreachable(&o.text) {
             return Some((Need::Chrome, "belum tersambung (browser tertutup?)".into()));
         }
         if !matches!(name, "openalex" | "bibtex") {

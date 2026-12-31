@@ -351,7 +351,7 @@ pub fn connected() -> bool {
 
 /// Belum siap dipakai: dasar tawaran `Need::Chrome` di awal giliran.
 pub fn missing() -> bool {
-    supported() && !fresh() && !connected()
+    supported() && remote().is_none() && !fresh() && !connected()
 }
 
 /// Galat tool `browser` yang bisa diatasi pengguna dengan memasang ekstensi atau membuka browser.
@@ -434,8 +434,9 @@ fn open_store() -> bool {
 fn host_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let name = exe.file_name()?.to_string_lossy().into_owned();
-    let name = name.strip_suffix(" (deleted)").unwrap_or(&name);
-    let now = exe.with_file_name(name.replacen(".llmy.lama", "llmy", 1));
+    // `.llmy.lama`, atau `.llmy.lama-<pid>` bila yang lama masih dipakai browser (update.rs).
+    let now = if name.starts_with(".llmy.") { format!("llmy{}", std::env::consts::EXE_SUFFIX) } else { name.trim_end_matches(" (deleted)").into() };
+    let now = exe.with_file_name(now);
     now.canonicalize().ok().map(|p| plain(&p))
 }
 
@@ -449,16 +450,37 @@ fn plain(p: &std::path::Path) -> PathBuf {
     }
 }
 
-/// Pendaftaran dari llmy <= v0.76.1 di Windows memuat path itu: ditulis ulang tanpa menunggu `llmy chrome install`. Registry menunjuk
-/// berkas yang sama, dan browser membacanya setiap kali menyambung.
+/// Pendaftaran lama dibetulkan di setiap `llmy` dijalankan, tanpa menunggu `llmy chrome install`: path berawalan `\\?\` (<= v0.76.1 di Windows)
+/// dan ID Web Store yang belum diizinkan (< v0.74.2). Juga oleh `--version`, yang dijalankan `llmy update` versi lama dan installer: sesudah
+/// memperbarui, ekstensi langsung tersambung (terbukti gagal di Chrome asli, 2026-12-31). Browser membaca berkas ini setiap kali menyambung.
 pub fn repair() {
     for (f, m) in manifests() {
-        if m["path"].as_str().is_some_and(|p| p.starts_with(r"\\?\"))
-            && let Some(exe) = host_exe()
-        {
-            let _ = std::fs::write(&f, serde_json::to_string_pretty(&manifest(&exe)).unwrap_or_default());
+        if let Some(m) = repaired(&m) {
+            let _ = std::fs::write(&f, serde_json::to_string_pretty(&m).unwrap_or_default());
         }
     }
+}
+
+/// Isi yang sudah dibetulkan; None = tidak ada yang salah. Path tetap menunjuk berkas yang sama: binary yang menjalankan ini bisa saja
+/// salinan sementara milik `llmy update`.
+fn repaired(m: &Value) -> Option<Value> {
+    let mut new = m.clone();
+    new["path"] = json!(plain(std::path::Path::new(m["path"].as_str()?)).to_string_lossy());
+    let list = new["allowed_origins"].as_array_mut()?;
+    if ext_id() == EXT_ID {
+        list.extend(origins().into_iter().map(Value::from).filter(|o| !m["allowed_origins"].as_array().is_some_and(|v| v.contains(o))));
+    }
+    (new != *m).then_some(new)
+}
+
+/// llmy ini dipakai lewat SSH tanpa layar: Chrome pengguna ada di komputer lain, dan browser hanya bisa menjalankan llmy di komputernya sendiri.
+pub fn remote() -> Option<String> {
+    let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    if !set("SSH_CONNECTION") || (!cfg!(windows) && (set("DISPLAY") || set("WAYLAND_DISPLAY"))) {
+        return None;
+    }
+    Some("llmy ini berjalan di komputer jarak jauh (SSH). Ekstensi hanya bisa tersambung ke llmy di komputer tempat Chrome berjalan: \
+          pasang dan buka llmy di komputer itu, lalu ketik /chrome di sana.".into())
 }
 
 /// Manifest host yang terdaftar: (berkas, isi).
@@ -627,6 +649,9 @@ pub fn cli(args: &[String]) -> i32 {
                           Atau tanpa store: buka chrome://extensions, nyalakan Developer mode, Load unpacked, pilih\n  {f}\n\
                           Sudah pernah? Tekan tombol muat ulang ekstensi llmy di sana. ID-nya: {}\n\n\
                           Pakai salah satu saja (hapus yang lain), lalu buka ulang browser.", store_url(), ext_id());
+                if let Some(t) = remote() {
+                    println!("\n{t}");
+                }
                 0
             }
             Err(e) => {
@@ -648,7 +673,14 @@ pub fn cli(args: &[String]) -> i32 {
             }
             match call("tabs", &json!({}), 5) {
                 Ok(v) => println!("ekstensi: tersambung, {} tab di grup llmy", v["tabs"].as_array().map_or(0, Vec::len)),
-                Err(e) => println!("ekstensi: tidak tersambung ({e})"),
+                Err(e) => {
+                    println!("ekstensi: tidak tersambung ({e})");
+                    match remote() {
+                        Some(t) => println!("{t}"),
+                        None if installed() => println!("Buka Chrome, klik ikon llmy, tekan Sambung ulang. Ikonnya tidak ada? Pasang dari\n  {}", store_url()),
+                        None => {}
+                    }
+                }
             }
             0
         }
@@ -804,6 +836,17 @@ mod tests {
         assert_eq!(m["allowed_origins"], json!([format!("chrome-extension://{EXT_ID}/"), format!("chrome-extension://{STORE_ID}/")]));
         assert_ne!(token(), token());
         assert_eq!(token().len(), 32);
+    }
+
+    #[test]
+    fn pendaftaran_lama_dibetulkan() {
+        let own = format!("chrome-extension://{EXT_ID}/");
+        let old = json!({"name": HOST, "path": r"\\?\C:\Users\Siti N\llmy.exe", "allowed_origins": [own, "chrome-extension://lain/"]});
+        let new = repaired(&old).unwrap();
+        assert_eq!(new["path"], r"C:\Users\Siti N\llmy.exe");
+        assert_eq!(new["allowed_origins"], json!([own, "chrome-extension://lain/", format!("chrome-extension://{STORE_ID}/")]));
+        assert_eq!(repaired(&new), None);
+        assert_eq!(repaired(&Value::Null), None);
     }
 
     #[test]
