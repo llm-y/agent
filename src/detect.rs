@@ -109,6 +109,7 @@ impl Provider {
         }
         let known = load(&self.id());
         self.echo = known["reasoning"] == true;
+        self.no_effort |= known["effort"] == false;
         if self.tools != Tools::Auto {
             return;
         }
@@ -118,7 +119,11 @@ impl Provider {
             None if self.kind == Kind::Ollama || self.official() => {}
             None => {
                 on(Delta::Work("Memeriksa dukungan tool"));
+                // Tanpa effort dan thinking: server yang menolaknya (Cohere, sebagian model Cloudflare) membalas 400, sehingga pemeriksaan
+                // tidak pernah selesai dan diulang tiap sesi (2027-01-01, sejak effort auto jadi bawaan).
+                let set = (self.effort.take(), std::mem::take(&mut self.think));
                 let d = decide(self, cancel);
+                (self.effort, self.think) = set;
                 if !cancel.is_set() {
                     match d {
                         Some("text") => self.use_text(on),

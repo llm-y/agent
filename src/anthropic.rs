@@ -146,14 +146,15 @@ fn body(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode) -> Value {
     if let Some(e) = p.effort_sent() {
         b["output_config"] = json!({"effort": e});
     }
-    if p.think {
+    let think = p.think && !p.no_adaptive;
+    if think {
         b["thinking"] = json!({"type":"adaptive","display":"summarized"});
     }
     if p.no_think {
         b["thinking"] = json!({"type":"disabled"});
     }
     // Suhu tidak boleh bersama thinking.
-    if let (Some(t), false) = (p.temperature, p.think) {
+    if let (Some(t), false) = (p.temperature, think) {
         b["temperature"] = json!(t);
     }
     if official && has_fallback(&p.model) {

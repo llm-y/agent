@@ -135,10 +135,10 @@ Opsi:
                        CA tambahan: LLMY_CA_CERT atau SSL_CERT_FILE (PEM)
       --tools <cara>   auto (bawaan), native, atau text: tool lewat teks, untuk server
                        tanpa tool calling. auto mencoba native dulu (env LLMY_TOOLS)
-      --think          tampilkan/aktifkan thinking
-      --effort <e>     usaha model: low, medium, high, xhigh, max (Ollama: gpt-oss saja),
-                       atau auto: mulai low, naik saat uji/tool gagal atau berputar
-                       (Ollama: thinking dinyalakan). env LLMY_EFFORT
+      --effort <e>     usaha model, thinking ikut menyala: low, medium, high, xhigh, max;
+                       auto (bawaan sesi interaktif): mulai low, naik saat uji/tool gagal
+                       atau berputar; off (bawaan -p): bawaan server. Model tanpa tingkat
+                       (Ollama selain gpt-oss, NVIDIA): hanya thinking. env LLMY_EFFORT
   -c, --continue       lanjutkan sesi terakhir di folder ini
   -r, --resume <id>    lanjutkan sesi tertentu
       --sessions       daftar sesi di folder ini
@@ -318,10 +318,11 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
             "--sessions" => o.list = true,
             "--no-session" => o.save = false,
             "--tools" => tools = val()?,
+            // Tidak didokumentasikan lagi (thinking mengikuti --effort); tetap diterima agar skrip lama jalan.
             "--think" => think = true,
             "--effort" => {
                 let e = val()?;
-                if !["low", "medium", "high", "xhigh", "max", "auto"].contains(&e.as_str()) {
+                if !["low", "medium", "high", "xhigh", "max", "auto", "off"].contains(&e.as_str()) {
                     return Err(format!("--effort tidak mengenal `{e}`"));
                 }
                 effort = Some(e);
@@ -374,6 +375,10 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
     if let Some(r) = rules {
         rules::set(&r)?;
     }
+    // Sesi interaktif: effort otomatis (pengguna 2027-01-01). `-p` tetap bawaan server.
+    if effort.is_none() && !think && o.prompt.is_none() {
+        effort = Some("auto".into());
+    }
     effort = effort.filter(|e| e != "off");
     o.effort_auto = effort.as_deref() == Some("auto");
     o.flow = agent::Flow::parse(&flow).ok_or(format!("--mode tidak mengenal `{flow}` (loop atau bdi)"))?;
@@ -385,7 +390,8 @@ fn parse() -> Result<(Opts, impl FnOnce() -> Result<Provider, String>), String> 
     // Dibuat belakangan: `--sessions` tidak butuh kunci API.
     Ok((o, move || {
         let mut p = Provider::with_options(&model, url, api_key, ctx, Default::default())?;
-        (p.think, p.effort) = (think, effort.filter(|e| e != "auto"));
+        p.effort = effort.filter(|e| e != "auto");
+        p.think = think || p.effort.is_some();
         p.set_tools(tools);
         Ok(p)
     }))
@@ -532,6 +538,9 @@ fn main() {
     // Model vision pembantu: dicari saat pertama dibutuhkan (model utama tidak bisa melihat dan tool butuh gambar).
     agent.eyes_spec = o.vision.clone().unwrap_or_default();
     agent.effort_auto = o.effort_auto;
+    if o.effort_auto {
+        agent.effort_reset();
+    }
     agent.gate_cmd = o.gate_cmd.clone();
     agent.on_reject_continue = o.on_reject.unwrap_or(o.gate_cmd.is_some());
     let (ctx, crx) = channel();

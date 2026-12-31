@@ -1720,13 +1720,13 @@ fn question_loop(scr: &mut Screen, options: &[(String, String)]) -> Result<Optio
 /// `/effort` tanpa argumen: tingkat effort. Hasil: argumen untuk `/effort`.
 pub fn effort_menu(keys: Keys, current: &str) -> Result<Option<String>, String> {
     const OPS: [(&str, &str); 7] = [
+        ("auto", "bawaan: mulai low, naik saat uji/tool gagal"),
         ("low", "cepat, hemat token"),
         ("medium", "seimbang"),
         ("high", "berpikir lebih lama"),
         ("xhigh", "Claude dan OpenAI resmi; server lain = high"),
         ("max", "Claude saja; lainnya = tertinggi yang diterima"),
-        ("auto", "mulai low, naik saat uji/tool gagal atau berputar"),
-        ("off", "bawaan server"),
+        ("off", "tidak diatur llmy, ikut bawaan server"),
     ];
     let mut scr = Screen { out: std::io::stderr(), drawn: 0, keys };
     let items: Vec<Item> = OPS
@@ -1734,7 +1734,7 @@ pub fn effort_menu(keys: Keys, current: &str) -> Result<Option<String>, String> 
         .map(|(l, n)| Item { label: format!("{l:<6}"), note: if *l == current { format!("● aktif · {n}") } else { n.to_string() } })
         .collect();
     let at = OPS.iter().position(|(l, _)| *l == current).unwrap_or(0);
-    let r = pick_at(&mut scr, "Tingkat effort", "↑↓ pilih · Enter pakai · Esc batal", &items, false, at);
+    let r = pick_at(&mut scr, "Tingkat effort (thinking ikut menyala)", "↑↓ pilih · Enter pakai · Esc batal", &items, false, at);
     scr.draw(&[]);
     Ok(r?.map(|i| OPS[i].0.to_string()))
 }

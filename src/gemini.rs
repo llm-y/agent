@@ -131,7 +131,8 @@ fn body(p: &Provider, msgs: &[Value], tools: &Value, mode: Mode) -> Value {
     if p.no_think {
         cfg["thinkingConfig"] = json!({"thinkingBudget": 0});
     } else {
-        if p.think {
+        // Model yang menolak effort (mis. Gemma) juga menolak `includeThoughts`.
+        if p.think && !p.no_effort {
             cfg["thinkingConfig"] = json!({"includeThoughts": true});
         }
         // `/effort` (W09, 2026-12-06): `thinkingLevel` diterima Gemini 3.x dan 2.5 Flash, token penalaran naik low < medium < high

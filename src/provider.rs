@@ -80,6 +80,8 @@ pub struct Provider {
     pub effort: Option<String>,
     /// Server menolak tingkat effort (400 yang menyebut effort): tidak dikirim lagi untuk model ini.
     pub no_effort: bool,
+    /// Claude tanpa thinking adaptif (mis. Haiku 4.5; `capabilities` di /v1/models atau 400): `thinking` tidak dikirim.
+    pub no_adaptive: bool,
     pub tools: Tools,
     /// Tool lewat teks, untuk server yang tidak meneruskan `tools`.
     pub text_tools: bool,
@@ -333,6 +335,7 @@ impl Provider {
             think: false,
             effort: None,
             no_effort: false,
+            no_adaptive: false,
             tools: Tools::Auto,
             text_tools: false,
             echo: false,
@@ -500,6 +503,7 @@ impl Provider {
         let mut owned: Option<Vec<Value>> = None;
         let mut attempt = 0;
         let _w = Waiting::new(self.label());
+        let refused = self.no_effort;
         loop {
             Waiting::attempt(attempt);
             // Teks yang sudah tampil tidak boleh diulang; thinking atau tool call yang belum selesai boleh (server macet di tengah).
@@ -511,6 +515,11 @@ impl Provider {
             };
             let e = match self.once(m, tools, mode, cancel, &mut tap) {
                 Ok(mut r) => {
+                    // Baru pasti bila permintaan yang sama berhasil tanpa effort; diingat per server dan model.
+                    if self.no_effort && !refused {
+                        self.learn("effort", false.into());
+                        on(Delta::Note("Server menolak tingkat effort; effort tidak dikirim untuk model ini."));
+                    }
                     r.stripped = owned.is_some();
                     return Ok(r);
                 }
@@ -529,6 +538,10 @@ impl Provider {
             }
             if self.adapt(&e, on) {
                 continue;
+            }
+            // Tetap ditolak tanpa effort: sebabnya lain, effort boleh dikirim lagi.
+            if matches!(e.status, 400 | 422) {
+                self.no_effort = refused;
             }
             let wait = e.retry_after.unwrap_or(1 << attempt);
             if !self.retryable(&e) || attempt >= RETRIES || wait > 60 {
@@ -564,10 +577,14 @@ impl Provider {
         // Model tanpa reasoning menolak `reasoning_effort` (Groq llama: "not supported with this model"), server lain dengan
         // pesan apa saja ("unrecognized argument"); gpt-oss lama di Ollama bisa menolak `think` berupa teks. 400 apa pun
         // selagi effort terkirim -> diulang sekali tanpa effort; kecuali yang jelas soal riwayat thinking.
-        let other = e.msg.contains("reasoning_content") || self.kind == Kind::Anthropic && e.msg.contains("thinking");
+        let other = e.msg.contains("reasoning_content") || self.kind == Kind::Anthropic && e.msg.contains("thinking") || crate::agent::ctx_overflow(&e.msg).is_some();
         if matches!(e.status, 400 | 422) && self.effort_sent().is_some() && !other {
             self.no_effort = true;
-            on(Delta::Note("Server menolak tingkat effort; effort tidak dikirim untuk model ini."));
+            return true;
+        }
+        // Claude lama (Haiku 4.5) menolak `thinking: adaptive`; Claude baru menolak `disabled`, jadi field-nya tidak dikirim sama sekali.
+        if e.status == 400 && self.kind == Kind::Anthropic && self.think && !self.no_adaptive && e.msg.contains("adaptive") {
+            self.no_adaptive = true;
             return true;
         }
         let about = match self.kind {
@@ -642,6 +659,9 @@ impl Provider {
                 self.probed = true;
                 let path = format!("/v1/models/{}", self.model);
                 if let Ok(v) = self.get_json(&path, cancel) {
+                    let can = &v["capabilities"];
+                    self.no_effort |= can["effort"]["supported"] == false;
+                    self.no_adaptive |= can["thinking"]["supported"] == false || can["thinking"]["types"]["adaptive"]["supported"] == false;
                     if let Some(n) = v["max_tokens"].as_u64().filter(|n| *n >= 1024) {
                         self.max_out = n.min(64_000);
                     }
@@ -730,28 +750,40 @@ impl Provider {
         match self.kind {
             Kind::Anthropic | Kind::Gemini => true,
             Kind::OpenAi => vision_name(&self.model),
-            Kind::Ollama => {
-                static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, bool>>> = std::sync::Mutex::new(None);
-                let key = format!("{}\n{}", self.base, self.model);
-                if let Some(v) = SEEN.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&key).copied())) {
-                    return v;
-                }
-                let mut raw = String::new();
-                let body = serde_json::json!({"model": self.model}).to_string();
-                let headers = self.headers().unwrap_or_default();
-                let req = Req { base: &self.base, method: "POST", path: "/api/show", headers: &headers, body: &body };
-                let ok = http::request(&req, &Cancel::default(), &mut |l| {
-                    raw.push_str(l);
-                    Ok(())
-                });
-                let v = ok.is_ok()
-                    && serde_json::from_str::<Value>(&raw).ok().is_some_and(|j| j["capabilities"].as_array().is_some_and(|c| c.iter().any(|x| x == "vision")));
-                if let Ok(mut m) = SEEN.lock() {
-                    m.get_or_insert_with(std::collections::HashMap::new).insert(key, v);
-                }
-                v
-            }
+            Kind::Ollama => self.ollama_can("vision") == Some(true),
         }
+    }
+
+    /// Kemampuan model Ollama dari `/api/show` (di-cache per server+model); None = tidak dilaporkan.
+    fn ollama_can(&self, what: &str) -> Option<bool> {
+        type Seen = std::collections::HashMap<String, Option<Vec<String>>>;
+        static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+        let has = |c: &Option<Vec<String>>| c.as_ref().map(|c| c.iter().any(|x| x == what));
+        let key = format!("{}\n{}", self.base, self.model);
+        if let Some(v) = SEEN.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&key).map(has))) {
+            return v;
+        }
+        let mut raw = String::new();
+        let body = serde_json::json!({"model": self.model}).to_string();
+        let headers = self.headers().unwrap_or_default();
+        let req = Req { base: &self.base, method: "POST", path: "/api/show", headers: &headers, body: &body };
+        let ok = http::request(&req, &Cancel::default(), &mut |l| {
+            raw.push_str(l);
+            Ok(())
+        });
+        let caps = ok.ok().and_then(|_| serde_json::from_str::<Value>(&raw).ok()).and_then(|j| {
+            Some(j["capabilities"].as_array()?.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>())
+        });
+        let v = has(&caps);
+        if let Ok(mut m) = SEEN.lock() {
+            m.get_or_insert_with(Default::default).insert(key, caps);
+        }
+        v
+    }
+
+    /// Thinking bisa dinyalakan; false hanya bila Ollama melaporkan model ini tidak bisa.
+    pub fn can_think(&self) -> bool {
+        self.kind != Kind::Ollama || self.ollama_can("thinking") != Some(false)
     }
 
     /// Daftar model dari provider ini. Dukungan tool tidak dilaporkan, jadi semua ditampilkan.

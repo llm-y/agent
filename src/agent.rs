@@ -115,7 +115,6 @@ pub enum Cmd {
     Compact,
     Model(Option<String>),
     Api(String),
-    Think,
     Memory,
     /// Simpan langsung tanpa lewat model.
     Remember(String),
@@ -750,11 +749,6 @@ impl Agent {
                         self.send(if stop { Ev::Info("Dihentikan.".into()) } else { Ev::Error(format!("Gagal meringkas: {e}")) });
                     }
                 }
-                Cmd::Think => {
-                    self.provider.think = !self.provider.think;
-                    let s = if self.provider.think { "aktif" } else { "nonaktif" };
-                    self.send(Ev::Info(format!("Thinking {s}.")));
-                }
                 Cmd::Memory => self.send(Ev::Info(memory::show(&self.cwd))),
                 Cmd::Remember(s) => self.remember(&s),
                 Cmd::Model(want) => self.model(want),
@@ -1380,6 +1374,7 @@ impl Agent {
         let now = match self.provider.effort_mode() {
             Effort::Levels(_) => self.provider.effort_sent().unwrap_or("").to_string(),
             Effort::Toggle if self.effort_auto => (if self.provider.think { "thinking" } else { "low" }).to_string(),
+            Effort::Toggle if self.provider.think => self.provider.effort.clone().unwrap_or_default(),
             _ => String::new(),
         };
         match (self.effort_auto, now.is_empty()) {
@@ -1389,15 +1384,19 @@ impl Agent {
         }
     }
 
-    /// Effort otomatis: setiap pesan pengguna mulai dari tingkat terendah.
-    fn effort_reset(&mut self) {
+    /// Thinking mengikuti effort (pengguna 2027-01-01: satu setelan saja). Effort otomatis: setiap pesan pengguna mulai dari tingkat
+    /// terendah; model tanpa tingkat (Ollama, NVIDIA) mulai tanpa thinking. Effort pilihan pengguna: thinking nyala.
+    pub fn effort_reset(&mut self) {
         use crate::provider::Effort;
         if !self.effort_auto {
+            if self.provider.effort.is_some() {
+                self.provider.think = self.provider.can_think();
+            }
             return;
         }
         match self.provider.effort_mode() {
-            Effort::Levels(_) => self.provider.effort = Some("low".into()),
-            Effort::Toggle => self.provider.think = false,
+            Effort::Levels(_) => (self.provider.effort, self.provider.think) = (Some("low".into()), true),
+            Effort::Toggle => (self.provider.effort, self.provider.think) = (None, false),
             Effort::None => {}
         }
     }
@@ -1420,7 +1419,7 @@ impl Agent {
                 self.provider.effort = Some(EFFORTS[n].into());
                 format!("effort {}", EFFORTS[n])
             }
-            Effort::Toggle if !self.provider.think && !self.provider.no_think => {
+            Effort::Toggle if !self.provider.think && !self.provider.no_think && self.provider.can_think() => {
                 self.provider.think = true;
                 "thinking dinyalakan".into()
             }
@@ -1439,11 +1438,11 @@ impl Agent {
                 l if l.is_empty() => "bawaan server".to_string(),
                 l => l,
             };
-            return self.send(Ev::Info(format!("Effort: {now}. /effort low|medium|high|xhigh|max, /effort auto (mulai low, naik saat uji gagal, tool gagal, atau berputar), /effort off.")));
+            return self.send(Ev::Info(format!("Effort: {now}. /effort low|medium|high|xhigh|max, /effort auto (mulai low, naik saat uji gagal, tool gagal, atau berputar), /effort off. Thinking mengikuti effort.")));
         };
         match want.as_str() {
             "off" => {
-                (self.effort_auto, self.provider.effort) = (false, None);
+                (self.effort_auto, self.provider.effort, self.provider.think) = (false, None, false);
                 self.send(Ev::Info("Effort: bawaan server.".into()));
             }
             "auto" => {
@@ -1455,16 +1454,18 @@ impl Agent {
                     Effort::Toggle => "thinking mati tiap pesan, dinyalakan",
                     Effort::None => "belum berlaku untuk model ini (tidak menerima effort), berlaku bila pindah model; naik",
                 };
-                self.send(Ev::Info(format!("Effort otomatis: {how} saat uji proyek gagal, 3 tool gagal berturut-turut, atau panggilan berputar. Belum terbukti lebih baik (E19).")));
+                self.send(Ev::Info(format!("Effort otomatis: {how} saat uji proyek gagal, 3 tool gagal berturut-turut, atau panggilan berputar.")));
             }
             w if EFFORTS.contains(&w) => {
                 (self.effort_auto, self.provider.effort) = (false, Some(w.to_string()));
+                self.effort_reset();
                 let note = match self.provider.effort_mode() {
                     Effort::Levels(_) if self.provider.effort_sent() != Some(EFFORTS.iter().find(|e| **e == w).copied().unwrap_or("")) => {
                         format!("Effort {w}; {model} menerima paling tinggi {}, jadi dikirim {0}.", self.provider.effort_sent().unwrap_or("high"))
                     }
                     Effort::Levels(_) => format!("Effort {w}."),
-                    Effort::Toggle => format!("{model} tidak punya tingkat effort, hanya thinking nyala/mati (/think). Effort {w} dipakai bila pindah model."),
+                    Effort::Toggle if self.provider.think => format!("Effort {w}: {model} tidak punya tingkat effort, jadi thinking dinyalakan."),
+                    Effort::Toggle => format!("{model} tidak mendukung thinking maupun tingkat effort; effort {w} dipakai bila pindah model."),
                     Effort::None => format!("Server {model} menolak tingkat effort; effort {w} dipakai bila pindah model."),
                 };
                 self.send(Ev::Info(note));
@@ -1572,6 +1573,7 @@ impl Agent {
             }
             Some(p) if list.contains(&p.model) => {
                 self.provider = p;
+                self.effort_reset();
                 (self.used, self.counted) = (0, 0);
                 self.send(Ev::Info(format!("Model sekarang {}.", self.provider.label())));
                 self.warn_remote();
@@ -1584,6 +1586,7 @@ impl Agent {
         (p.think, p.effort) = (self.provider.think, self.provider.effort.clone());
         p.set_tools(self.provider.tools);
         self.provider = p;
+        self.effort_reset();
         (self.used, self.counted) = (0, 0);
         self.send(Ev::Info(format!("Provider sekarang {} ({}).", self.provider.label(), self.provider.base)));
         self.warn_remote();
@@ -2321,7 +2324,12 @@ impl Agent {
                     let short: String = e.chars().take(120).collect();
                     // Thinking terikat pada model yang membuatnya.
                     strip_thinking(&mut self.msgs);
+                    // Di tengah giliran: tingkat yang sudah naik dipertahankan bila cara kedua model menerima effort sama.
+                    let was = std::mem::discriminant(&self.provider.effort_mode());
                     self.provider = p;
+                    if !self.effort_auto || was != std::mem::discriminant(&self.provider.effort_mode()) {
+                        self.effort_reset();
+                    }
                     (self.used, self.counted) = (0, 0);
                     self.switches.push(json!({"from": from, "to": self.provider.label(), "after_tools": self.stat.steps, "error": short}));
                     self.send(Ev::Info(format!("{from} gagal ({short}); pindah ke cadangan {}.", self.provider.label())));
@@ -5007,7 +5015,7 @@ const ELIDED: &str = "[hasil lama dihapus untuk menghemat context; panggil ulang
 /// Bentuk yang dikenal: OpenAI/vLLM/DeepSeek/OpenRouter/Mnemonic "maximum context length is 32,000 tokens", Anthropic
 /// "prompt is too long: 210000 tokens > 200000 maximum", Mistral "too large for model with 32768 maximum context length",
 /// kode `context_length_exceeded` tanpa angka.
-fn ctx_overflow(e: &str) -> Option<Option<u64>> {
+pub(crate) fn ctx_overflow(e: &str) -> Option<Option<u64>> {
     let low = e.to_lowercase();
     // llama.cpp: "request (N tokens) exceeds the available context size (M tokens)", type exceed_context_size_error.
     if !["context length", "context_length", "context window", "prompt is too long", "maximum context", "context size"].iter().any(|k| low.contains(k)) {
@@ -5205,6 +5213,23 @@ mod tests {
         g.effort_reset();
         g.escalate("uji");
         assert_eq!(g.provider.effort_sent(), Some("medium"));
+        // Thinking mengikuti effort: tingkat apa pun menyalakannya, off mematikannya; auto di model bertingkat juga menyala.
+        assert!(a.provider.think && c.provider.think);
+        for spec in ["anthropic/claude-uji", "ollama/qwen3.5:9b"] {
+            let mut t = mk(spec, true);
+            t.set_effort(Some("high".into()));
+            assert!(!t.effort_auto && t.provider.think, "{spec}");
+            assert_eq!(t.effort_label(), "high", "{spec}");
+            t.set_effort(Some("off".into()));
+            assert!(!t.provider.think && t.provider.effort.is_none(), "{spec}");
+        }
+        // Pindah model membawa pilihan pengguna, dan thinking mengikuti.
+        let mut t = mk("ollama/qwen3.5:9b", false);
+        t.set_effort(Some("medium".into()));
+        t.provider.think = false;
+        let p = Provider::with_options("anthropic/claude-uji", Some("http://127.0.0.1:1".into()), None, None, Default::default()).unwrap();
+        t.switch_provider(p);
+        assert!(t.provider.think && t.provider.effort_sent() == Some("medium"));
     }
 
     #[test]

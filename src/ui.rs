@@ -28,7 +28,7 @@ const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'
 /// berjalan tidak ikut menyetujui.
 const ASK_GUARD: Duration = Duration::from_millis(500);
 
-const COMMANDS: [(&str, &str); 27] = [
+const COMMANDS: [(&str, &str); 26] = [
     ("/help", "bantuan"),
     ("/model", "pilih model dari menu, atau /model <nama>"),
     ("/api", "pilih, jadikan bawaan, atau hapus profil API provider"),
@@ -39,8 +39,7 @@ const COMMANDS: [(&str, &str); 27] = [
     ("/m0x", "pasang/perbarui m0x (mouse, keyboard, layar, jiggle) sekarang, tanpa admin"),
     ("/chrome", "pasang ekstensi Chrome llmy: model memakai browser Anda, hanya di grup tab llmy"),
     ("/skill", "pasang skill: menu, /skill <nama> (katalog), /skill <folder|zip> (privat lokal), -g untuk semua proyek, /skill hapus <nama>; buatan llmy: /skill belajar [petunjuk|on|auto|off], buatan, kembalikan|kunci|buka <nama>"),
-    ("/think", "aktif/nonaktifkan thinking"),
-    ("/effort", "tingkat usaha model: low…max, atau auto (naik saat kesulitan)"),
+    ("/effort", "tingkat usaha dan thinking: auto (bawaan, naik saat kesulitan), low…max, off"),
     ("/auto", "mode auto: setujui semua tanpa tanya (juga Shift+Tab)"),
     ("/mode", "alur kerja: loop (satu model) atau bdi (perencana + pekerja)"),
     ("/review", "peninjau: model lain memeriksa jawaban akhir"),
@@ -998,9 +997,8 @@ impl Ui {
         let th = match (*th, self.effort.as_str()) {
             (_, e) if e.starts_with("auto") => format!(" · effort {e}"),
             (true, "") => " · thinking".to_string(),
-            (true, e) => format!(" · thinking · effort {e}"),
             (false, "") => String::new(),
-            (false, e) => format!(" · effort {e}"),
+            (_, e) => format!(" · effort {e}"),
         };
         // Job shell yang masih jalan di latar sesudah giliran selesai tetap terlihat.
         let jobs = if self.busy { 0 } else { crate::job::running().len() };
@@ -1503,11 +1501,12 @@ impl Ui {
             "/m0x" => self.start(Cmd::M0x),
             "/chrome" => self.start(Cmd::Chrome),
             "/skill" | "/skills" => self.start(Cmd::Skill(arg.trim().into())),
-            "/think" => self.start(Cmd::Think),
             "/remember" if arg.trim().is_empty() => self.lines(DIM, "  ", "Pakai: /remember <fakta> (proyek ini) atau /remember all <fakta> (semua proyek)"),
             "/remember" => self.start(Cmd::Remember(arg.trim().into())),
             "/memory" => self.start(Cmd::Memory),
             "/model" if arg.trim().is_empty() => self.model_menu = true,
+            // `/think` lama: thinking kini mengikuti effort.
+            "/think" => self.effort_menu = true,
             "/effort" if arg.trim().is_empty() => self.effort_menu = true,
             "/effort" => self.start(Cmd::Effort(Some(arg.trim().to_string()))),
             "/model" => self.start(Cmd::Model(Some(arg.trim().to_string()))),
