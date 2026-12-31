@@ -8,6 +8,9 @@ on:
       build:
         description: "ya = uji build commit ini, bukan rilis publik"
         default: "tidak"
+      ps1:
+        description: alamat install.ps1 (uji sebelum tayang)
+        default: https://ll.my.id/install.ps1
 jobs:
   uji:
     strategy:
@@ -26,6 +29,8 @@ jobs:
       - run: pip install websocket-client
       - if: inputs.build == 'ya'
         run: cargo build
+        env:
+          LLMY_VERSION: 0.0.1
       # Chrome bermerek menolak --load-extension: ekstensi store dipasang lewat kebijakan browser.
       - if: runner.os == 'Windows'
         shell: pwsh
@@ -39,6 +44,8 @@ jobs:
           sudo mkdir -p /etc/opt/chrome/policies/managed
           echo '{"DeveloperToolsAvailability":1,"ExtensionInstallForcelist":["kpamhfnakgbaojabbocmpfamdlmfohon;https://clients2.google.com/service/update2/crx"]}' | sudo tee /etc/opt/chrome/policies/managed/llmy.json
       - shell: bash
+        env:
+          LLMY_UJI_PS1: ${{ inputs.ps1 }}
         run: |
           chrome=/usr/bin/google-chrome
           [ "$RUNNER_OS" = Windows ] && chrome='C:\Program Files\Google\Chrome\Application\chrome.exe'

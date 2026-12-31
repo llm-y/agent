@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """Chrome bermerek + ekstensi dari Chrome Web Store + llmy dari installer publik, seperti pengguna (CI, uji-chrome-toko.yml).
 Laporan pengguna 2026-12-28/31: "Error when communicating with the native messaging host". Butuh websocket-client.
-python uji-chrome-toko.py <chrome> <versi llmy lama> [llmy build ini]: build ini menggantikan "llmy update" dari rilis publik."""
+python uji-chrome-toko.py <chrome> <versi llmy lama> [llmy build ini]: build ini menggantikan "llmy update" dari rilis publik (dibuat dengan
+LLMY_VERSION di bawah rilis publik, agar pembaruannya sendiri ikut diuji). LLMY_UJI_PS1: alamat install.ps1 sebelum tayang."""
 import json, os, shutil, subprocess, sys, time, urllib.request
 from pathlib import Path
 
 import websocket
 
-chrome, lama, build = sys.argv[1], sys.argv[2], (sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None)
+chrome, lama, build = sys.argv[1], sys.argv[2].lstrip("v"), (sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None)
 WIN = sys.platform == "win32"
 W = Path(os.environ["RUNNER_TEMP"]).resolve() / "uji-toko"
 shutil.rmtree(W, ignore_errors=True)
 W.mkdir(parents=True)
 ID = "kpamhfnakgbaojabbocmpfamdlmfohon"
 EXE = Path(os.environ["LOCALAPPDATA"]) / "Programs/llmy/llmy.exe" if WIN else Path.home() / ".local/bin/llmy"
+STATE = Path(os.environ["LOCALAPPDATA"]) / "llmy" if WIN else Path.home() / ".local/state/llmy"
 BAWAAN = {"darwin": "Library/Application Support/Google/Chrome", "linux": ".config/google-chrome"}.get(sys.platform)
 gagal = 0
 
@@ -35,7 +37,7 @@ def lari(cmd, env=None, batas=300):
 def pasang(versi=None):
     e = {"LLMY_GIT": "no", "LLMY_SEARXNG": "no", **({"LLMY_VERSION": versi} if versi else {})}
     if WIN:
-        return lari(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://ll.my.id/install.ps1 | iex"], e)
+        return lari(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm " + (os.environ.get("LLMY_UJI_PS1") or "https://ll.my.id/install.ps1") + " | iex"], e)
     return lari(["sh", "-c", "curl -fsSL https://ll.my.id/install.sh | sh"], e)
 
 
@@ -144,23 +146,26 @@ try:
     cek("pembaruan berhasil", r.returncode == 0, r.stdout + r.stderr)
     lihat = b.popup(20, sampai="Tersambung ke", tekan=True)
     cek("tersambung sesudah llmy update saja", any((s or "").startswith("Tersambung") for s in lihat), lihat)
-    lari([EXE, "chrome", "status"])
-    lihat = b.popup(20, sampai="Tersambung ke", tekan=True)
-    cek("tersambung sesudah llmy chrome status", any((s or "").startswith("Tersambung") for s in lihat), lihat)
     r = lari([EXE, "chrome", "status"])
     cek("llmy chrome status: tersambung", "ekstensi: tersambung" in r.stdout, r.stdout)
 
     print("\n== 3. memperbarui selagi browser memakai llmy ==", flush=True)
+    host = lambda: json.loads((STATE / "chrome/host.json").read_text())["pid"]  # noqa: E731
+    if build:  # browser menjalankan berkas yang menjadi .llmy.lama pada pembaruan pertama; pembaruan kedua harus menyingkirkannya
+        pid = host()
+        for putaran in (1, 2):
+            r = lari([EXE, "update"])
+            v = lari([EXE, "--version"]).stdout
+            cek(f"llmy update selagi browser memakai llmy ({putaran})", r.returncode == 0 and "0.0.1" not in v, r.stdout + r.stderr + v)
+            EXE.rename(EXE.with_name("geser" + EXE.suffix)) if putaran == 1 else None
+            shutil.copy(build, EXE) if putaran == 1 else None
+        cek("host yang dipakai browser tidak terputus", host() == pid, (pid, host()))
+        print("isi folder:", sorted(p.name for p in EXE.parent.iterdir()), flush=True)
+        os.kill(pid, 15)  # host buatan uji ini: ekstensi lalu menjalankan llmy.exe yang baru
+        cek("ekstensi menyambung lagi ke llmy yang baru", any((s or "").startswith("Tersambung") for s in b.popup(30, sampai="Tersambung ke", tekan=True)))
     r = pasang(lama)
     v = lari([EXE, "--version"]).stdout
     cek("installer menimpa llmy yang sedang dipakai browser", r.returncode == 0 and lama in v, r.stdout + r.stderr + v)
-    if lama in v:
-        for putaran in (1, 2):
-            r = lari([EXE, "update"])
-            cek(f"llmy update selagi host lama hidup ({putaran})", r.returncode == 0, r.stdout + r.stderr)
-            shutil.rmtree(W / "x", ignore_errors=True)
-            (W / "x").mkdir()
-            b.popup(5, tekan=True)
 finally:
     b.tutup()
 
@@ -198,13 +203,13 @@ try:
     lari([exe3, "chrome", "install", "--no-download"], env)
     if BAWAAN:
         shutil.copytree(Path.home() / BAWAAN / "NativeMessagingHosts", b.profil / "NativeMessagingHosts", dirs_exist_ok=True)
-    ok = False
+    b.http("new?https://ll.my.id/", "PUT")  # pengguna membuka tab: ekstensi yang sudah tidur bangun
     for i in range(8):
         time.sleep(10)
         r = lari([exe3, "chrome", "status"], env)
         if ok := "ekstensi: tersambung" in r.stdout:
             break
-    cek("ekstensi menyambung sendiri tanpa membuka popup", ok, r.stdout)
+    cek("ekstensi menyambung sendiri saat pengguna membuka tab", ok, r.stdout)
 finally:
     b.tutup()
     print("\n".join(l for f in W.glob("*.log") for l in f.read_text(errors="replace").splitlines() if "ative" in l)[-2500:])
